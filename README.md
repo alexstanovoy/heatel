@@ -1,27 +1,32 @@
 # heatel
 
-Reads Valve's Source 2 file formats and converts them to open ones: models with their skeletons, animations and faces
-to glTF, textures to PNG or KTX2, sounds to WAV or MP3, particle systems and KV3 data to JSON. Pure Rust, no `unsafe` in
-the crate, fuzzed against hostile files, and it runs in a browser on files the user picks, reading only the bytes it
-needs.
+Pure-Rust, zero-`unsafe` reader and converter for Valve's Source 2 file formats: VPK packages, compiled `*_c` resources, KV1/KV3/NTRO data, textures (to PNG/KTX2), sounds and lipsync (to WAV/MP3), models with skeletons, morphs, animations, and materials (to glTF `.glb`), particle systems (to JSON), worlds/entity lumps (to glTF), `PHYS` collision shapes, sound events, and response rules. Every reader enforces strict bounds against hostile input, is fuzzed (`fuzz/`), and builds for `wasm32-unknown-unknown` using on-demand [`Source`] / [`SliceSource`] reads.
 
-**Tested on Dota 2, and only on Dota 2.** Another Source 2 game's files may use versions or variants heatel does not
-read; mostly they are an [`Error`] that names what was met, see [Limits](#limits). A few
-helpers read Dota 2's own scripts and maps and mean nothing elsewhere, see [Dota 2 data](#dota-2-data).
+Sibling projects: `gemdota` uses `heatel` to load and cook Dota 2 assets, and `bota`'s offline data importers use it to verify and regenerate map/item tables (`radovid`, `dotadem`, and `luagee` are sibling matchmaking, replay-parsing, and Lua-sandbox projects).
 
-**State:** version 0.2 on crates.io ([changelog](https://github.com/alexstanovoy/heatel/blob/main/CHANGELOG.md)); the
-API may still change before 1.0. It needs Rust 1.88 or newer ([details](#minimum-rust-version)).
+## What works today
+
+| Source 2 / Dota 2 format | Read as | Export / output |
+|---|---|---|
+| `*.vpk`, compiled `*_c`, KV3/NTRO, KV1/localization | [`Vpk`], [`Resource`], [`kv3::Value`], [`keyvalues::Kv`] | extracted bytes, JSON (`serde`) |
+| `vtex_c` textures | [`Texture`] (all mip levels, block formats) | PNG, KTX2 (`encode`, default) |
+| `vsnd_c` sounds, `vsndevts_c`, `vrr_c` | [`Sound`], [`Lipsync`], [`read_sound_events`], [`read_response_rules`] | WAV, MP3 |
+| `vmdl_c`, `vmat_c`, animations, sequences, `MRPH`, `vcd_c` | [`Model`], [`Material`], [`Clip`], [`read_sequences`], [`MorphSet`], [`Scene`] | `.glb` with PNG/KTX2 & morphs |
+| `vpcf_c` particles, `vwrld_c`/`vents_c` worlds, `PHYS` | [`System`], [`EntityLump`], [`placements`], [`Physics`] | JSON (`serde`), `.gltf` + `.bin` |
+| Dota 2 helpers (Steam install, scripts, tooltips, shops, portraits, `items_game.txt`, `GridNav`, lighting) | [`find_game_dir`], [`scripts::entries`], [`tooltips`], [`shops::categories`], [`portraits::framings`], [`items_game::read_hero_items`], [`world::GridNav`], [`world::lighting`] | typed structs |
+
+Cargo features: `encode` (default, BC1/BC3/BC4/BC5 compression via [`Texture::compressed`] and [`ExportedTexture::to_ktx2`]) and `serde` (KV3 and particle JSON).
+
+## What is missing
+
+- **Tested on Dota 2 only:** other Source 2 games may use format versions or variants that return an [`Error`] (VPK other than v1/v2, resource header other than v12, KV3 outside v1–v5, cubemap/volume/array/JPEG `vtex_c`, audio outside 8/16-bit PCM and MP3).
+- **Read-only:** reads and converts Valve formats, never writes them.
+- **Approximations:** materials map shader parameters via a lookup table rather than executing compiled shaders; particle systems are parsed as definitions (not simulated or rendered) with unknown classes kept as `Unsupported` ([`System::unsupported_classes`]); unsupported animation codecs are omitted.
+- Pre-1.0 API (`0.2.x` on crates.io).
 
 ## Quick start
 
-```toml
-[dependencies]
-heatel = "0.2"
-```
-
-Open a Dota 2 install (its `game/dota` folder) and read from its main package. `find_game_dir(None)` looks in the
-usual Steam folders of a Linux home (Flatpak Steam, `~/.steam/steam`, `~/.local/share/Steam`); on another system, or
-for another folder, name the `dota 2 beta` folder: `find_game_dir(Some(path))`.
+Add `heatel = "0.2"` in `Cargo.toml` (MSRV: Rust 1.88 for the library and examples):
 
 ```rust,no_run
 use heatel::{DirSource, Texture, Vpk, find_game_dir};
@@ -32,171 +37,47 @@ fn main() -> Result<(), heatel::Error> {
     let pak = Vpk::open(&src, "pak01_dir.vpk")?;
     for entry in pak.entries().filter(|e| e.ext() == "vtex_c").take(5) {
         let texture = Texture::parse(&pak.read(&src, entry)?)?;
-        println!("{}: {} x {} {:?}", entry.path(), texture.width(), texture.height(), texture.format());
+        println!("{}: {}x{} {:?}", entry.path(), texture.width(), texture.height(), texture.format());
     }
     Ok(())
 }
 ```
 
-A model with its materials, skeleton and animations as a `.glb`, its images as PNG:
-
-```rust,no_run
-use heatel::export::{ModelOptions, export_model};
-use heatel::{DirSource, Texture, Vpk, read_from};
-
-fn main() -> Result<(), heatel::Error> {
-    let src = DirSource::new("/path/to/dota 2 beta/game/dota");
-    let pak = Vpk::open(&src, "pak01_dir.vpk")?;
-    let png = |vtex: &str| format!("{}.png", vtex.rsplit('/').next().unwrap_or(vtex));
-    let options = ModelOptions {
-        skeleton: true,
-        generator: "my tool",
-        ..ModelOptions::new(&png)
-    };
-    let model = export_model(&src, &[&pak], "models/heroes/pudge/pudge.vmdl_c", &options)?;
-    std::fs::write("pudge.glb", &model.glb).unwrap();
-    for image in &model.textures {
-        let texture = Texture::parse(&read_from(&src, &[&pak], &format!("{}_c", image.vtex))?)?;
-        std::fs::write(&image.uri, image.to_png(&texture)?).unwrap();
-    }
-    Ok(())
-}
-```
-
-The [`examples`](https://docs.rs/crate/heatel/latest/source/examples/) do the common jobs from
-the command line: `vpk_list`, `vpk_extract`, `model_to_gltf`, `texture_convert` (PNG or KTX2),
-`sound_extract` (WAV or MP3) and `kv3_to_json` (`--features serde`), e.g.
+From a clone, build and run the CLI examples (`vpk_list`, `vpk_extract`, `model_to_gltf`, `texture_convert`, `sound_extract`, `kv3_to_json`):
 
 ```sh
-git clone https://github.com/alexstanovoy/heatel
-cd heatel
-cargo run --release --example model_to_gltf -- "<...>/dota 2 beta/game/dota" \
-    models/heroes/pudge/pudge.vmdl_c out/ pudge_walkN_anim
+cargo build --release --examples --all-features
+cargo run --release --example vpk_list -- "/path/to/dota 2 beta/game/dota" models/heroes/pudge
+cargo run --release --example model_to_gltf -- "/path/to/dota 2 beta/game/dota" models/heroes/pudge/pudge.vmdl_c out/ pudge_walkN_anim
 ```
 
-## Source 2 formats
+## Valve assets
 
-| File | heatel reads it as | and writes |
-|---|---|---|
-| `*.vpk` packages | [`Vpk`]: the directory tree, archives, CRCs | the stored files |
-| any compiled `*_c` file | [`Resource`]: its blocks, references, `DATA` | |
-| KV3 blocks (binary and text), NTRO data | [`kv3::Value`] | JSON (feature `serde`) |
-| KV1 text, localization | [`keyvalues::Kv`], [`keyvalues::localization_table`] | |
-| `vtex_c` textures | [`Texture`]: every level, block formats as stored | PNG, KTX2 |
-| `vsnd_c` sounds | [`Sound`], a voice line's [`Lipsync`] (phonemes, baked morph curves) | the WAV or MP3 inside |
-| a mesh's `MRPH` morph set and `_vmorf.vtex` atlas, phoneme tables, `vcd_c` scenes | [`MorphSet`] (flexes, controllers, rules), [`PhonemeTable`], [`Scene`] | glTF morph targets |
-| `vmdl_c` models, `vmat_c` materials, embedded animations | [`Model`], [`Material`], [`Clip`] | `.glb` with PNG or KTX2 images |
-| a model's sequences | [`read_sequences`]: activities, frames, events | |
-| `vpcf_c` particle systems | [`System`]: emitters, initializers, operators, forces, renderers, children | JSON (feature `serde`) |
-| `vwrld_c` worlds, `vents_c` entity lumps | [`EntityLump`], [`placements`] | `.gltf` + `.bin` |
-| a model's `PHYS` collision shapes | [`Physics`]: triangle meshes and convex hulls with their collision groups | |
-| `vsndevts_c` sound events, `vrr_c` response rules | [`read_sound_events`], [`read_response_rules`] | |
+`heatel` ships no Valve content and is not affiliated with or endorsed by Valve Corporation (Dota 2 and Source 2 are trademarks of Valve Corporation). It reads files only from the user's own local game installation, and converted outputs remain subject to Valve's terms.
 
-## Dota 2 data
+## Development
 
-These know Dota 2's file names, scripts or entity classes, so they are of no use for another game:
+- Build & unit tests: `cargo test --profile test-release --all-features` (tests use `bevy_image`, requiring Rust 1.95+)
+- Install-backed tests (ignored by default): `HEATEL_DOTA_PATH="/path/to/dota 2 beta" cargo test --release --all-features -- --ignored`
+- Browser target check: `cargo check --target wasm32-unknown-unknown --all-features`
+- Lint & gate: `cargo clippy --all-targets --all-features -- -D warnings`, `cargo fmt --check`, `cargo deny check`, or `tools/gate.sh`
 
-| Dota 2's file | heatel reads it as |
-|---|---|
-| the Steam install | [`find_game_dir`] finds its `game/dota` folder in every Steam library of the machine ([`locate`]), or under a folder you name |
-| `items.txt`, `npc_abilities.txt`, the heroes' scripts, localization | [`scripts::entries`], [`tooltips`] |
-| `shops.txt` | [`shops::categories`] |
-| `portraits.txt` | [`portraits::framings`] |
-| `items_game.txt` | [`items_game::read_hero_items`]: the cosmetics a hero wears |
-| `soundmixers.txt` | [`sound::read_sound_mixer`] |
-| the map's `ent_dota_lightinfo` entities | [`world::lighting`] |
-| a map's navigation grid (`maps/<map>.gnv`) | [`world::GridNav`]: each cell's flags, walkability among them |
-| the map's mid-lane diagonal | [`world::Band`] cuts a world to a band along it |
-| `AE_DOTA_PLAY_SOUND_ATTACK` animation events | [`anim::EventData::AttackSound`] |
-
-**heatel ships no Valve content and is not affiliated with or endorsed by Valve Corporation. Dota 2 and Source 2 are
-trademarks of Valve Corporation.** It reads files you already have, such as your own Dota 2 install, and what you
-convert stays subject to Valve's terms for your copy of the game.
-
-## In a browser
-
-Everything builds for `wasm32-unknown-unknown`. Reads go through the [`Source`] trait, which is
-synchronous: implement [`Slice`] over a `File` the user picked (`File.slice` read with
-`FileReaderSync` in a Web Worker), put the files in a [`SliceSource`] under the paths they have in
-the game folder (Dota 2: `pak01_dir.vpk`, `pak01_042.vpk`, `maps/dota.vpk`), and use it as a folder.
-Only the bytes asked for are read.
-
-## Untrusted input
-
-Every reader treats its file as hostile: reads are range-checked, allocations, recursion and
-work are bounded by what a real file of the kind needs, and a malformed file is an
-[`Error`], never a panic. The readers are fuzzed (`fuzz/`, libFuzzer on stable Rust), and heatel's
-own code has no `unsafe` (`#![forbid(unsafe_code)]`).
-
-## Limits
-
-heatel is built and tested against Dota 2. What it reads of each format is what Dota 2's files use, and the rest is an
-[`Error`] that names it: a resource header other than version 12, a VPK other than version 1 or 2, KV3 other than
-versions 1 to 5 and the first `VKV\x03` layout, a `vtex_c` other than version 1 or one that is a cube map, volume, array
-or JPEG, a sound that is not 8- or 16-bit PCM or MP3, a vertex attribute in a format it has no reader for. Three cases are
-softer: a particle class heatel does not read is kept as `Unsupported` and listed by
-[`System::unsupported_classes`]; a texture parameter of a shader that heatel has no
-table for is taken as one input named after the parameter; an animation channel in a codec it does not read is left out.
-
-It reads and converts, never writes Valve's formats. Materials are mapped by a table of each shader's texture parameters
-rather than by running Valve's compiled shaders, so base colour and normals are right and the other channels are
-approximate. Particle systems are read as definitions; simulating and drawing them is up to you. Particle snapshots read position/normal streams and root-bone skinning; other streams or skinning bindings stay named `Unsupported`. Snapshots are capped at 5000 points, eight streams, 128 strings of 256 bytes, 64 KiB metadata and 1 MiB unpacked data. Spatial float noise supports Perlin with no turbulence/modifier and one to eight octaves; other modes remain `Unsupported`.
-
-## Features
-
-- `encode` (default): BC1/BC3/BC4/BC5 compression of RGBA8 images
-  ([`Texture::compressed`],
-  [`ExportedTexture::to_ktx2`]).
-- `serde`: `Serialize` for KV3 documents and values; `Serialize` and `Deserialize` for particle
-  systems.
-
-## Tests with an install
-
-The tests that read a Dota 2 install are ignored by default; `HEATEL_DOTA_PATH` names a `dota 2 beta` folder when it
-is not in the usual Steam places. They were recorded on Dota 2 patch 7.41 (the counts in their comments, 18 675 models,
-83 312 particle systems and 946 sound event files, are that patch's; the tests themselves only require lower bounds on
-them), and their expectations on individual models, particle systems, sounds and scripts are the values that patch
-holds. Another patch may change a value and fail one:
-
-```sh
-cargo test --release --all-features -- --ignored
-```
-
-## Minimum Rust version
-
-1.88 for the library and its examples. Running the tests takes a newer compiler (1.95): the Bevy crates of a dev-dependency
-(`bevy_image`) ask for it.
-
-## Acknowledgements
-
-heatel stands on the reverse-engineering work of the
-[ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat) project (VRF, the library behind
-Source 2 Viewer; MIT licensed). heatel's glTF exports of materials, animation clips, vertex attributes and worlds, its
-sprite sheet crop and a few particle operators are written to give the same results as Source 2 Viewer's, which was
-the reference to compare against. One part is derived from its code, not only compatible with it: the table of which
-inputs the channels of each shader's texture parameters hold, with the rules that match them to glTF's slots
-(`src/material/inputs.rs`), and the constants of the sRGB to linear conversion (`src/material/convert.rs`). Its
-copyright and licence are in the `THIRD-PARTY-NOTICES` file of the repository and the package.
-
-The libraries heatel builds on (meshoptimizer through `meshoptimizer-rs`, `lz4_flex`, `ruzstd`, `texpresso`,
-`texture2ddecoder`, `png` and others) are listed in `Cargo.toml`.
+Material channel mappings and sRGB-to-linear constants are derived from MIT-licensed [ValveResourceFormat](https://github.com/ValveResourceFormat/ValveResourceFormat); see `THIRD-PARTY-NOTICES`.
 
 ## License
 
-MIT, see the `LICENSE` file. Material derived from other projects is listed in `THIRD-PARTY-NOTICES`.
+MIT, see the `LICENSE` file.
 
-<!-- API links for GitHub and crates.io; rustdoc resolves the same labels to the crate's items (src/lib.rs). -->
+<!-- API links for GitHub and crates.io; rustdoc overrides these via src/lib.rs. -->
 [`Error`]: https://docs.rs/heatel/latest/heatel/enum.Error.html
 [`Vpk`]: https://docs.rs/heatel/latest/heatel/vpk/struct.Vpk.html
 [`Resource`]: https://docs.rs/heatel/latest/heatel/resource/struct.Resource.html
 [`kv3::Value`]: https://docs.rs/heatel/latest/heatel/kv3/enum.Value.html
 [`keyvalues::Kv`]: https://docs.rs/heatel/latest/heatel/keyvalues/enum.Kv.html
-[`keyvalues::localization_table`]: https://docs.rs/heatel/latest/heatel/keyvalues/fn.localization_table.html
 [`Texture`]: https://docs.rs/heatel/latest/heatel/texture/struct.Texture.html
 [`Sound`]: https://docs.rs/heatel/latest/heatel/sound/struct.Sound.html
 [`Lipsync`]: https://docs.rs/heatel/latest/heatel/sound/struct.Lipsync.html
 [`MorphSet`]: https://docs.rs/heatel/latest/heatel/face/struct.MorphSet.html
-[`PhonemeTable`]: https://docs.rs/heatel/latest/heatel/face/struct.PhonemeTable.html
 [`Scene`]: https://docs.rs/heatel/latest/heatel/face/struct.Scene.html
 [`Model`]: https://docs.rs/heatel/latest/heatel/model/struct.Model.html
 [`Material`]: https://docs.rs/heatel/latest/heatel/material/struct.Material.html
@@ -209,19 +90,14 @@ MIT, see the `LICENSE` file. Material derived from other projects is listed in `
 [`read_sound_events`]: https://docs.rs/heatel/latest/heatel/sound/fn.read_sound_events.html
 [`read_response_rules`]: https://docs.rs/heatel/latest/heatel/talker/fn.read_response_rules.html
 [`find_game_dir`]: https://docs.rs/heatel/latest/heatel/fn.find_game_dir.html
-[`locate`]: https://docs.rs/heatel/latest/heatel/locate/index.html
 [`scripts::entries`]: https://docs.rs/heatel/latest/heatel/scripts/fn.entries.html
 [`tooltips`]: https://docs.rs/heatel/latest/heatel/tooltips/fn.tooltips.html
 [`shops::categories`]: https://docs.rs/heatel/latest/heatel/shops/fn.categories.html
 [`portraits::framings`]: https://docs.rs/heatel/latest/heatel/portraits/fn.framings.html
 [`items_game::read_hero_items`]: https://docs.rs/heatel/latest/heatel/items_game/fn.read_hero_items.html
-[`sound::read_sound_mixer`]: https://docs.rs/heatel/latest/heatel/sound/fn.read_sound_mixer.html
 [`world::lighting`]: https://docs.rs/heatel/latest/heatel/world/fn.lighting.html
-[`world::Band`]: https://docs.rs/heatel/latest/heatel/world/struct.Band.html
 [`world::GridNav`]: https://docs.rs/heatel/latest/heatel/world/struct.GridNav.html
-[`anim::EventData::AttackSound`]: https://docs.rs/heatel/latest/heatel/anim/enum.EventData.html#variant.AttackSound
 [`Source`]: https://docs.rs/heatel/latest/heatel/source/trait.Source.html
-[`Slice`]: https://docs.rs/heatel/latest/heatel/source/trait.Slice.html
 [`SliceSource`]: https://docs.rs/heatel/latest/heatel/source/struct.SliceSource.html
 [`System::unsupported_classes`]: https://docs.rs/heatel/latest/heatel/particle/struct.System.html#method.unsupported_classes
 [`Texture::compressed`]: https://docs.rs/heatel/latest/heatel/texture/struct.Texture.html#method.compressed
