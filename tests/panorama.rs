@@ -402,3 +402,89 @@ fn parses_all_panorama_pseudos_and_inline_comments() {
     );
     assert_eq!(sheet.rules[0].declarations[0].value, "0.5");
 }
+
+#[test]
+fn untrusted_multibyte_css_and_escapes_never_panic() {
+    // Escaped multibyte UTF-8 inside quotes combined with inline comments, selectors,
+    // unknown at-rules, and unterminated constructs must never split a UTF-8 char boundary.
+    let cases = [
+        r#"Panel { content: "\é" /* comment */; }"#,
+        r#"Panel { content: "\€" /* c */; width: 10px; }"#,
+        r#"Panel { content: "\😀" /* c */; }"#,
+        r#"Panel { content: "\é"#,
+        r#"@unknown "\é" { foo: "\é"; }"#,
+        r#"@define x: "\é" /* c */;"#,
+        r#"é { color: red; }"#,
+        r#"Panel é > Label:not(é) { width: 1px; }"#,
+        r#"Panel:nth-child(é) { width: 1px; }"#,
+        r#"/* é */ Panel { width: /* é */ 1px; }"#,
+        r#"/* unterminated é"#,
+        r#"// unterminated é"#,
+        r#"Panel { content: "\\"; /* é */ }"#,
+        r#"Panel { content: "\"/*é*/"; }"#,
+    ];
+    for css in cases {
+        let _ = parse_css(css);
+    }
+
+    // Deterministic fuzz-style sweep mixing ASCII CSS tokens with 2/3/4-byte UTF-8 chars.
+    let alphabet: &[&str] = &[
+        " ",
+        "\n",
+        "{",
+        "}",
+        ";",
+        ":",
+        ",",
+        ">",
+        "(",
+        ")",
+        ".",
+        "#",
+        "@",
+        "\"",
+        "'",
+        "\\",
+        "/*",
+        "*/",
+        "//",
+        "a",
+        "é",
+        "€",
+        "😀",
+        "not",
+        "define",
+        "import",
+        "keyframes",
+    ];
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..512 {
+        let len = (next_u64() % 40) as usize;
+        let mut css = String::new();
+        for _ in 0..len {
+            let idx = (next_u64() as usize) % alphabet.len();
+            css.push_str(alphabet[idx]);
+        }
+        let _ = parse_css(&css);
+    }
+}
+
+#[test]
+fn rejects_excessive_selector_segments() {
+    let mut sel = String::from(".a");
+    for i in 0..20 {
+        sel.push_str(&format!(" .s{i}"));
+    }
+    let css = format!("{sel} {{ width: 1px; }}");
+    let err = parse_css(&css).unwrap_err();
+    assert!(
+        matches!(err, Error::Malformed { what: "vcss", .. }),
+        "unexpected error: {err}"
+    );
+}

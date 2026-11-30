@@ -4,11 +4,11 @@ use crate::kv3::Value;
 use crate::resource::Resource;
 
 /// Deepest allowed nesting of Panorama layout panels.
-const MAX_LAYOUT_DEPTH: usize = 128;
+pub const MAX_LAYOUT_DEPTH: usize = 128;
 /// Most panels allowed in one layout file.
-const MAX_PANELS: usize = 65_536;
-/// Most attributes allowed on one panel.
-const MAX_ATTRIBUTES_PER_PANEL: usize = 256;
+pub const MAX_PANELS: usize = 65_536;
+/// Most attributes or classes allowed on one panel.
+pub const MAX_ATTRIBUTES_PER_PANEL: usize = 256;
 /// Most stylesheet or script includes allowed in one layout file.
 const MAX_INCLUDES: usize = 1024;
 /// Most snippets allowed in one layout file.

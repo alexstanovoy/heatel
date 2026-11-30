@@ -13,11 +13,12 @@ mod layout;
 mod style;
 
 pub use layout::{
-    Attribute, Layout, Panel, Snippet, StyleInclude, layout_from_kv3, layout_from_resource,
-    read_layout, read_layout_in,
+    Attribute, Layout, MAX_ATTRIBUTES_PER_PANEL, MAX_LAYOUT_DEPTH, MAX_PANELS, Panel, Snippet,
+    StyleInclude, layout_from_kv3, layout_from_resource, read_layout, read_layout_in,
 };
 pub use style::{
     Combinator, CompoundSelector, Declaration, Define, ImageRef, KeyframeStop, Keyframes,
-    PseudoClass, Rule, Selector, SelectorSegment, Stylesheet, parse_css, parse_css_in, read_style,
-    read_style_in, style_from_resource,
+    MAX_DECLARATIONS_PER_RULE, MAX_IMAGES, MAX_NOT_DEPTH, MAX_RULES, MAX_SEGMENTS_PER_SELECTOR,
+    MAX_SELECTORS_PER_RULE, MAX_SIMPLE_SELECTORS, PseudoClass, Rule, Selector, SelectorSegment,
+    Stylesheet, parse_css, parse_css_in, read_style, read_style_in, style_from_resource,
 };

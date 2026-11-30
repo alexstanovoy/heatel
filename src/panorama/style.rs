@@ -4,11 +4,11 @@ use crate::error::{Result, malformed};
 use crate::resource::Resource;
 
 /// Most image references in one `.vcss_c` header.
-const MAX_IMAGES: usize = 16_384;
+pub const MAX_IMAGES: usize = 16_384;
 /// Largest CSS payload accepted by the parser.
 const MAX_CSS_BYTES: usize = 16 << 20;
 /// Most style rules in one stylesheet.
-const MAX_RULES: usize = 65_536;
+pub const MAX_RULES: usize = 65_536;
 /// Most `@import` directives in one stylesheet.
 const MAX_IMPORTS: usize = 1024;
 /// Most `@define` variables in one stylesheet.
@@ -16,15 +16,42 @@ const MAX_DEFINES: usize = 16_384;
 /// Most `@keyframes` blocks in one stylesheet.
 const MAX_KEYFRAMES: usize = 4096;
 /// Most comma-separated selectors on a single rule.
-const MAX_SELECTORS_PER_RULE: usize = 256;
+pub const MAX_SELECTORS_PER_RULE: usize = 256;
 /// Most combinator-separated compound segments in a single selector.
-const MAX_SEGMENTS_PER_SELECTOR: usize = 64;
+pub const MAX_SEGMENTS_PER_SELECTOR: usize = 16;
 /// Most classes or pseudo-classes in one compound selector.
-const MAX_SIMPLE_SELECTORS: usize = 64;
+pub const MAX_SIMPLE_SELECTORS: usize = 64;
 /// Most declarations in a single rule or keyframe stop.
-const MAX_DECLARATIONS_PER_RULE: usize = 512;
+pub const MAX_DECLARATIONS_PER_RULE: usize = 512;
 /// Deepest `:not(...)` nesting allowed in a selector.
-const MAX_NOT_DEPTH: usize = 4;
+pub const MAX_NOT_DEPTH: usize = 4;
+
+/// Advances `pos` past one UTF-8 character in `s`, staying on a valid char boundary.
+fn advance_char(s: &str, pos: usize) -> usize {
+    match s.get(pos..).and_then(|tail| tail.chars().next()) {
+        Some(ch) => pos + ch.len_utf8(),
+        None => s.len(),
+    }
+}
+
+/// Advances past an ASCII backslash `\` and the full UTF-8 character that follows it (if any).
+fn advance_escape(s: &str, pos: usize) -> usize {
+    let after_slash = (pos + 1).min(s.len());
+    advance_char(s, after_slash)
+}
+
+/// Skips from the opening `/*` at `pos` to just after the closing `*/`, or to `s.len()`.
+fn skip_block_comment(s: &str, mut pos: usize) -> usize {
+    let bytes = s.as_bytes();
+    pos = (pos + 2).min(bytes.len());
+    while pos < bytes.len() {
+        if bytes[pos] == b'*' && bytes.get(pos + 1) == Some(&b'/') {
+            return pos + 2;
+        }
+        pos = advance_char(s, pos);
+    }
+    bytes.len()
+}
 
 /// A compiled Panorama stylesheet (`.vcss_c`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -327,17 +354,11 @@ impl<'a> CssParser<'a> {
             if b.is_ascii_whitespace() {
                 self.pos += 1;
             } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos += 2;
-                while self.pos + 1 < bytes.len()
-                    && !(bytes[self.pos] == b'*' && bytes[self.pos + 1] == b'/')
-                {
-                    self.pos += 1;
-                }
-                self.pos = (self.pos + 2).min(bytes.len());
+                self.pos = skip_block_comment(self.src, self.pos);
             } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'/') {
                 self.pos += 2;
                 while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
-                    self.pos += 1;
+                    self.pos = advance_char(self.src, self.pos);
                 }
             } else {
                 break;
@@ -574,31 +595,27 @@ impl<'a> CssParser<'a> {
         while self.pos < bytes.len() {
             let b = bytes[self.pos];
             if quote != 0 {
-                if b == b'\\' && self.pos + 1 < bytes.len() {
-                    self.pos += 2;
+                if b == b'\\' {
+                    self.pos = advance_escape(self.src, self.pos);
                     continue;
                 }
                 if b == quote {
                     quote = 0;
+                    self.pos += 1;
+                } else {
+                    self.pos = advance_char(self.src, self.pos);
                 }
-                self.pos += 1;
                 continue;
             }
             if b == b'"' || b == b'\'' {
                 quote = b;
                 self.pos += 1;
             } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos += 2;
-                while self.pos + 1 < bytes.len()
-                    && !(bytes[self.pos] == b'*' && bytes[self.pos + 1] == b'/')
-                {
-                    self.pos += 1;
-                }
-                self.pos = (self.pos + 2).min(bytes.len());
+                self.pos = skip_block_comment(self.src, self.pos);
             } else if b == b';' || b == b'{' || b == b'}' {
                 break;
             } else {
-                self.pos += 1;
+                self.pos = advance_char(self.src, self.pos);
             }
         }
         &self.src[start..self.pos]
@@ -613,31 +630,27 @@ impl<'a> CssParser<'a> {
         while self.pos < bytes.len() {
             let b = bytes[self.pos];
             if quote != 0 {
-                if b == b'\\' && self.pos + 1 < bytes.len() {
-                    self.pos += 2;
+                if b == b'\\' {
+                    self.pos = advance_escape(self.src, self.pos);
                     continue;
                 }
                 if b == quote {
                     quote = 0;
+                    self.pos += 1;
+                } else {
+                    self.pos = advance_char(self.src, self.pos);
                 }
-                self.pos += 1;
                 continue;
             }
             if b == b'"' || b == b'\'' {
                 quote = b;
                 self.pos += 1;
             } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos += 2;
-                while self.pos + 1 < bytes.len()
-                    && !(bytes[self.pos] == b'*' && bytes[self.pos + 1] == b'/')
-                {
-                    self.pos += 1;
-                }
-                self.pos = (self.pos + 2).min(bytes.len());
+                self.pos = skip_block_comment(self.src, self.pos);
             } else if b == b';' || b == b'}' {
                 break;
             } else {
-                self.pos += 1;
+                self.pos = advance_char(self.src, self.pos);
             }
         }
         &self.src[start..self.pos]
@@ -654,23 +667,35 @@ impl<'a> CssParser<'a> {
         while self.pos < bytes.len() && depth > 0 {
             let b = bytes[self.pos];
             if quote != 0 {
-                if b == b'\\' && self.pos + 1 < bytes.len() {
-                    self.pos += 2;
+                if b == b'\\' {
+                    self.pos = advance_escape(self.src, self.pos);
                     continue;
                 }
                 if b == quote {
                     quote = 0;
+                    self.pos += 1;
+                } else {
+                    self.pos = advance_char(self.src, self.pos);
                 }
-                self.pos += 1;
                 continue;
             }
             match b {
-                b'"' | b'\'' => quote = b,
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
+                b'"' | b'\'' => {
+                    quote = b;
+                    self.pos += 1;
+                }
+                b'{' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                _ => {
+                    self.pos = advance_char(self.src, self.pos);
+                }
             }
-            self.pos += 1;
         }
     }
 }
@@ -686,17 +711,21 @@ fn strip_inline_comments(input: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if quote != 0 {
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push_str(&input[i..i + 2]);
-                i += 2;
+            if b == b'\\' {
+                let next = advance_escape(input, i);
+                out.push_str(&input[i..next]);
+                i = next;
                 continue;
             }
             if b == quote {
                 quote = 0;
+                out.push(b as char);
+                i += 1;
+            } else {
+                let next = advance_char(input, i);
+                out.push_str(&input[i..next]);
+                i = next;
             }
-            let ch = input[i..].chars().next().unwrap_or_default();
-            out.push(ch);
-            i += ch.len_utf8();
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -704,15 +733,11 @@ fn strip_inline_comments(input: &str) -> String {
             out.push(b as char);
             i += 1;
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
+            i = skip_block_comment(input, i);
         } else {
-            let ch = input[i..].chars().next().unwrap_or_default();
-            out.push(ch);
-            i += ch.len_utf8();
+            let next = advance_char(input, i);
+            out.push_str(&input[i..next]);
+            i = next;
         }
     }
     out
@@ -813,8 +838,8 @@ fn parse_selector(input: &str, budget: &mut Budget) -> Result<Option<Selector>> 
 
         let (compound, next_pos) = parse_compound(input, pos, 0, budget)?;
         if next_pos == pos {
-            // Unrecognized character in selector: skip one byte to guarantee progress.
-            pos += 1;
+            // Unrecognized character in selector: skip one full UTF-8 char to guarantee progress.
+            pos = advance_char(input, pos);
             continue;
         }
         pos = next_pos;
@@ -927,7 +952,7 @@ fn parse_compound(
                 let (inner, after_inner) = parse_compound(input, pos, not_depth + 1, budget)?;
                 pos = after_inner;
                 while pos < bytes.len() && bytes[pos] != b')' {
-                    pos += 1;
+                    pos = advance_char(input, pos);
                 }
                 if bytes.get(pos) == Some(&b')') {
                     pos += 1;
@@ -942,11 +967,18 @@ fn parse_compound(
                     pos += 1;
                     while pos < bytes.len() && depth > 0 {
                         match bytes[pos] {
-                            b'(' => depth += 1,
-                            b')' => depth -= 1,
-                            _ => {}
+                            b'(' => {
+                                depth += 1;
+                                pos += 1;
+                            }
+                            b')' => {
+                                depth -= 1;
+                                pos += 1;
+                            }
+                            _ => {
+                                pos = advance_char(input, pos);
+                            }
                         }
-                        pos += 1;
                     }
                 }
                 if !name.is_empty() {
