@@ -1,0 +1,998 @@
+use crate::budget::Budget;
+use crate::bytes::Cursor;
+use crate::error::{Result, malformed};
+use crate::resource::Resource;
+
+/// Most image references in one `.vcss_c` header.
+const MAX_IMAGES: usize = 16_384;
+/// Largest CSS payload accepted by the parser.
+const MAX_CSS_BYTES: usize = 16 << 20;
+/// Most style rules in one stylesheet.
+const MAX_RULES: usize = 65_536;
+/// Most `@import` directives in one stylesheet.
+const MAX_IMPORTS: usize = 1024;
+/// Most `@define` variables in one stylesheet.
+const MAX_DEFINES: usize = 16_384;
+/// Most `@keyframes` blocks in one stylesheet.
+const MAX_KEYFRAMES: usize = 4096;
+/// Most comma-separated selectors on a single rule.
+const MAX_SELECTORS_PER_RULE: usize = 256;
+/// Most combinator-separated compound segments in a single selector.
+const MAX_SEGMENTS_PER_SELECTOR: usize = 64;
+/// Most classes or pseudo-classes in one compound selector.
+const MAX_SIMPLE_SELECTORS: usize = 64;
+/// Most declarations in a single rule or keyframe stop.
+const MAX_DECLARATIONS_PER_RULE: usize = 512;
+/// Deepest `:not(...)` nesting allowed in a selector.
+const MAX_NOT_DEPTH: usize = 4;
+
+/// A compiled Panorama stylesheet (`.vcss_c`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Stylesheet {
+    /// CRC32 stored in the `.vcss_c` `DATA` header (`0` when parsed from raw CSS text).
+    pub crc32: u32,
+    /// Referenced image paths and dimensions from the `.vcss_c` `DATA` header.
+    pub images: Vec<ImageRef>,
+    /// Paths named by `@import` directives, in document order.
+    pub imports: Vec<String>,
+    /// `@define name: value;` variables, in document order.
+    pub defines: Vec<Define>,
+    /// Style rules in document order.
+    pub rules: Vec<Rule>,
+    /// `@keyframes` animation blocks in document order.
+    pub keyframes: Vec<Keyframes>,
+}
+
+/// One image entry from a `.vcss_c` `DATA` block header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct ImageRef {
+    /// Resource path (e.g. `panorama/images/topbar/topbar_png.vtex`).
+    pub path: String,
+    /// Authored width in pixels.
+    pub width: u16,
+    /// Authored height in pixels.
+    pub height: u16,
+    /// Image CRC32 recorded by Valve's resource compiler.
+    pub crc32: u32,
+}
+
+/// One `@define name: value;` constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Define {
+    /// Variable identifier without leading `@define`.
+    pub name: String,
+    /// Raw value text before substitution.
+    pub value: String,
+}
+
+/// One CSS style rule: one or more selectors and a list of declarations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Rule {
+    /// Comma-separated selectors that trigger this rule.
+    pub selectors: Vec<Selector>,
+    /// Property declarations inside `{ ... }`, in document order.
+    pub declarations: Vec<Declaration>,
+}
+
+/// One `property: value;` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Declaration {
+    /// Lowercased ASCII property name.
+    pub property: String,
+    /// Trimmed value string.
+    pub value: String,
+}
+
+/// One `@keyframes` animation block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Keyframes {
+    /// Animation name (unquoted).
+    pub name: String,
+    /// Keyframe stops (e.g. `0%`, `50%`, `100%`, `from`, `to`).
+    pub stops: Vec<KeyframeStop>,
+}
+
+/// One stop inside `@keyframes`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct KeyframeStop {
+    /// Stop selector text (e.g. `0%`, `100%`).
+    pub offset: String,
+    /// Declarations applied at this stop.
+    pub declarations: Vec<Declaration>,
+}
+
+/// A parsed selector chain from leftmost ancestor to rightmost subject.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct Selector {
+    /// Compound selectors ordered from ancestor to subject.
+    /// `segments[0].combinator` is `None`; subsequent segments carry the combinator linking them
+    /// to the preceding segment.
+    pub segments: Vec<SelectorSegment>,
+}
+
+impl Selector {
+    /// CSS specificity tuple `(ids, classes + pseudos, tags)`.
+    pub fn specificity(&self) -> (u32, u32, u32) {
+        let mut ids = 0u32;
+        let mut classes = 0u32;
+        let mut tags = 0u32;
+        for segment in &self.segments {
+            let (i, c, t) = segment.compound.specificity();
+            ids = ids.saturating_add(i);
+            classes = classes.saturating_add(c);
+            tags = tags.saturating_add(t);
+        }
+        (ids, classes, tags)
+    }
+}
+
+/// One link in a [`Selector`] chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct SelectorSegment {
+    /// Combinator separating the previous segment from this one (`None` for the first segment).
+    pub combinator: Option<Combinator>,
+    /// Compound selector matched against a single panel.
+    pub compound: CompoundSelector,
+}
+
+/// Relationship between two adjacent [`CompoundSelector`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum Combinator {
+    /// Whitespace combinator (`A B`): any descendant.
+    Descendant,
+    /// Child combinator (`A > B`): direct child only.
+    Child,
+}
+
+/// Simple selectors that must all match the same panel.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct CompoundSelector {
+    /// Optional element tag (`Panel`, `Label`, `DOTADashboard`, ...); `None` for `*` or omitted.
+    pub tag: Option<String>,
+    /// Optional `#id` matcher.
+    pub id: Option<String>,
+    /// `.class` matchers.
+    pub classes: Vec<String>,
+    /// Pseudo-class matchers (`:hover`, `:selected`, `:not(...)`, ...).
+    pub pseudos: Vec<PseudoClass>,
+}
+
+impl CompoundSelector {
+    /// CSS specificity contribution `(ids, classes + pseudos, tags)`.
+    pub fn specificity(&self) -> (u32, u32, u32) {
+        let mut ids = u32::from(self.id.is_some());
+        let mut classes = self.classes.len() as u32;
+        let mut tags = u32::from(self.tag.is_some());
+        for pseudo in &self.pseudos {
+            match pseudo {
+                PseudoClass::Not(inner) => {
+                    let (i, c, t) = inner.specificity();
+                    ids = ids.saturating_add(i);
+                    classes = classes.saturating_add(c);
+                    tags = tags.saturating_add(t);
+                }
+                _ => {
+                    classes = classes.saturating_add(1);
+                }
+            }
+        }
+        (ids, classes, tags)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tag.is_none()
+            && self.id.is_none()
+            && self.classes.is_empty()
+            && self.pseudos.is_empty()
+    }
+}
+
+/// Panorama pseudo-class matcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum PseudoClass {
+    /// `:hover`
+    Hover,
+    /// `:active`
+    Active,
+    /// `:selected`
+    Selected,
+    /// `:disabled`
+    Disabled,
+    /// `:enabled`
+    Enabled,
+    /// `:focus`
+    Focus,
+    /// `:descendantfocus`
+    DescendantFocus,
+    /// `:parentdisabled`
+    ParentDisabled,
+    /// `:not(<compound>)`
+    Not(Box<CompoundSelector>),
+    /// Any other pseudo-class token (stored lowercased without leading `:`).
+    Other(String),
+}
+
+/// Decodes a compiled `.vcss_c` file into a [`Stylesheet`].
+pub fn read_style(bytes: &[u8]) -> Result<Stylesheet> {
+    read_style_in(bytes, &mut Budget::named("vcss"))
+}
+
+/// Decodes a compiled `.vcss_c` file into a [`Stylesheet`] within `budget`.
+pub fn read_style_in(bytes: &[u8], budget: &mut Budget) -> Result<Stylesheet> {
+    let resource = Resource::parse(bytes)?;
+    style_from_resource(&resource, budget)
+}
+
+/// Decodes the `DATA` block of an already-parsed `.vcss_c` [`Resource`].
+pub fn style_from_resource(resource: &Resource<'_>, budget: &mut Budget) -> Result<Stylesheet> {
+    let data = resource
+        .block(b"DATA")
+        .ok_or_else(|| malformed("vcss", "missing DATA block"))?;
+    let mut c = Cursor::new(data, "vcss");
+    let crc32 = c.u32()?;
+    let image_count = usize::from(c.u16()?);
+    if image_count > MAX_IMAGES {
+        return Err(malformed(
+            "vcss",
+            format!("{image_count} images exceeds limit {MAX_IMAGES}"),
+        ));
+    }
+    budget.slots::<ImageRef>(image_count)?;
+    let mut images = Vec::with_capacity(image_count);
+    for _ in 0..image_count {
+        let path_bytes = c.cstr()?;
+        let path = budget.text(path_bytes)?;
+        let width = c.u16()?;
+        let height = c.u16()?;
+        let image_crc32 = c.u32()?;
+        images.push(ImageRef {
+            path,
+            width,
+            height,
+            crc32: image_crc32,
+        });
+    }
+    let css_bytes = c.rest();
+    if css_bytes.len() > MAX_CSS_BYTES {
+        return Err(malformed(
+            "vcss",
+            format!(
+                "CSS payload {} bytes exceeds {MAX_CSS_BYTES}",
+                css_bytes.len()
+            ),
+        ));
+    }
+    let css_text = std::str::from_utf8(css_bytes)
+        .map_err(|_| malformed("vcss", "CSS payload is not valid UTF-8"))?;
+    let mut sheet = parse_css_in(css_text, budget)?;
+    sheet.crc32 = crc32;
+    sheet.images = images;
+    Ok(sheet)
+}
+
+/// Parses raw Panorama CSS text into a [`Stylesheet`].
+pub fn parse_css(css: &str) -> Result<Stylesheet> {
+    parse_css_in(css, &mut Budget::named("vcss"))
+}
+
+/// Parses raw Panorama CSS text into a [`Stylesheet`] within `budget`.
+pub fn parse_css_in(css: &str, budget: &mut Budget) -> Result<Stylesheet> {
+    if css.len() > MAX_CSS_BYTES {
+        return Err(malformed(
+            "vcss",
+            format!("CSS text {} bytes exceeds {MAX_CSS_BYTES}", css.len()),
+        ));
+    }
+    let mut sheet = Stylesheet::default();
+    let mut parser = CssParser {
+        src: css,
+        pos: 0,
+        budget,
+    };
+    parser.parse_stylesheet(&mut sheet)?;
+    Ok(sheet)
+}
+
+struct CssParser<'a> {
+    src: &'a str,
+    pos: usize,
+    budget: &'a mut Budget,
+}
+
+impl<'a> CssParser<'a> {
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        let bytes = self.src.as_bytes();
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
+                self.pos += 2;
+                while self.pos + 1 < bytes.len()
+                    && !(bytes[self.pos] == b'*' && bytes[self.pos + 1] == b'/')
+                {
+                    self.pos += 1;
+                }
+                self.pos = (self.pos + 2).min(bytes.len());
+            } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'/') {
+                self.pos += 2;
+                while self.pos < bytes.len() && bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_stylesheet(&mut self, sheet: &mut Stylesheet) -> Result<()> {
+        // Skip optional UTF-8 BOM.
+        if self.rest().starts_with('\u{feff}') {
+            self.pos += '\u{feff}'.len_utf8();
+        }
+        loop {
+            self.skip_ws_and_comments();
+            let Some(b) = self.peek() else {
+                break;
+            };
+            if b == b';' || b == b'}' {
+                self.pos += 1;
+                continue;
+            }
+            if b == b'@' {
+                self.parse_at_rule(sheet)?;
+            } else {
+                self.parse_rule(sheet)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_at_rule(&mut self, sheet: &mut Stylesheet) -> Result<()> {
+        self.pos += 1; // consume '@'
+        let kw_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let keyword = &self.src[kw_start..self.pos];
+        self.skip_ws_and_comments();
+        if keyword.eq_ignore_ascii_case("define") {
+            let line = self.read_until_semicolon_or_brace();
+            if self.peek() == Some(b';') {
+                self.pos += 1;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim();
+                let value = value.trim();
+                if !name.is_empty() {
+                    if sheet.defines.len() >= MAX_DEFINES {
+                        return Err(malformed(
+                            "vcss",
+                            format!("more than {MAX_DEFINES} @define entries"),
+                        ));
+                    }
+                    self.budget.slots::<Define>(1)?;
+                    sheet.defines.push(Define {
+                        name: self.budget.copy(name)?,
+                        value: self.budget.copy(value)?,
+                    });
+                }
+            }
+        } else if keyword.eq_ignore_ascii_case("import") {
+            let line = self.read_until_semicolon_or_brace();
+            if self.peek() == Some(b';') {
+                self.pos += 1;
+            }
+            let target = unwrap_import_target(line.trim());
+            if !target.is_empty() {
+                if sheet.imports.len() >= MAX_IMPORTS {
+                    return Err(malformed(
+                        "vcss",
+                        format!("more than {MAX_IMPORTS} @import directives"),
+                    ));
+                }
+                self.budget.slots::<String>(1)?;
+                sheet.imports.push(self.budget.copy(target)?);
+            }
+        } else if keyword.eq_ignore_ascii_case("keyframes") {
+            self.parse_keyframes(sheet)?;
+        } else {
+            // Skip unknown at-rule safely: either up to ';' or balanced '{ ... }'.
+            let _ = self.read_until_semicolon_or_brace();
+            if self.peek() == Some(b';') {
+                self.pos += 1;
+            } else if self.peek() == Some(b'{') {
+                self.skip_balanced_block();
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_keyframes(&mut self, sheet: &mut Stylesheet) -> Result<()> {
+        let name_raw = self.read_until_semicolon_or_brace().trim();
+        let name_str = unquote(name_raw);
+        if self.peek() != Some(b'{') {
+            if self.peek() == Some(b';') {
+                self.pos += 1;
+            }
+            return Ok(());
+        }
+        self.pos += 1; // consume '{'
+        let mut stops = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                None => break,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(_) => {
+                    let offset_raw = self.read_until_semicolon_or_brace().trim();
+                    if self.peek() == Some(b'{') {
+                        self.pos += 1;
+                        let declarations = self.parse_declarations()?;
+                        if !offset_raw.is_empty() && stops.len() < MAX_DECLARATIONS_PER_RULE {
+                            self.budget.slots::<KeyframeStop>(1)?;
+                            stops.push(KeyframeStop {
+                                offset: self.budget.copy(offset_raw)?,
+                                declarations,
+                            });
+                        }
+                    } else if self.peek() == Some(b';') {
+                        self.pos += 1;
+                    } else if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if !name_str.is_empty() {
+            if sheet.keyframes.len() >= MAX_KEYFRAMES {
+                return Err(malformed(
+                    "vcss",
+                    format!("more than {MAX_KEYFRAMES} @keyframes blocks"),
+                ));
+            }
+            self.budget.slots::<Keyframes>(1)?;
+            sheet.keyframes.push(Keyframes {
+                name: self.budget.copy(name_str)?,
+                stops,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_rule(&mut self, sheet: &mut Stylesheet) -> Result<()> {
+        let header = self.read_until_semicolon_or_brace();
+        match self.peek() {
+            Some(b'{') => {
+                self.pos += 1;
+            }
+            Some(b';') => {
+                self.pos += 1;
+                return Ok(());
+            }
+            _ => return Ok(()),
+        }
+        let declarations = self.parse_declarations()?;
+        let selectors = parse_selector_list(header.trim(), self.budget)?;
+        if !selectors.is_empty() {
+            if sheet.rules.len() >= MAX_RULES {
+                return Err(malformed(
+                    "vcss",
+                    format!("more than {MAX_RULES} style rules"),
+                ));
+            }
+            self.budget.slots::<Rule>(1)?;
+            sheet.rules.push(Rule {
+                selectors,
+                declarations,
+            });
+        }
+        Ok(())
+    }
+
+    fn parse_declarations(&mut self) -> Result<Vec<Declaration>> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                None => break,
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(b';') => {
+                    self.pos += 1;
+                    continue;
+                }
+                Some(_) => {
+                    let raw = self.read_declaration_chunk();
+                    if self.peek() == Some(b';') {
+                        self.pos += 1;
+                    }
+                    let trimmed = raw.trim();
+                    if let Some((prop, val)) = trimmed.split_once(':') {
+                        let prop = prop.trim();
+                        let val = strip_inline_comments(val.trim());
+                        let val = val.trim();
+                        if !prop.is_empty() && !val.is_empty() {
+                            if out.len() >= MAX_DECLARATIONS_PER_RULE {
+                                return Err(malformed(
+                                    "vcss",
+                                    format!(
+                                        "more than {MAX_DECLARATIONS_PER_RULE} declarations in a rule"
+                                    ),
+                                ));
+                            }
+                            self.budget.slots::<Declaration>(1)?;
+                            let prop_lower = prop.to_ascii_lowercase();
+                            self.budget.string_of(prop_lower.len())?;
+                            out.push(Declaration {
+                                property: prop_lower,
+                                value: self.budget.copy(val)?,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads raw text up to `;`, `{`, or `}` (outside quotes and comments).
+    fn read_until_semicolon_or_brace(&mut self) -> &'a str {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        let mut quote = 0u8;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if quote != 0 {
+                if b == b'\\' && self.pos + 1 < bytes.len() {
+                    self.pos += 2;
+                    continue;
+                }
+                if b == quote {
+                    quote = 0;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = b;
+                self.pos += 1;
+            } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
+                self.pos += 2;
+                while self.pos + 1 < bytes.len()
+                    && !(bytes[self.pos] == b'*' && bytes[self.pos + 1] == b'/')
+                {
+                    self.pos += 1;
+                }
+                self.pos = (self.pos + 2).min(bytes.len());
+            } else if b == b';' || b == b'{' || b == b'}' {
+                break;
+            } else {
+                self.pos += 1;
+            }
+        }
+        &self.src[start..self.pos]
+    }
+
+    /// Reads one declaration up to `;` or `}` outside quotes (tolerates unmatched `(` in Valve
+    /// stylesheets so a single typo never swallows subsequent declarations).
+    fn read_declaration_chunk(&mut self) -> &'a str {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        let mut quote = 0u8;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if quote != 0 {
+                if b == b'\\' && self.pos + 1 < bytes.len() {
+                    self.pos += 2;
+                    continue;
+                }
+                if b == quote {
+                    quote = 0;
+                }
+                self.pos += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                quote = b;
+                self.pos += 1;
+            } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
+                self.pos += 2;
+                while self.pos + 1 < bytes.len()
+                    && !(bytes[self.pos] == b'*' && bytes[self.pos + 1] == b'/')
+                {
+                    self.pos += 1;
+                }
+                self.pos = (self.pos + 2).min(bytes.len());
+            } else if b == b';' || b == b'}' {
+                break;
+            } else {
+                self.pos += 1;
+            }
+        }
+        &self.src[start..self.pos]
+    }
+
+    fn skip_balanced_block(&mut self) {
+        let bytes = self.src.as_bytes();
+        if self.peek() != Some(b'{') {
+            return;
+        }
+        self.pos += 1;
+        let mut depth = 1usize;
+        let mut quote = 0u8;
+        while self.pos < bytes.len() && depth > 0 {
+            let b = bytes[self.pos];
+            if quote != 0 {
+                if b == b'\\' && self.pos + 1 < bytes.len() {
+                    self.pos += 2;
+                    continue;
+                }
+                if b == quote {
+                    quote = 0;
+                }
+                self.pos += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = b,
+                b'{' => depth += 1,
+                b'}' => depth -= 1,
+                _ => {}
+            }
+            self.pos += 1;
+        }
+    }
+}
+
+fn strip_inline_comments(input: &str) -> String {
+    if !input.contains("/*") {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut quote = 0u8;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push_str(&input[i..i + 2]);
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            let ch = input[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            out.push(b as char);
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            let ch = input[i..].chars().next().unwrap_or_default();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn unquote(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+fn unwrap_import_target(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("url(")
+        .or_else(|| trimmed.strip_prefix("URL("))
+        && let Some(inner) = rest.strip_suffix(')')
+    {
+        return unquote(inner.trim());
+    }
+    unquote(trimmed)
+}
+
+fn parse_selector_list(input: &str, budget: &mut Budget) -> Result<Vec<Selector>> {
+    let mut selectors = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let bytes = input.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b',' if paren_depth == 0 => {
+                if let Some(sel) = parse_selector(input[start..i].trim(), budget)? {
+                    if selectors.len() >= MAX_SELECTORS_PER_RULE {
+                        return Err(malformed(
+                            "vcss",
+                            format!("more than {MAX_SELECTORS_PER_RULE} selectors in a rule"),
+                        ));
+                    }
+                    budget.slots::<Selector>(1)?;
+                    selectors.push(sel);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(sel) = parse_selector(input[start..].trim(), budget)? {
+        if selectors.len() >= MAX_SELECTORS_PER_RULE {
+            return Err(malformed(
+                "vcss",
+                format!("more than {MAX_SELECTORS_PER_RULE} selectors in a rule"),
+            ));
+        }
+        budget.slots::<Selector>(1)?;
+        selectors.push(sel);
+    }
+    Ok(selectors)
+}
+
+fn parse_selector(input: &str, budget: &mut Budget) -> Result<Option<Selector>> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut segments = Vec::new();
+    let mut pending_combinator: Option<Combinator> = None;
+
+    while pos < bytes.len() {
+        let mut saw_ws = false;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            saw_ws = true;
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] == b'>' {
+            pending_combinator = Some(Combinator::Child);
+            pos += 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+        } else if saw_ws && !segments.is_empty() && pending_combinator.is_none() {
+            pending_combinator = Some(Combinator::Descendant);
+        }
+
+        let (compound, next_pos) = parse_compound(input, pos, 0, budget)?;
+        if next_pos == pos {
+            // Unrecognized character in selector: skip one byte to guarantee progress.
+            pos += 1;
+            continue;
+        }
+        pos = next_pos;
+        if compound.is_empty() {
+            continue;
+        }
+        if segments.len() >= MAX_SEGMENTS_PER_SELECTOR {
+            return Err(malformed(
+                "vcss",
+                format!("selector exceeds {MAX_SEGMENTS_PER_SELECTOR} segments"),
+            ));
+        }
+        let combinator = if segments.is_empty() {
+            None
+        } else {
+            Some(pending_combinator.unwrap_or(Combinator::Descendant))
+        };
+        pending_combinator = None;
+        budget.slots::<SelectorSegment>(1)?;
+        segments.push(SelectorSegment {
+            combinator,
+            compound,
+        });
+    }
+
+    if segments.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Selector { segments }))
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn parse_compound(
+    input: &str,
+    mut pos: usize,
+    not_depth: usize,
+    budget: &mut Budget,
+) -> Result<(CompoundSelector, usize)> {
+    let bytes = input.as_bytes();
+    let mut compound = CompoundSelector::default();
+    let mut simple_count = 0usize;
+
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() || b == b'>' || b == b',' || b == b')' {
+            break;
+        }
+        if b == b'*' {
+            pos += 1;
+            continue;
+        }
+        if b == b'#' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                pos += 1;
+            }
+            if pos > start {
+                compound.id = Some(budget.copy(&input[start..pos])?);
+            }
+        } else if b == b'.' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                pos += 1;
+            }
+            if pos > start {
+                simple_count += 1;
+                if simple_count > MAX_SIMPLE_SELECTORS {
+                    return Err(malformed(
+                        "vcss",
+                        format!("compound selector exceeds {MAX_SIMPLE_SELECTORS} parts"),
+                    ));
+                }
+                budget.slots::<String>(1)?;
+                compound.classes.push(budget.copy(&input[start..pos])?);
+            }
+        } else if b == b':' {
+            pos += 1;
+            if pos < bytes.len() && bytes[pos] == b':' {
+                pos += 1;
+            }
+            let start = pos;
+            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                pos += 1;
+            }
+            let name = &input[start..pos];
+            simple_count += 1;
+            if simple_count > MAX_SIMPLE_SELECTORS {
+                return Err(malformed(
+                    "vcss",
+                    format!("compound selector exceeds {MAX_SIMPLE_SELECTORS} parts"),
+                ));
+            }
+            if name.eq_ignore_ascii_case("not") && bytes.get(pos) == Some(&b'(') {
+                if not_depth >= MAX_NOT_DEPTH {
+                    return Err(malformed(
+                        "vcss",
+                        format!(":not() nesting exceeds {MAX_NOT_DEPTH}"),
+                    ));
+                }
+                pos += 1; // consume '('
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                let (inner, after_inner) = parse_compound(input, pos, not_depth + 1, budget)?;
+                pos = after_inner;
+                while pos < bytes.len() && bytes[pos] != b')' {
+                    pos += 1;
+                }
+                if bytes.get(pos) == Some(&b')') {
+                    pos += 1;
+                }
+                budget.slots::<PseudoClass>(1)?;
+                budget.slots::<CompoundSelector>(1)?;
+                compound.pseudos.push(PseudoClass::Not(Box::new(inner)));
+            } else {
+                // Skip optional functional pseudo-class arguments, e.g. `:nth-child(2n)`.
+                if bytes.get(pos) == Some(&b'(') {
+                    let mut depth = 1usize;
+                    pos += 1;
+                    while pos < bytes.len() && depth > 0 {
+                        match bytes[pos] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                }
+                if !name.is_empty() {
+                    budget.slots::<PseudoClass>(1)?;
+                    compound.pseudos.push(classify_pseudo(name, budget)?);
+                }
+            }
+        } else if is_ident_byte(b)
+            && compound.tag.is_none()
+            && compound.id.is_none()
+            && compound.classes.is_empty()
+            && compound.pseudos.is_empty()
+        {
+            let start = pos;
+            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+                pos += 1;
+            }
+            compound.tag = Some(budget.copy(&input[start..pos])?);
+        } else {
+            break;
+        }
+    }
+
+    Ok((compound, pos))
+}
+
+fn classify_pseudo(name: &str, budget: &mut Budget) -> Result<PseudoClass> {
+    if name.eq_ignore_ascii_case("hover") {
+        Ok(PseudoClass::Hover)
+    } else if name.eq_ignore_ascii_case("active") {
+        Ok(PseudoClass::Active)
+    } else if name.eq_ignore_ascii_case("selected") {
+        Ok(PseudoClass::Selected)
+    } else if name.eq_ignore_ascii_case("disabled") {
+        Ok(PseudoClass::Disabled)
+    } else if name.eq_ignore_ascii_case("enabled") {
+        Ok(PseudoClass::Enabled)
+    } else if name.eq_ignore_ascii_case("focus") {
+        Ok(PseudoClass::Focus)
+    } else if name.eq_ignore_ascii_case("descendantfocus") {
+        Ok(PseudoClass::DescendantFocus)
+    } else if name.eq_ignore_ascii_case("parentdisabled") {
+        Ok(PseudoClass::ParentDisabled)
+    } else {
+        let lower = name.to_ascii_lowercase();
+        budget.string_of(lower.len())?;
+        Ok(PseudoClass::Other(lower))
+    }
+}

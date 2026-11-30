@@ -73,6 +73,8 @@ pub mod material;
 pub mod meshopt;
 pub mod model;
 mod ntro;
+/// Panorama UI layouts (`.vxml_c`) and stylesheets (`.vcss_c`).
+pub mod panorama;
 /// Particle systems (`vpcf_c`): typed definitions of their emitters, initializers, operators,
 /// forces, renderers and children.
 pub mod particle;
