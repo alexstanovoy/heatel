@@ -12,6 +12,7 @@ use super::entities::EntityLump;
 use super::export::SkippedModel;
 use super::place::{self, Affine, IDENTITY};
 use crate::budget::Budget;
+use crate::coords::{max_ordered, min_ordered};
 use crate::error::{Error, Result, malformed};
 use crate::export::read_from_in;
 use crate::kv3::Value;
@@ -866,8 +867,8 @@ pub(super) fn bounds_of(points: &[[f32; 3]]) -> Option<Bounds> {
     for p in points {
         let b = out.get_or_insert([*p, *p]);
         for i in 0..3 {
-            b[0][i] = b[0][i].min(p[i]);
-            b[1][i] = b[1][i].max(p[i]);
+            b[0][i] = min_ordered(b[0][i], p[i]);
+            b[1][i] = max_ordered(b[1][i], p[i]);
         }
     }
     out
@@ -876,8 +877,8 @@ pub(super) fn bounds_of(points: &[[f32; 3]]) -> Option<Bounds> {
 fn union(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
     match (a, b) {
         (Some(a), Some(b)) => Some([
-            std::array::from_fn(|i| a[0][i].min(b[0][i])),
-            std::array::from_fn(|i| a[1][i].max(b[1][i])),
+            std::array::from_fn(|i| min_ordered(a[0][i], b[0][i])),
+            std::array::from_fn(|i| max_ordered(a[1][i], b[1][i])),
         ]),
         (a, b) => a.or(b),
     }
@@ -1428,5 +1429,19 @@ mod tests {
             .expect("budget exceeded")
             .to_string();
         assert!(err.contains("more than it may"), "{err}");
+    }
+    #[test]
+    fn world_bounds_order_signed_zero_extrema() {
+        for points in [[[0.0; 3], [-0.0; 3]], [[-0.0; 3], [0.0; 3]]] {
+            let points = std::hint::black_box(points);
+            for bounds in [
+                bounds_of(&points),
+                union(bounds_of(&points[..1]), bounds_of(&points[1..])),
+            ] {
+                let [min, max] = bounds.unwrap();
+                assert_eq!(min.map(f32::to_bits), [(-0.0f32).to_bits(); 3]);
+                assert_eq!(max.map(f32::to_bits), [0; 3]);
+            }
+        }
     }
 }

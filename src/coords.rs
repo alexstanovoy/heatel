@@ -10,6 +10,16 @@ pub(crate) fn finite(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
 }
 
+/// The lower ordered number, with -0.0 preceding +0.0. Callers exclude NaN.
+pub(crate) fn min_ordered(a: f32, b: f32) -> f32 {
+    if a.total_cmp(&b).is_le() { a } else { b }
+}
+
+/// The higher ordered number, with +0.0 following -0.0. Callers exclude NaN.
+pub(crate) fn max_ordered(a: f32, b: f32) -> f32 {
+    if a.total_cmp(&b).is_ge() { a } else { b }
+}
+
 /// Whether a bone rest scale is finite, non-zero, and invertible.
 pub(crate) fn valid_bone_scale(scale: f32) -> bool {
     scale.is_finite() && scale != 0.0 && scale.recip().is_finite()

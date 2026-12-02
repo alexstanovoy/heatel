@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use super::{JSON_ITEM, bad};
 use crate::anim::{Keys, MorphTrack};
+use crate::coords::{max_ordered, min_ordered};
 use crate::face::{Flex, Op, Target};
 use crate::{Budget, Result};
 
@@ -158,8 +159,8 @@ fn evaluate(ops: &[Op], controllers: &[f32], descs: &[f32], stack: &mut Vec<f32>
                     Op::Mul => a * b,
                     Op::Div if b <= 1e-4 => 0.0,
                     Op::Div => a / b,
-                    Op::Max => a.max(b),
-                    Op::Min => a.min(b),
+                    Op::Max => max_ordered(a, b),
+                    Op::Min => min_ordered(a, b),
                     _ => return Err(bad("invalid binary flex operation")),
                 }
             }
@@ -179,6 +180,18 @@ fn evaluate(ops: &[Op], controllers: &[f32], descs: &[f32], stack: &mut Vec<f32>
 mod tests {
     use super::*;
     use crate::face::Controller;
+
+    #[test]
+    fn flex_weight_comparisons_order_signed_zero() {
+        let mut stack = Vec::new();
+        for (a, b) in [(0.0, -0.0), (-0.0, 0.0)] {
+            for (op, expected) in [(Op::Min, -0.0f32), (Op::Max, 0.0f32)] {
+                let ops = std::hint::black_box([Op::Const(a), Op::Const(b), op]);
+                let weight = evaluate(&ops, &[], &[], &mut stack).unwrap();
+                assert_eq!(weight.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn bindings_follow_controller_names_and_mesh_target_order() {

@@ -21,7 +21,7 @@ use serde_json::{Value as Json, json};
 
 use crate::anim::{Clip, Keys};
 use crate::budget::Budget;
-use crate::coords::{multiply, rotate, valid_bone_scale};
+use crate::coords::{max_ordered, min_ordered, multiply, rotate, valid_bone_scale};
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
 use crate::material::{Images, Material, convert, extensions_used};
@@ -961,8 +961,8 @@ fn bounds(points: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
     let mut max = [f32::NEG_INFINITY; 3];
     for p in points {
         for i in 0..3 {
-            min[i] = min[i].min(p[i]);
-            max[i] = max[i].max(p[i]);
+            min[i] = min_ordered(min[i], p[i]);
+            max[i] = max_ordered(max[i], p[i]);
         }
     }
     (!points.is_empty()).then_some((min, max))
@@ -984,8 +984,8 @@ fn mesh_bounds(mesh: &Mesh) -> Option<([f32; 3], [f32; 3])> {
             continue;
         };
         for axis in 0..3 {
-            min[axis] = min[axis].min(low[axis]);
-            max[axis] = max[axis].max(high[axis]);
+            min[axis] = min_ordered(min[axis], low[axis]);
+            max[axis] = max_ordered(max[axis], high[axis]);
         }
     }
     min.iter()
@@ -1007,4 +1007,18 @@ fn inverse_bone(r: [f32; 4], t: [f32; 3], scale: f32) -> [f32; 16] {
     m[12..15].copy_from_slice(&moved.map(|v| -v / scale));
     m[15] = 1.0;
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounds;
+
+    #[test]
+    fn position_bounds_order_signed_zero_extrema() {
+        for points in [[[0.0; 3], [-0.0; 3]], [[-0.0; 3], [0.0; 3]]] {
+            let (min, max) = bounds(&std::hint::black_box(points)).unwrap();
+            assert_eq!(min.map(f32::to_bits), [(-0.0f32).to_bits(); 3]);
+            assert_eq!(max.map(f32::to_bits), [0; 3]);
+        }
+    }
 }
