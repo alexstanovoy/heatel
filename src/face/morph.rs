@@ -17,7 +17,7 @@ const WHAT: &str = "morph set";
 /// Most texels of a morph set's grid (its vertices), of flexes and of rectangles per flex; a hero
 /// head has ~4000 vertices and ~50 flexes of one rectangle each.
 const MAX_TEXELS: usize = 1 << 22;
-const MAX_FLEXES: usize = 256;
+const MAX_FLEXES: usize = 512;
 const MAX_RECTS: usize = 1 << 12;
 /// Most controllers, rules and operations of a rule.
 const MAX_CONTROLLERS: usize = 256;
@@ -136,9 +136,9 @@ impl MorphSet {
     ///
     /// # Errors
     ///
-    /// A grid without its size or past 4 Mi texels, more than 256 flexes or controllers, a
-    /// rectangle or controller without its numbers, and a rule that reads past the controllers
-    /// or flexes. A rule with an operation not known here is left out.
+    /// A grid without its size or past 4 Mi texels, more than 512 flexes or 256 controllers,
+    /// a rectangle or controller without its numbers, and a rule that reads past the
+    /// controllers or flexes. A rule with an operation not known here is left out.
     pub fn read(data: &Value, atlas: &str) -> Result<Self> {
         let (Some(width), Some(height)) =
             (data.usize_field("m_nWidth"), data.usize_field("m_nHeight"))
@@ -345,15 +345,15 @@ impl Flex {
     /// does not know are left out whole (their flex keeps its rest weight); a malformed one is
     /// an error.
     fn read(data: &Value) -> Result<Self> {
-        let descs: Vec<String> = data
-            .array("m_FlexDesc")
+        let descriptions = data.array("m_FlexDesc");
+        let list = data.array("m_FlexControllers");
+        if descriptions.len() > MAX_FLEXES || list.len() > MAX_CONTROLLERS {
+            return Err(malformed(WHAT, "too many flexes or controllers"));
+        }
+        let descs: Vec<_> = descriptions
             .iter()
             .map(|d| d.str_field("m_szFacs").unwrap_or_default().to_owned())
             .collect();
-        let list = data.array("m_FlexControllers");
-        if descs.len() > MAX_FLEXES || list.len() > MAX_CONTROLLERS {
-            return Err(malformed(WHAT, "too many flexes or controllers"));
-        }
         let controllers = list
             .iter()
             .map(|c| {

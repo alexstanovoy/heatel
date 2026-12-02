@@ -15,9 +15,11 @@ use crate::resource::Resource;
 use crate::vbib::{self, Buffer};
 use crate::vertices::{Vertices, convert};
 
-/// Most bytes a model's meshes may take as they are read: decoded buffers, converted vertices
-/// and draw calls' indices. The largest of the install's models takes ~20 MB.
-const MAX_MODEL_BYTES: usize = 128 << 20;
+/// Cumulative decode budget for model data, including source buffers, converted vertices and
+/// draw indices. Large Dota environment models need space for several such streams.
+const MAX_MODEL_BYTES: usize = 384 << 20;
+/// Each draw owns a copy of its index range, even when many draws reference the same range.
+const MAX_DRAW_INDEX_BYTES: usize = 128 << 20;
 
 /// A model (`vmdl_c`): its skeleton, render meshes and skins, in glTF's frame (metres, Y up).
 pub struct Model {
@@ -115,7 +117,8 @@ impl Model {
         (parent.is_none() && position.iter().all(|value| value.is_finite())).then_some(position)
     }
 
-    /// Reads the model of a parsed `vmdl_c`: its embedded meshes (meshopt, zstd or `VBIB` buffers), skeleton and skins. One larger than any of the game's is an error.
+    /// Reads the embedded meshes (meshopt, zstd or `VBIB` buffers), skeleton and skins of a
+    /// parsed `vmdl_c` within a cumulative 384 MiB decode budget.
     pub fn read(resource: &Resource) -> Result<Self> {
         Self::read_in(resource, &mut Budget::with_limit("model", MAX_MODEL_BYTES))
     }
@@ -151,6 +154,7 @@ impl Model {
         };
         let mut meshes = Vec::new();
         let mut attachments = Vec::new();
+        let mut draw_budget = Budget::with_limit("model draw indices", MAX_DRAW_INDEX_BYTES);
         for (i, embedded) in ctrl.array("embedded_meshes").iter().enumerate() {
             let index = number(embedded, &["m_nMeshIndex", "mesh_index"]).unwrap_or(i as i64);
             let in_lod = usize::try_from(index)
@@ -159,7 +163,13 @@ impl Model {
                 .is_none_or(|mask| mask >> lowest & 1 != 0);
             if in_lod {
                 let joints = remap.of(index, bones.len());
-                let (mesh, data) = read_mesh(resource, embedded, joints.as_deref(), budget)?;
+                let (mesh, data) = read_mesh(
+                    resource,
+                    embedded,
+                    joints.as_deref(),
+                    budget,
+                    &mut draw_budget,
+                )?;
                 add_attachments(&data, &bones, &mut attachments, budget)?;
                 meshes.push(mesh);
             }
@@ -397,6 +407,7 @@ fn read_mesh(
     embedded: &Value,
     joints: Option<&[u16]>,
     budget: &mut Budget,
+    draw_budget: &mut Budget,
 ) -> Result<(Mesh, Value)> {
     let name = budget.copy(
         ["m_Name", "name"]
@@ -437,7 +448,13 @@ fn read_mesh(
     let mut primitives = Vec::new();
     for object in data.array("m_sceneObjects") {
         for call in object.array("m_drawCalls") {
-            primitives.push(draw_call(call, &index_lists, &vertex_buffers, budget)?);
+            primitives.push(draw_call(
+                call,
+                &index_lists,
+                &vertex_buffers,
+                budget,
+                draw_budget,
+            )?);
         }
     }
     let atlas = embedded
@@ -481,6 +498,7 @@ fn draw_call(
     index_lists: &[Vec<u32>],
     vertex_buffers: &[Buffer],
     budget: &mut Budget,
+    draw_budget: &mut Budget,
 ) -> Result<Primitive> {
     let field = |key| {
         call.usize_field(key)
@@ -515,7 +533,9 @@ fn draw_call(
     let range = all
         .get(start..start.saturating_add(count))
         .ok_or_else(|| malformed("draw call", "indices past the buffer"))?;
-    budget.bytes(range.len() * 4)?;
+    let bytes = std::mem::size_of_val(range);
+    draw_budget.bytes(bytes)?;
+    budget.bytes(bytes)?;
     let mut indices = Vec::with_capacity(range.len());
     for &i in range {
         let vertex = base.checked_add(i as usize).filter(|&v| v < vertex_count);
