@@ -125,6 +125,9 @@ fn morph_targets(
         let (Some(set), [vertices]) = (&mesh.morph, mesh.vertices.as_slice()) else {
             continue;
         };
+        if mesh.draws().next().is_none() {
+            continue;
+        }
         let atlas = Texture::parse_in(
             &read_from_in(src, packages, &format!("{}_c", set.atlas), budget)?,
             budget,

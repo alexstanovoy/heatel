@@ -208,6 +208,7 @@ fn the_glb_writer_refuses_what_gltf_cannot_say() {
     assert!(write(vec![bone(None, [f32::NAN; 3])], fine(), &[]).is_err());
     assert!(write(Vec::new(), triangle(vec![0, 1, 3], 3), &[]).is_err());
     assert!(write(Vec::new(), triangle(vec![0, 1, 2], 2), &[]).is_err());
+    assert!(write(Vec::new(), triangle(vec![0, 1], 3), &[]).is_err());
     let colored = |name: &str| {
         let mut mesh = fine();
         mesh.vertices[0].extra.push(heatel::vertices::Attribute {

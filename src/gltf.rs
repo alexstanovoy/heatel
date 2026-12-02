@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use serde_json::{Value as Json, json};
 
 use crate::anim::{Clip, Keys};
+use crate::budget::Budget;
 use crate::coords::{multiply, rotate, valid_bone_scale};
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
@@ -205,7 +206,7 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
         root["skins"] = json!([{ "joints": joints, "inverseBindMatrices": ibm }]);
     }
     write_material_bindings(&mut root, &b.images.list);
-    Ok((container(&root, &b.buf.bin), b.images.list))
+    Ok((container(&root, &b.buf.bin)?, b.images.list))
 }
 
 /// Write the one-to-one texture and image tables and the extensions they and materials use.
@@ -251,11 +252,16 @@ fn push_child(node: &mut Json, child: usize) {
 }
 
 /// The `.glb` container: a header, the JSON chunk (space padded) and the binary chunk.
-fn container(root: &Json, bin: &[u8]) -> Vec<u8> {
+fn container(root: &Json, bin: &[u8]) -> Result<Vec<u8>> {
     let mut text = root.to_string().into_bytes();
-    text.resize(text.len().next_multiple_of(4), b' ');
+    let text_len = text.len().next_multiple_of(4);
     let data_len = bin.len().next_multiple_of(4);
-    let total = 12 + 8 + text.len() + if bin.is_empty() { 0 } else { 8 + data_len };
+    let bin_chunk = if bin.is_empty() { 0 } else { 8 + data_len };
+    let total = (20 + text_len).saturating_add(bin_chunk);
+    if total > MAX_GLB {
+        return Err(bad(format!("more than {MAX_GLB} bytes")));
+    }
+    text.resize(text_len, b' ');
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(b"glTF");
     out.extend_from_slice(&2u32.to_le_bytes());
@@ -269,7 +275,7 @@ fn container(root: &Json, bin: &[u8]) -> Vec<u8> {
         out.extend_from_slice(bin);
         out.resize(total, 0);
     }
-    out
+    Ok(out)
 }
 
 impl Builder {
@@ -582,7 +588,8 @@ fn finite<const N: usize>(values: &[[f32; N]]) -> bool {
 
 /// Whether the model and options hold only what glTF can say, within [`MAX_GLB`].
 fn check(model: &Model, options: &GltfOptions) -> Result<()> {
-    let mut size = options.name.len() + JSON_ITEM;
+    let mut budget = Budget::with_limit("glTF", MAX_GLB);
+    budget.bytes(options.name.len() + JSON_ITEM)?;
     for (i, bone) in model.bones.iter().enumerate() {
         if bone.parent.is_some_and(|p| p >= i) {
             return Err(bad(format!("bone {i} has parent {:?}", bone.parent)));
@@ -593,7 +600,7 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
         {
             return Err(bad(format!("bone {i} is not finite")));
         }
-        size += bone.name.len() + 64 + JSON_ITEM;
+        budget.bytes(bone.name.len() + 64 + JSON_ITEM)?;
     }
     for attachment in &model.attachments {
         if attachment.bone.is_some_and(|b| b >= model.bones.len()) {
@@ -605,7 +612,7 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
         if !finite(&[attachment.translation]) || !finite(&[attachment.rotation]) {
             return Err(bad(format!("attachment {} is not finite", attachment.name)));
         }
-        size += attachment.name.len() + 64 + JSON_ITEM;
+        budget.bytes(attachment.name.len() + 64 + JSON_ITEM)?;
     }
     let kept = model.meshes.iter().filter(|m| {
         options
@@ -614,16 +621,26 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
     });
     let mut made = std::collections::HashSet::new();
     for mesh in kept {
-        size += options.name.len() + mesh.name.len() + JSON_ITEM;
+        budget.bytes(options.name.len())?;
+        budget.bytes(mesh.name.len() + JSON_ITEM)?;
         for v in &mesh.vertices {
-            size += check_vertices(v, options.skeleton.then_some(model.bones.len()))?;
+            budget.bytes(check_vertices(
+                v,
+                options.skeleton.then_some(model.bones.len()),
+            )?)?;
         }
-        size += check_targets(mesh)?;
+        budget.bytes(check_targets(mesh)?)?;
         for (i, p) in mesh.primitives.iter().enumerate() {
             let count = mesh.vertices.get(p.vertices).map(Vertices::len);
             let count = count.ok_or_else(|| bad(format!("{}: draw call {i}", mesh.name)))?;
             if count == 0 || p.indices.is_empty() {
                 continue;
+            }
+            if !p.indices.len().is_multiple_of(3) {
+                return Err(bad(format!(
+                    "{}: draw call {i} has incomplete triangles",
+                    mesh.name
+                )));
             }
             if p.indices.iter().any(|&v| v as usize >= count) {
                 return Err(bad(format!(
@@ -634,7 +651,8 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
             if !p.tint.is_none_or(|t| finite(&[t])) {
                 return Err(bad(format!("{}: draw call {i}'s tint", mesh.name)));
             }
-            size += p.indices.len() * 4 + p.material.len() + 2 * JSON_ITEM;
+            budget.slots::<u32>(p.indices.len())?;
+            budget.bytes(p.material.len() + 2 * JSON_ITEM)?;
             // A material is written once per tint it is drawn with.
             let key = (
                 p.material.as_str(),
@@ -643,17 +661,14 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
             if let Some(m) = options.materials.get(&p.material)
                 && made.insert(key)
             {
-                size += m.json_size();
+                budget.bytes(m.json_size())?;
             }
         }
     }
     if options.skeleton {
         for clip in options.clips {
-            size += check_clip(clip, model.bones.len())?;
+            budget.bytes(check_clip(clip, model.bones.len())?)?;
         }
-    }
-    if size > MAX_GLB {
-        return Err(bad(format!("more than {MAX_GLB} bytes")));
     }
     Ok(())
 }
@@ -662,14 +677,16 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
 /// deltas.
 fn check_targets(mesh: &Mesh) -> Result<usize> {
     let n = mesh.vertices.first().map_or(0, Vertices::len);
-    let mut size = 0;
+    let mut size = 0usize;
     for target in &mesh.targets {
         let fits =
             mesh.vertices.len() == 1 && target.positions.len() == n && target.normals.len() == n;
         if !fits || !finite(&target.positions) || !finite(&target.normals) {
             return Err(bad(format!("{}: a morph target", mesh.name)));
         }
-        size += n * 24 + 4 * JSON_ITEM;
+        size = size
+            .saturating_add(n.saturating_mul(24))
+            .saturating_add(4 * JSON_ITEM);
     }
     Ok(size)
 }
@@ -713,8 +730,15 @@ fn check_vertices(v: &Vertices, bones: Option<usize>) -> Result<usize> {
     {
         return Err(bad(format!("a joint past {bones} bones")));
     }
-    let extra: usize = v.extra.iter().map(|a| a.name.len() + JSON_ITEM).sum();
-    Ok(n * (12 + 12 + 16 + 8 * v.uvs.len() + 16 * v.extra.len() + 24) + extra + 4 * JSON_ITEM)
+    let extra = v.extra.iter().fold(0usize, |count, attr| {
+        count.saturating_add(attr.name.len() + JSON_ITEM)
+    });
+    let stride = (12usize + 12 + 16 + 24)
+        .saturating_add(v.uvs.len().saturating_mul(8))
+        .saturating_add(v.extra.len().saturating_mul(16));
+    Ok(n.saturating_mul(stride)
+        .saturating_add(extra)
+        .saturating_add(4 * JSON_ITEM))
 }
 
 /// Whether an attribute glTF does not define for the writer may be called `name`: one of an
@@ -744,7 +768,12 @@ fn check_clip(clip: &crate::anim::Clip, bones: usize) -> Result<usize> {
             && times.iter().all(|t| t.is_finite() && *t >= 0.0)
             && times.windows(2).all(|w| w[0] < w[1])
             && finite(&keys.values);
-        ok.then(|| times.len() * 4 * (N + 1) + 4 * JSON_ITEM)
+        ok.then(|| {
+            times
+                .len()
+                .saturating_mul(4 * (N + 1))
+                .saturating_add(4 * JSON_ITEM)
+        })
     }
     let mut size = clip.name.len() + JSON_ITEM;
     for track in &clip.tracks {
@@ -754,7 +783,9 @@ fn check_clip(clip: &crate::anim::Clip, bones: usize) -> Result<usize> {
             keys(&track.scale),
         ];
         for s in sizes {
-            size += s.ok_or_else(|| bad(format!("clip {}: its keyframes", clip.name)))?;
+            size = size.saturating_add(
+                s.ok_or_else(|| bad(format!("clip {}: its keyframes", clip.name)))?,
+            );
         }
     }
     Ok(size)
