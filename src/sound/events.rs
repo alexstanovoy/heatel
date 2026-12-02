@@ -30,8 +30,10 @@ pub struct SoundEvent {
     /// The sound files (`sounds/weapons/hero/nevermore/attack01.vsnd`) one play picks among;
     /// none for a silent event.
     pub files: Vec<String>,
-    /// Volume, 1 being the file's.
+    /// Scalar volume, 1 being the file's.
     pub volume: Option<f32>,
+    /// Authored endpoints when the event specifies a volume range.
+    pub volume_range: Option<(f32, f32)>,
     /// Pitch, 1 being the file's.
     pub pitch: Option<f32>,
     /// How far a play's pitch varies from `pitch`: the lowest and highest offset.
@@ -182,6 +184,31 @@ fn shared(text: &str, budget: &mut Budget) -> Result<Arc<str>> {
     Ok(Arc::from(text))
 }
 
+#[derive(Default)]
+pub(super) struct EventVolume {
+    pub(super) scalar: Option<f32>,
+    pub(super) range: Option<(f32, f32)>,
+}
+
+pub(super) fn parse_volume(value: &Value) -> Option<EventVolume> {
+    let decimal = |text: &str| text.trim().parse::<f32>().ok().filter(|n| n.is_finite());
+    let mut volume = EventVolume::default();
+    match value {
+        Value::String(text) => match text.split_once(',') {
+            Some((first, last)) => volume.range = Some((decimal(first)?, decimal(last)?)),
+            None => volume.scalar = Some(decimal(text)?),
+        },
+        Value::Array(values) => {
+            let [first, last] = values.as_slice() else {
+                return None;
+            };
+            volume.range = Some((first.finite_f32()?, last.finite_f32()?));
+        }
+        value => volume.scalar = Some(value.finite_f32()?),
+    }
+    Some(volume)
+}
+
 fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
     let kept_name = budget.copy(name)?;
     let files = files(v.get("vsnd_files"), budget)?;
@@ -209,23 +236,23 @@ fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
         Some(narrowed)
     };
     let jitter = number("pitch_rand_min").zip(number("pitch_rand_max"));
-    // A volume that is not a number (a range string, say) would play at the file's level
-    // unnoticed, so it is refused: no event of Dota's install states one.
-    if v.get("volume")
-        .is_some_and(|volume| volume.as_f64().is_none())
-    {
-        return Err(malformed(
-            "vsndevts",
-            format!("event {name}: its volume is not a number"),
-        ));
-    }
+    let volume = match v.get("volume") {
+        Some(value) => parse_volume(value).ok_or_else(|| {
+            malformed(
+                "vsndevts",
+                format!("event {name}: invalid volume or volume range"),
+            )
+        })?,
+        None => EventVolume::default(),
+    };
     let mut limits = limits(|key| v.get(key));
     limits.limiter_event_name = limiter_event_name;
     let event = SoundEvent {
         name: kept_name,
         kind: kind.unwrap_or_default(),
         files,
-        volume: number("volume"),
+        volume: volume.scalar,
+        volume_range: volume.range,
         pitch: number("pitch"),
         pitch_jitter: jitter,
         sound_level: number("soundlevel"),

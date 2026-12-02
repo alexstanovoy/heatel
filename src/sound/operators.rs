@@ -10,6 +10,8 @@ use crate::kv3::Value;
 pub struct SoundPlayback<'a> {
     /// Base volume.
     pub volume: Option<f32>,
+    /// Authored endpoints when the event specifies a volume range.
+    pub volume_range: Option<(f32, f32)>,
     /// Minimum random volume offset.
     pub volume_rand_min: Option<f32>,
     /// Maximum random volume offset.
@@ -175,8 +177,13 @@ impl<'a> ResolvedSoundEvent<'a> {
 
     /// Effective playback settings.
     pub fn playback(&self) -> SoundPlayback<'a> {
+        let volume = self
+            .get("volume")
+            .and_then(super::events::parse_volume)
+            .unwrap_or_default();
         SoundPlayback {
-            volume: self.number("volume"),
+            volume: volume.scalar,
+            volume_range: volume.range,
             volume_rand_min: self.number("volume_rand_min"),
             volume_rand_max: self.number("volume_rand_max"),
             pitch: self.number("pitch"),
