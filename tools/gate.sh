@@ -4,12 +4,13 @@
 #   tools/gate.sh
 #
 # Steps: ignored-audit (every #[ignore]d test has a step that runs it), fuzz-check (the fuzz targets compile), clippy and test
-# (all features, profile test-release), install-tests (the ignored tests that read a Dota 2 install; no install fails the gate),
-# deny, then fmt (last: it changes no code).
+# (all features, profile test-release), fixture verification, install-tests (ignored asset suites),
+# determinism-pins (two more processes per pin suite), deny, then fmt.
 # A step that does not run fails the gate; nothing is skipped quietly.
 # Environment:
 #   HEATEL_DOTA_PATH=DIR  the `dota 2 beta` folder, when it is not in the usual Steam places
 #   GATE_STEP_LOG=FILE   append the seconds each step took to FILE (tab separated)
+#   HEATEL_S2V_FIXTURES_DIR=DIR  the pinned cache, when it is not under temp/s2v-fixtures
 #   GATE_LOGS=DIR        where each step's output goes (default: temp/gate under the repository)
 # Prints GATE-OK when every step ran and passed, GATE-FAIL <step> (with the tail of its output) otherwise.
 set -uo pipefail
@@ -44,6 +45,16 @@ has_install() {
     return 1
 }
 
+repeat_pins() {
+    local run
+    for run in 2 3; do
+        echo "Pin process $run of 3 (synthetic)"
+        cargo test --profile test-release --all-features --test determinism_pins || return
+        echo "Pin process $run of 3 (Dota and Source2Viewer)"
+        cargo test --release --all-features --test determinism_pins -- --ignored || return
+    done
+}
+
 step ignored-audit tools/ignored_audit.sh
 step fuzz-check fuzz/fuzz.sh check
 step clippy cargo clippy --all-targets --all-features -- -D warnings
@@ -52,7 +63,9 @@ if ! has_install; then
     echo "GATE-FAIL install-tests (no Dota 2 install: the ignored tests that read it cannot run)"
     exit 1
 fi
+step s2v-verify tools/fetch_s2v_fixtures.sh --verify
 step install-tests cargo test --release --all-features -- --ignored
+step determinism-pins repeat_pins
 step deny cargo deny check
 step fmt cargo fmt --check
 echo "GATE-OK"
