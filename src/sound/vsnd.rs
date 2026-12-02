@@ -83,6 +83,9 @@ impl<'a> Sound<'a> {
                 resource.version(),
             )?,
         };
+        if !info.duration.is_finite() || info.duration < 0.0 {
+            return Err(malformed(WHAT, "invalid sound duration"));
+        }
         let data = audio.get(..info.size).ok_or_else(|| {
             malformed(
                 WHAT,
@@ -480,6 +483,43 @@ mod tests {
         extended.swap(0, 1);
         assert!(!accepts(&extended, 0, 16000));
         assert!(!accepts(&coefficients, 0, 0));
+    }
+
+    #[test]
+    fn audit_stream_durations_are_finite_nonnegative_seconds() {
+        let mut file = 76u32.to_le_bytes().to_vec();
+        file.extend([12, 0, 4, 0]);
+        file.extend([8u32, 1].into_iter().flat_map(u32::to_le_bytes));
+        file.extend(b"DATA");
+        file.extend([8u32, 48].into_iter().flat_map(u32::to_le_bytes));
+        file.extend(
+            [
+                8000u32 | 1 << 24,
+                u32::MAX,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                u32::MAX,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes),
+        );
+        assert_eq!(
+            Sound::parse(&file, &mut Budget::default())
+                .unwrap()
+                .duration(),
+            0.0
+        );
+        for value in [f32::NAN, f32::INFINITY, -1.0] {
+            file[40..44].copy_from_slice(&value.to_le_bytes());
+            assert!(Sound::parse(&file, &mut Budget::default()).is_err());
+        }
     }
 
     #[test]
