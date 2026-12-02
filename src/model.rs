@@ -154,16 +154,13 @@ impl Model {
         budget: &mut Budget,
     ) -> Result<Self> {
         let bones = skeleton(data, budget)?;
-        let masks = integers(data.array("m_refLODGroupMasks"));
+        let masks = integers(data.array("m_refLODGroupMasks"), budget)?;
         let lowest = masks
             .iter()
             .fold(0, |all, m| all | m)
             .trailing_zeros()
             .min(63);
-        let remap = Remap {
-            starts: integers(data.array("m_remappingTableStarts")),
-            table: integers(data.array("m_remappingTable")),
-        };
+        let remap = Remap::read(data, bones.len(), budget)?;
         let mut meshes = Vec::new();
         let mut attachments = Vec::new();
         let mut draw_budget = Budget::with_limit("model draw indices", MAX_DRAW_INDEX_BYTES);
@@ -174,11 +171,11 @@ impl Model {
                 .and_then(|i| masks.get(i))
                 .is_none_or(|mask| mask >> lowest & 1 != 0);
             if in_lod {
-                let joints = remap.of(index, bones.len());
+                budget.slots::<Mesh>(1)?;
                 let (mesh, data) = read_mesh(
                     resource,
                     embedded,
-                    joints.as_deref(),
+                    remap.of(index),
                     budget,
                     &mut draw_budget,
                 )?;
@@ -216,8 +213,11 @@ impl Model {
     }
 }
 
-fn integers(values: &[Value]) -> Vec<i64> {
-    values.iter().filter_map(Value::as_i64).collect()
+fn integers(values: &[Value], budget: &mut Budget) -> Result<Vec<i64>> {
+    budget.slots::<i64>(values.len())?;
+    let mut result = Vec::with_capacity(values.len());
+    result.extend(values.iter().filter_map(Value::as_i64));
+    Ok(result)
 }
 
 /// The first of `keys` present as an integer (newer and older models name fields differently).
@@ -229,11 +229,26 @@ fn number(value: &Value, keys: &[&str]) -> Option<i64> {
 /// Per mesh, the model bones its vertex bone indices stand for.
 struct Remap {
     starts: Vec<i64>,
-    table: Vec<i64>,
+    table: Vec<u16>,
 }
 
 impl Remap {
-    fn of(&self, mesh: i64, bones: usize) -> Option<Vec<u16>> {
+    fn read(data: &Value, bones: usize, budget: &mut Budget) -> Result<Self> {
+        let starts = integers(data.array("m_remappingTableStarts"), budget)?;
+        let source = data.array("m_remappingTable");
+        budget.slots::<u16>(source.len())?;
+        // An entry that cannot map to a model bone clamps to bone 0.
+        let mut table = Vec::with_capacity(source.len());
+        table.extend(source.iter().filter_map(Value::as_i64).map(|bone| {
+            u16::try_from(bone)
+                .ok()
+                .filter(|&bone| usize::from(bone) < bones)
+                .unwrap_or(0)
+        }));
+        Ok(Self { starts, table })
+    }
+
+    fn of(&self, mesh: i64) -> Option<&[u16]> {
         let i = usize::try_from(mesh).ok()?;
         let start = usize::try_from(*self.starts.get(i)?).ok()?;
         let end = self
@@ -241,19 +256,7 @@ impl Remap {
             .get(i + 1)
             .and_then(|&e| usize::try_from(e).ok())
             .unwrap_or(self.table.len());
-        let slice = self.table.get(start..end)?;
-        // An index the table cannot map clamps to bone 0, as in Valve's reader.
-        Some(
-            slice
-                .iter()
-                .map(|&b| {
-                    u16::try_from(b)
-                        .ok()
-                        .filter(|&b| usize::from(b) < bones)
-                        .unwrap_or(0)
-                })
-                .collect(),
-        )
+        self.table.get(start..end)
     }
 }
 
@@ -548,6 +551,7 @@ fn draw_call(
     let bytes = std::mem::size_of_val(range);
     draw_budget.bytes(bytes)?;
     budget.bytes(bytes)?;
+    budget.slots::<Primitive>(1)?;
     let mut indices = Vec::with_capacity(range.len());
     for &i in range {
         let vertex = base.checked_add(i as usize).filter(|&v| v < vertex_count);
@@ -572,7 +576,7 @@ fn draw_call(
     Ok(Primitive {
         vertices,
         indices,
-        material: material.to_owned(),
+        material: budget.copy(material)?,
         tint,
     })
 }
