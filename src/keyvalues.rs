@@ -11,7 +11,8 @@
 //! # Ok::<(), heatel::Error>(())
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
@@ -54,11 +55,20 @@ pub enum Kv {
 
 /// A block's items in file order, each key's first place found by hash: a script may hold
 /// any number of keys, and each is looked up as it is read.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Block {
     items: Vec<(String, Kv)>,
     first: HashMap<String, usize>,
     conditions: Vec<(usize, String)>,
+}
+
+impl fmt::Debug for Block {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Block")
+            .field("items", &self.items)
+            .field("conditions", &self.conditions)
+            .finish()
+    }
 }
 
 impl Block {
@@ -347,10 +357,10 @@ fn close(stack: &mut Vec<Open>, budget: &mut Budget) -> Result<()> {
 }
 
 /// The localization's `"key" "value"` lines (`resource/localization/*_english.txt`), keys
-/// lower-cased, the first of a key kept, `\"` and `\n` in values unescaped.
-pub fn localization_table(text: &str) -> HashMap<String, String> {
+/// lower-cased and returned in key order, the first of a key kept, `\"` and `\n` in values unescaped.
+pub fn localization_table(text: &str) -> BTreeMap<String, String> {
     let bytes = text.as_bytes();
-    let mut table = HashMap::new();
+    let mut table = BTreeMap::new();
     // Each try starts at a line start.
     let mut at = 0;
     while at < bytes.len() {
@@ -400,6 +410,31 @@ fn localization_pair(text: &str, at: usize) -> Option<(&str, &str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_kv_debug_lists_authored_items_and_conditions() {
+        let node = parse_ordered(r#""z" "last" [$WIN32] "a" "first" "z" "again""#).unwrap();
+        assert_eq!(
+            format!("{node:?}"),
+            r#"Block(Block { items: [("z", Text("last")), ("a", Text("first")), ("z", Text("again"))], conditions: [(0, "[$WIN32]")] })"#,
+        );
+    }
+
+    #[test]
+    fn localization_iteration_is_sorted_and_retains_first_spelling() {
+        let input = "\"zulu\" \"z\"\n\"ALFA\" \"first\"\n\"bravo\" \"b\"\n\"alfa\" \"later\"\n\"charlie\" \"c\"\n\"delta\" \"d\"\n\"echo\" \"e\"\n\"foxtrot\" \"f\"\n\"golf\" \"g\"";
+        for _ in 0..4 {
+            let table = localization_table(input);
+            let keys: Vec<_> = table.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys,
+                [
+                    "alfa", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "zulu"
+                ]
+            );
+            assert_eq!(table["alfa"], "first");
+        }
+    }
 
     #[test]
     fn ordered_kv1_keeps_a_leading_escaped_quote_in_text() {

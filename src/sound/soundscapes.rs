@@ -6,6 +6,7 @@
 //! Every reader is strictly bounded in definition count, nesting depth, entry count, and work.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use crate::keyvalues::{Kv, parse_ordered};
 use crate::kv3::Value;
@@ -103,10 +104,18 @@ pub struct Soundscape {
 }
 
 /// A collection of parsed soundscape definitions indexed case-insensitively by name.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Soundscapes {
     scapes: Vec<Soundscape>,
     index: HashMap<String, usize>,
+}
+
+impl fmt::Debug for Soundscapes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Soundscapes")
+            .field("scapes", &self.scapes)
+            .finish()
+    }
 }
 
 impl Soundscapes {
@@ -589,6 +598,15 @@ impl Flatten<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundscape_debug_lists_definitions_in_source_order() {
+        let parsed = read_soundscapes(&[r#""zulu" {} "alfa" {}"#]);
+        assert_eq!(
+            format!("{parsed:?}"),
+            format!("Soundscapes {{ scapes: {:?} }}", parsed.iter()),
+        );
+    }
 
     const SCAPES: &str = r#"
 // the day

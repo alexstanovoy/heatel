@@ -123,7 +123,7 @@ fn entry(
     name: &str,
     title: &str,
     block: Option<&Kv>,
-    loc: &HashMap<String, String>,
+    loc: &BTreeMap<String, String>,
     variables: &HashMap<&str, &str>,
 ) -> Tooltip {
     let key = |suffix: &str| format!("{PREFIX}{name}{suffix}");
@@ -1181,8 +1181,7 @@ impl TooltipCatalog {
     /// individual hero scripts. Ability localization and the first definition win on duplicates.
     /// Hero files can be loaded directly from the VPK's `scripts/npc/heroes` directory.
     pub fn read(abilities: &[u8], dota: &[u8], scripts: &[&[u8]]) -> Result<Self> {
-        let mut localization: BTreeMap<_, _> =
-            localization_table(text(dota)?).into_iter().collect();
+        let mut localization = localization_table(text(dota)?);
         localization.extend(localization_table(text(abilities)?));
         let mut output = Self {
             localization,
