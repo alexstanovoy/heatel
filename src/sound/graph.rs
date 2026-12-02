@@ -137,8 +137,10 @@ struct Definitions {
 
 impl Definitions {
     fn add(&mut self, data: Value, format: &'static str, budget: &mut Budget) -> Result<()> {
-        let Value::Object(root) = data.into_unflagged() else {
-            return Err(malformed(format, "not an object"));
+        let root = match data.into_unflagged() {
+            Value::Object(root) => root,
+            Value::Null => return Ok(()),
+            _ => return Err(malformed(format, "not an object")),
         };
         let names = || {
             root.iter()

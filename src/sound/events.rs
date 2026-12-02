@@ -138,6 +138,9 @@ pub fn read_sound_events(resource: &Resource, budget: &mut Budget) -> Result<Vec
 }
 
 fn events_of(data: &Value, budget: &mut Budget) -> Result<Vec<SoundEvent>> {
+    if matches!(data.unflagged(), Value::Null) {
+        return Ok(Vec::new());
+    }
     let root = data
         .as_object()
         .ok_or_else(|| malformed("vsndevts", "not an object"))?;
@@ -518,5 +521,15 @@ mod tests {
             err.contains("dota_x") && err.contains("distance_max does not fit"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn null_root_vsndevts_reads_as_empty_dictionary() {
+        let events = events_of(&Value::Null, &mut Budget::default()).unwrap();
+        assert!(events.is_empty());
+        let mut graph = crate::sound::SoundEventGraph::default();
+        graph
+            .add_events(Value::Null, &mut Budget::default())
+            .unwrap();
     }
 }

@@ -112,10 +112,14 @@ impl SoundMixer {
     }
 }
 
-/// Reads `scripts/soundmixers.txt` within `budget`. Counts are bounded, and a number that is not
-/// finite refuses the file. The mixer copies texts of the parsed document, each once at most, so
-/// what the parse took is charged again before it is built.
+/// Reads `scripts/soundmixers.txt` within `budget` (both KV3 and legacy Source 1 tabular text
+/// formats). Counts are bounded, and a number that is not finite refuses the file. The mixer
+/// copies texts of the parsed document, each once at most, so what the parse took is charged again
+/// before it is built.
 pub fn read_sound_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
+    if is_legacy_mixer_text(bytes) {
+        return read_legacy_mixer(bytes, budget);
+    }
     let before = budget.spent();
     let document = parse_text_in(bytes, budget)?;
     budget.charge(budget.spent() - before)?;
@@ -270,6 +274,308 @@ fn layer_of(name: &str, v: &Value) -> Result<MixLayer> {
     })
 }
 
+/// Whether `bytes` begins with a legacy Source 1 section header (e.g. `"MixGroups"`) rather than
+/// a KV3 `<!-- kv3 ... -->` header or `{ ... }` object.
+fn is_legacy_mixer_text(bytes: &[u8]) -> bool {
+    let Ok(text) = crate::keyvalues::text(bytes) else {
+        return false;
+    };
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        return !trimmed.starts_with("<!--") && !trimmed.starts_with('{');
+    }
+    false
+}
+
+fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
+    let text = crate::keyvalues::text(bytes)?;
+    budget.charge(text.len())?;
+
+    let mut groups: Vec<MixGroup> = Vec::new();
+    let mut mixes: Vec<Mix> = Vec::new();
+    let mut layers: Vec<MixLayer> = Vec::new();
+
+    enum Section {
+        None,
+        MixGroups,
+        SoundMixers,
+        MixLayers,
+        LayerTriggers,
+        Skip,
+    }
+
+    let mut section = Section::None;
+    let mut pending_header: Option<String> = None;
+    let mut depth: usize = 0;
+
+    for raw_line in text.lines() {
+        let tokens = tokenize_legacy_line(raw_line)?;
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            match tokens[idx].as_str() {
+                "{" => {
+                    if depth == 0 {
+                        section = match pending_header.take().as_deref() {
+                            Some(s) if s.eq_ignore_ascii_case("MixGroups") => Section::MixGroups,
+                            Some(s) if s.eq_ignore_ascii_case("SoundMixers") => {
+                                Section::SoundMixers
+                            }
+                            Some(s) if s.eq_ignore_ascii_case("MixLayers") => Section::MixLayers,
+                            Some(s) if s.eq_ignore_ascii_case("LayerTriggers") => {
+                                Section::LayerTriggers
+                            }
+                            _ => Section::Skip,
+                        };
+                    } else if depth == 1 {
+                        let name = pending_header.take().unwrap_or_default();
+                        match section {
+                            Section::SoundMixers => {
+                                if mixes.len() >= MAX_MIXES {
+                                    return Err(malformed(
+                                        "soundmixers",
+                                        "more mixes than any file has",
+                                    ));
+                                }
+                                budget.slots::<Mix>(1)?;
+                                mixes.push(Mix {
+                                    name: budget.copy(&name)?,
+                                    levels: Vec::new(),
+                                });
+                            }
+                            Section::MixLayers => {
+                                if layers.len() >= MAX_LAYERS {
+                                    return Err(malformed(
+                                        "soundmixers",
+                                        "more layers than any file has",
+                                    ));
+                                }
+                                budget.slots::<MixLayer>(1)?;
+                                layers.push(MixLayer {
+                                    name: budget.copy(&name)?,
+                                    levels: Vec::new(),
+                                    triggers: Vec::new(),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    depth += 1;
+                    idx += 1;
+                }
+                "}" => {
+                    if depth == 0 {
+                        return Err(malformed("soundmixers", "unexpected closing brace"));
+                    }
+                    depth -= 1;
+                    pending_header = None;
+                    if depth == 0 {
+                        section = Section::None;
+                    }
+                    idx += 1;
+                }
+                _ => {
+                    let row = &tokens[idx..];
+                    if depth == 0
+                        || (depth == 1
+                            && matches!(section, Section::SoundMixers | Section::MixLayers))
+                    {
+                        pending_header = Some(row[0].clone());
+                        idx += 1;
+                        continue;
+                    }
+                    // Consume the rest of this line as a tabular row (stop before any inline brace).
+                    let end = row
+                        .iter()
+                        .position(|t| t == "{" || t == "}")
+                        .unwrap_or(row.len());
+                    let cols = &row[..end];
+                    match (depth, &section) {
+                        (1, Section::MixGroups) => {
+                            if cols.len() < 11 {
+                                return Err(malformed("soundmixers", "incomplete MixGroups row"));
+                            }
+                            if groups.len() >= MAX_GROUPS {
+                                return Err(malformed(
+                                    "soundmixers",
+                                    "more MixGroups than any file has",
+                                ));
+                            }
+                            if cols[0].is_empty() {
+                                return Err(malformed("soundmixers", "a mix group has no name"));
+                            }
+                            budget.slots::<MixGroup>(1)?;
+                            groups.push(MixGroup {
+                                name: budget.copy(&cols[0])?,
+                                path_substring: budget.copy(&cols[1])?,
+                                class_substring: budget.copy(&cols[2])?,
+                                sound_level_min: if cols[4].is_empty() {
+                                    None
+                                } else {
+                                    Some(parse_legacy_f32(&cols[4], "sndlvl_min")?)
+                                },
+                                priority: parse_legacy_f32(&cols[6], "priority")? as i32,
+                                is_ducked: parse_legacy_f32(&cols[7], "is_ducked")? != 0.0,
+                                causes_ducking: parse_legacy_f32(&cols[8], "causes_ducking")?
+                                    != 0.0,
+                                duck_to_percent: parse_legacy_f32(&cols[9], "duck_to_percent")?,
+                                ducker_threshold: parse_legacy_f32(&cols[10], "ducker_threshold")?,
+                            });
+                        }
+                        (2, Section::SoundMixers) => {
+                            let Some(mix) = mixes.last_mut() else {
+                                return Err(malformed("soundmixers", "level outside mix"));
+                            };
+                            if mix.levels.len() >= MAX_GROUPS {
+                                return Err(malformed(
+                                    "soundmixers",
+                                    "more levels than any file has",
+                                ));
+                            }
+                            mix.levels.push(parse_legacy_level(cols, budget)?);
+                        }
+                        (2, Section::MixLayers) => {
+                            let Some(layer) = layers.last_mut() else {
+                                return Err(malformed("soundmixers", "level outside layer"));
+                            };
+                            if layer.levels.len() >= MAX_GROUPS {
+                                return Err(malformed(
+                                    "soundmixers",
+                                    "more levels than any file has",
+                                ));
+                            }
+                            layer.levels.push(parse_legacy_level(cols, budget)?);
+                        }
+                        (1, Section::LayerTriggers) => {
+                            if cols.len() < 6 {
+                                return Err(malformed(
+                                    "soundmixers",
+                                    "incomplete LayerTriggers row",
+                                ));
+                            }
+                            if let Some(layer) = layers
+                                .iter_mut()
+                                .find(|layer| layer.name.eq_ignore_ascii_case(&cols[0]))
+                            {
+                                if layer.triggers.len() >= MAX_TRIGGERS {
+                                    return Err(malformed(
+                                        "soundmixers",
+                                        "more Triggers than any file has",
+                                    ));
+                                }
+                                budget.slots::<LayerTrigger>(1)?;
+                                layer.triggers.push(LayerTrigger {
+                                    trigger: budget.copy(&cols[1])?,
+                                    threshold: parse_legacy_f32(&cols[2], "threshold")?,
+                                    amount: parse_legacy_f32(&cols[3], "mixamount")?,
+                                    attack: max_ordered(parse_legacy_f32(&cols[4], "attack")?, 0.0),
+                                    release: max_ordered(
+                                        parse_legacy_f32(&cols[5], "release")?,
+                                        0.0,
+                                    ),
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    idx += end;
+                }
+            }
+        }
+    }
+    if depth != 0 {
+        return Err(malformed("soundmixers", "unclosed block"));
+    }
+    if groups.is_empty() {
+        return Err(malformed("soundmixers", "no MixGroups list"));
+    }
+    Ok(SoundMixer {
+        groups,
+        mixes,
+        layers,
+    })
+}
+
+fn parse_legacy_level(cols: &[String], budget: &mut Budget) -> Result<GroupLevel> {
+    if cols.len() < 2 {
+        return Err(malformed("soundmixers", "incomplete level row"));
+    }
+    budget.slots::<GroupLevel>(1)?;
+    Ok(GroupLevel {
+        group: budget.copy(&cols[0])?,
+        volume: parse_legacy_f32(&cols[1], "vol")?,
+        level: cols
+            .get(2)
+            .map_or(Ok(1.0), |v| parse_legacy_f32(v, "lvl"))?,
+        mute: cols
+            .get(5)
+            .map_or(Ok(0.0), |v| parse_legacy_f32(v, "mute"))?,
+    })
+}
+
+fn parse_legacy_f32(text: &str, key: &str) -> Result<f32> {
+    let value: f64 = text
+        .trim()
+        .parse()
+        .map_err(|_| malformed("soundmixers", format!("{key} is not a number")))?;
+    if !value.is_finite() {
+        return Err(malformed("soundmixers", format!("{key} is not a number")));
+    }
+    let narrowed = value as f32;
+    if !narrowed.is_finite() {
+        return Err(malformed(
+            "soundmixers",
+            format!("{key} does not fit a number"),
+        ));
+    }
+    Ok(narrowed)
+}
+
+fn tokenize_legacy_line(line: &str) -> Result<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            b'/' if bytes.get(i + 1) == Some(&b'/') => break,
+            b'{' => {
+                out.push("{".to_owned());
+                i += 1;
+            }
+            b'}' => {
+                out.push("}".to_owned());
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                let end = line[start..]
+                    .find('"')
+                    .ok_or_else(|| malformed("soundmixers", "unterminated string"))?;
+                out.push(line[start..start + end].to_owned());
+                i = start + end + 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'{' | b'}' | b'"')
+                    && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
+                {
+                    i += 1;
+                }
+                out.push(line[start..i].to_owned());
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,5 +677,48 @@ mod tests {
         let err =
             read_sound_mixer(many.as_bytes(), &mut crate::budget::Budget::default()).unwrap_err();
         assert!(err.to_string().contains("more MixGroups"), "{err}");
+    }
+
+    #[test]
+    fn legacy_kv1_soundmixers_reads_groups_mixes_layers_and_triggers() {
+        let legacy = br#"// Source 1 mixer
+"MixGroups"
+{
+    "VO"      "vo/" "" "" "" "" "50" "0" "1" "90" "90"
+    "All"     ""    "" "" "1" "" "30" "1" "0" "80" "40"
+}
+"SoundMixers"
+{
+    "Default_Mix"
+    {
+        "VO"  ".6"
+        "All" "1.0" "1.0" "1.0" "0.0" "0.0"
+    }
+}
+"MixLayers"
+{
+    "VOIP"
+    {
+        "VO" 0.5 1.0 1.0 0.0 0.25
+    }
+}
+"LayerTriggers"
+{
+    "Voip" "VO" "0.2" "1.0" "1.0" "3.0"
+}
+"#;
+        let mixer = read_sound_mixer(legacy, &mut Budget::default()).unwrap();
+        assert_eq!(mixer.groups.len(), 2);
+        assert_eq!(mixer.groups[0].name, "VO");
+        assert_eq!(mixer.groups[0].path_substring, "vo/");
+        assert!(mixer.groups[0].causes_ducking);
+        assert_eq!(mixer.groups[1].sound_level_min, Some(1.0));
+        assert_eq!(mixer.mixes.len(), 1);
+        assert_eq!(mixer.mixes[0].levels.len(), 2);
+        assert!((mixer.mixes[0].levels[0].volume - 0.6).abs() < 1e-6);
+        assert_eq!(mixer.layers.len(), 1);
+        assert_eq!(mixer.layers[0].levels[0].mute, 0.25);
+        assert_eq!(mixer.layers[0].triggers.len(), 1);
+        assert_eq!(mixer.layers[0].triggers[0].release, 3.0);
     }
 }

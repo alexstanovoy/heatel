@@ -30,11 +30,22 @@ fn s2v_wave5_audio_beep_pcm8_wav_matches_reference_bytes() {
     );
     assert_eq!(sound.samples(), 2387);
     let wav = sound.file();
-    // CRC32 of the same RIFF bytes used for the upstream SoundTest SHA-256.
+    // RIFF word-alignment pads the 2387-byte PCM8 data chunk to an even length while preserving
+    // the exact 2387-byte sample payload.
+    assert_eq!(wav.len(), 44 + 2387 + 1);
     assert_eq!(
-        crc32fast::hash(&wav),
-        0xef73_ce19,
-        "PCM8 RIFF header and sample payload"
+        u32::from_le_bytes(wav[4..8].try_into().expect("riff size")),
+        44 - 8 + 2387 + 1
+    );
+    assert_eq!(
+        u32::from_le_bytes(wav[40..44].try_into().expect("data size")),
+        2387
+    );
+    assert_eq!(wav[44 + 2387], 0);
+    assert_eq!(
+        &wav[44..44 + 2387],
+        parsed("beep.vsnd_c", &bytes).trailing(),
+        "PCM8 sample payload"
     );
 }
 

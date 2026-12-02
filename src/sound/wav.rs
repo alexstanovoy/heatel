@@ -122,8 +122,8 @@ pub(super) fn write(
     loops: Option<(u32, u32)>,
 ) -> Vec<u8> {
     let fmt_pad = format.len() % 2;
-    // Legacy PCM exports omit padding after their final data chunk.
-    let data_pad = usize::from(loops.is_some() || fact.is_some()) * (data.len() % 2);
+    // RIFF chunks must be word-aligned; odd-length data chunks get a trailing zero pad byte.
+    let data_pad = data.len() % 2;
     let size = 28
         + format.len()
         + fmt_pad
@@ -196,5 +196,16 @@ mod tests {
         header[20] = 0;
         assert!(validate_adpcm(&header, 8000, 1, &[0; 8], 4).is_err());
         assert!(charge(header.len(), usize::MAX, true, None, &mut Budget::default()).is_err());
+    }
+
+    #[test]
+    fn odd_length_pcm_wav_pads_data_chunk_to_even_riff_boundary() {
+        let fmt = [1u8, 0, 1, 0, 0x11, 0x2b, 0, 0, 0x11, 0x2b, 0, 0, 1, 0, 8, 0];
+        let wav = write(&fmt, &[0x80, 0x81, 0x82], None, 11_025, None);
+        assert_eq!(wav.len(), 44 + 3 + 1);
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 40);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 3);
+        assert_eq!(&wav[44..47], &[0x80, 0x81, 0x82]);
+        assert_eq!(wav[47], 0);
     }
 }

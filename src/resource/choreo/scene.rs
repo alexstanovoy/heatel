@@ -13,7 +13,7 @@ pub(super) fn read(bytes: &[u8], strings: &[&str], budget: &mut Budget) -> Resul
         return Err(malformed(WHAT, "missing BVCD signature"));
     }
     let version = c.u8()?;
-    if !matches!(version, 8 | 17) {
+    if !matches!(version, 8 | 17 | 19) {
         return Err(malformed(
             WHAT,
             format!("unsupported BVCD version {version}"),
@@ -30,8 +30,8 @@ pub(super) fn read(bytes: &[u8], strings: &[&str], budget: &mut Budget) -> Resul
     let actors = reader.list(Reader::actor)?;
     let ramp = reader.curve()?;
     let ignore = reader.flag()?;
-    // CS2 v17 appends one zero after the flag. Dota omits the padding.
-    if !reader.c.rest().is_empty() && !(version == 17 && reader.c.rest() == [0]) {
+    // CS2 v17 appends one zero after the flag. Dota and Deadlock v19 omit the padding.
+    if !reader.c.rest().is_empty() && !(matches!(version, 17 | 19) && reader.c.rest() == [0]) {
         return Err(malformed(WHAT, "bytes after scene"));
     }
     let mut out = object(
@@ -142,10 +142,16 @@ impl Reader<'_, '_> {
     fn event(&mut self) -> Result<Value> {
         let tag = self.c.u8()?;
         let kind = event_type(tag, self.version)?;
+        let name = self.text()?;
+        let preferred_name = if self.version >= 19 {
+            Some(self.text()?)
+        } else {
+            None
+        };
         let mut event = object(
             [
                 ("type", self.budget.copy(kind)?.into()),
-                ("name", self.text()?),
+                ("name", name),
                 ("start_time", self.number()?),
                 ("end_time", self.number()?),
                 ("param", self.text()?),
@@ -154,6 +160,9 @@ impl Reader<'_, '_> {
             ],
             self.budget,
         )?;
+        if let Some(preferred_name) = preferred_name {
+            add(&mut event, "preferred_name", preferred_name, self.budget)?;
+        }
         self.curve()?
             .attach(&mut event, "event_ramp", self.budget)?;
         let flags = self.c.u8()?;
@@ -358,9 +367,9 @@ fn event_type(tag: u8, version: u8) -> Result<&'static str> {
     }
     match (version, tag) {
         (8, 17) => Ok("camera"),
-        (8, 18) | (17, 17) => Ok("script"),
-        (8, 19) | (17, 18) => Ok("animgraphcontroller"),
-        (17, 20..=29) => Ok([
+        (8, 18) | (17 | 19, 17) => Ok("script"),
+        (8, 19) | (17 | 19, 18) => Ok("animgraphcontroller"),
+        (17 | 19, 20..=29) => Ok([
             "moodbody",
             "iklockleftarm",
             "iklockrightarm",
@@ -430,5 +439,36 @@ mod tests {
                 "offset {end}"
             );
         }
+    }
+
+    #[test]
+    fn v19_scene_reads_preferred_name_on_events() {
+        let mut scene = b"bvcd\x13\x01\x02\x03\x04".to_vec();
+        scene.extend([0, 1]); // 0 global events, 1 actor
+        scene.extend(0u32.to_le_bytes()); // actor name
+        scene.push(1); // 1 channel
+        scene.extend(1u32.to_le_bytes()); // channel name
+        scene.extend([1, 5]); // 1 event, tag 5 ("speak")
+        scene.extend(2u32.to_le_bytes()); // event name
+        scene.extend(3u32.to_le_bytes()); // preferred_name (new in v19)
+        scene.extend(0.0f32.to_le_bytes()); // start_time
+        scene.extend(2.5f32.to_le_bytes()); // end_time
+        scene.extend([2u32, 3, 3].into_iter().flat_map(u32::to_le_bytes)); // param, param2, param3
+        scene.extend([0; 4]); // empty event ramp + 2 edge flags
+        scene.push(12); // flags
+        scene.extend(0.0f32.to_le_bytes()); // distancetotarget
+        scene.extend([0; 6]); // 4 tag lists + relative tag + flexanimations
+        scene.push(0); // speak_flags
+        scene.extend(0.0f32.to_le_bytes()); // startdelay
+        scene.extend([0i32, 1].into_iter().flat_map(i32::to_le_bytes)); // constrainedEventID, eventID
+        scene.extend([1, 1]); // channel active, actor active
+        scene.extend([0; 4]); // empty scene ramp + 2 edge flags
+        scene.push(0); // ignore phonemes
+        let strings = ["hero_astro", "Audio", "line_01", "pref_01"];
+        let row = Value::Object(read(&scene, &strings, &mut Budget::default()).unwrap());
+        assert_eq!(row.get("version").and_then(Value::as_u64), Some(19));
+        let event = &row.array("actors")[0].array("channels")[0].array("events")[0];
+        assert_eq!(event.str_field("name"), Some("line_01"));
+        assert_eq!(event.str_field("preferred_name"), Some("pref_01"));
     }
 }

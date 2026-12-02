@@ -66,6 +66,17 @@ pub enum SoundscapeEntry {
         /// [`MAX_WAVES`]).
         waves: Vec<String>,
     },
+    /// A Source 2 soundevent entry (`playevent`), such as Deadlock ambient beds.
+    Event {
+        /// Soundevent name (`event`).
+        event: String,
+        /// Optional traveler / emitter identifier (`traveler`).
+        traveler: Option<String>,
+        /// Effective volume after multiplying any enclosing `playsoundscape` volume scales.
+        volume: f64,
+        /// Optional world origin; `None` plays everywhere.
+        origin: Option<[f64; 3]>,
+    },
 }
 
 impl SoundscapeEntry {
@@ -74,6 +85,7 @@ impl SoundscapeEntry {
         match self {
             Self::Loop { wave, .. } => std::slice::from_ref(wave),
             Self::Random { waves, .. } => waves,
+            Self::Event { .. } => &[],
         }
     }
 
@@ -87,6 +99,7 @@ impl SoundscapeEntry {
         match self {
             Self::Loop { wave, .. } => stem(wave),
             Self::Random { waves, .. } => waves.iter().all(stem),
+            Self::Event { .. } => false,
         }
     }
 }
@@ -402,6 +415,10 @@ fn parse_raw_scape(name: String, items: &[(String, Kv)]) -> RawScape {
                     if let Some(entry) = parse_random(body, &mut work) {
                         parsed.push(RawItem::Entry(entry));
                     }
+                } else if kind.eq_ignore_ascii_case("playevent") {
+                    if let Some(entry) = parse_event(body, &mut work) {
+                        parsed.push(RawItem::Entry(entry));
+                    }
                 } else if kind.eq_ignore_ascii_case("playsoundscape")
                     && let Some(nested) = parse_nested(body, &mut work)
                 {
@@ -501,6 +518,35 @@ fn parse_random(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEnt
     })
 }
 
+fn parse_event(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEntry> {
+    let (mut event, mut traveler, mut volume, mut origin) = (None, None, None, None);
+    for (k, node) in body {
+        if !charge(work) {
+            break;
+        }
+        let Kv::Text(t) = node else { continue };
+        if event.is_none() && k.eq_ignore_ascii_case("event") {
+            event = Some(t.as_str());
+        } else if traveler.is_none() && k.eq_ignore_ascii_case("traveler") {
+            traveler = Some(t.as_str());
+        } else if volume.is_none() && k.eq_ignore_ascii_case("volume") {
+            volume = Some(t.as_str());
+        } else if origin.is_none() && k.eq_ignore_ascii_case("origin") {
+            origin = Some(t.as_str());
+        }
+    }
+    let event = event.filter(|name| !name.is_empty() && name.len() <= MAX_PATH)?;
+    let traveler = traveler
+        .filter(|name| !name.is_empty() && name.len() <= MAX_PATH)
+        .map(str::to_owned);
+    Some(SoundscapeEntry::Event {
+        event: event.to_owned(),
+        traveler,
+        volume: volume.map_or(Some((1.0, 1.0)), range)?.0,
+        origin: origin.and_then(parse_origin),
+    })
+}
+
 fn parse_nested(body: &[(String, Kv)], work: &mut usize) -> Option<RawItem> {
     let (mut name, mut volume) = (None, None);
     for (k, node) in body {
@@ -553,6 +599,20 @@ fn scale_entry(entry: &SoundscapeEntry, mult: f64) -> Option<SoundscapeEntry> {
                 origin: *origin,
                 sound_level: *sound_level,
                 waves: waves.clone(),
+            })
+        }
+        SoundscapeEntry::Event {
+            event,
+            traveler,
+            volume,
+            origin,
+        } => {
+            let scaled = *volume * mult;
+            scaled.is_finite().then(|| SoundscapeEntry::Event {
+                event: event.clone(),
+                traveler: traveler.clone(),
+                volume: scaled,
+                origin: *origin,
             })
         }
     }
@@ -830,5 +890,50 @@ mod tests {
         assert!(scapes.get("leaf").unwrap().entries.is_empty());
         assert_eq!(scapes.get("meta_heavy").unwrap().entries.len(), MAX_ENTRIES);
         assert!(scapes.get("overflow_outer").unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn playevent_soundscape_entries_preserve_event_and_traveler() {
+        let script = r#"
+        "amb.generic.outdoors"
+        {
+            "fadetime" "1.5"
+            "playevent"
+            {
+                "event" "Amb.Bed.Lanes.Blue"
+                "traveler" "BlueLane"
+            }
+        }
+        "amb.nested"
+        {
+            "playsoundscape"
+            {
+                "name" "amb.generic.outdoors"
+                "volume" "0.5"
+            }
+        }
+        "#;
+        let scapes = read_soundscapes(&[script]);
+        let outdoors = scapes.get("amb.generic.outdoors").unwrap();
+        assert_eq!(outdoors.fade, 1.5);
+        assert_eq!(
+            outdoors.entries,
+            vec![SoundscapeEntry::Event {
+                event: "Amb.Bed.Lanes.Blue".into(),
+                traveler: Some("BlueLane".into()),
+                volume: 1.0,
+                origin: None,
+            }]
+        );
+        let nested = scapes.get("amb.nested").unwrap();
+        assert_eq!(
+            nested.entries,
+            vec![SoundscapeEntry::Event {
+                event: "Amb.Bed.Lanes.Blue".into(),
+                traveler: Some("BlueLane".into()),
+                volume: 0.5,
+                origin: None,
+            }]
+        );
     }
 }

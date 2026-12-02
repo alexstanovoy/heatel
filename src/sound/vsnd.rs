@@ -68,10 +68,20 @@ impl<'a> Sound<'a> {
         let info = match resource.kv3_in(b"CTRL", budget) {
             Some(ctrl) => {
                 let root = ctrl?.root;
+                let class = root.str_field("_class");
                 if matches!(
-                    root.str_field("_class"),
+                    class,
                     Some("CVoiceContainerSwitch" | "CVoiceContainerVMixSnd")
-                ) {
+                ) || class.is_some_and(|c| {
+                    c.starts_with("CVoiceContainer")
+                        && c != "CVoiceContainerDefault"
+                        && audio.is_empty()
+                        && root.get("m_vSound").is_some_and(|meta| {
+                            meta.usize_field("m_nStreamingSize") == Some(0)
+                                && meta.usize_field("m_nSampleCount") == Some(0)
+                                && meta.usize_field("m_nChannels") == Some(0)
+                        })
+                }) {
                     return Self::from_graph(bytes, &resource, root, budget);
                 }
                 Info::from_ctrl(&root)?
@@ -140,16 +150,22 @@ impl<'a> Sound<'a> {
         {
             return Err(malformed(WHAT, "procedural graph with inline samples"));
         }
-        if root.str_field("_class") == Some("CVoiceContainerSwitch") {
-            let branches = root
-                .get("m_soundsToPlay")
-                .and_then(Value::as_array)
-                .ok_or_else(|| malformed(WHAT, "missing switch branches"))?;
-            if branches.len() > 65_536 || branches.iter().any(|b| b.as_object().is_none()) {
-                return Err(malformed(WHAT, "invalid switch branches"));
+        match root.str_field("_class") {
+            Some("CVoiceContainerSwitch") => {
+                let branches = root
+                    .get("m_soundsToPlay")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| malformed(WHAT, "missing switch branches"))?;
+                if branches.len() > 65_536 || branches.iter().any(|b| b.as_object().is_none()) {
+                    return Err(malformed(WHAT, "invalid switch branches"));
+                }
             }
-        } else if root.get("m_graphDesc").and_then(Value::as_object).is_none() {
-            return Err(malformed(WHAT, "missing VMix graph description"));
+            Some("CVoiceContainerVMixSnd")
+                if root.get("m_graphDesc").and_then(Value::as_object).is_none() =>
+            {
+                return Err(malformed(WHAT, "missing VMix graph description"));
+            }
+            _ => {}
         }
         let references = resource.external_refs_in(budget)?;
         Ok(Self {
@@ -539,5 +555,30 @@ mod tests {
         for bad in ["{}", "[1]", "[{"] {
             assert!(Sound::parse(&graph(bad), &mut Budget::default()).is_err());
         }
+    }
+
+    #[test]
+    fn procedural_voice_containers_beyond_switch_and_vmix_parse_as_container() {
+        let body = br#"<!-- kv3 -->{
+            _class = "CVoiceContainerParameterBlender"
+            m_vSound = { m_nRate = 0 m_nFormat = "PCM16" m_nChannels = 0 m_nSampleCount = 0 m_nStreamingSize = 0 m_flDuration = 0.0 }
+        }"#;
+        let total = (28 + body.len()) as u32;
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&total.to_le_bytes());
+        wire.extend_from_slice(&12u16.to_le_bytes());
+        wire.extend_from_slice(&0u16.to_le_bytes());
+        wire.extend_from_slice(&8u32.to_le_bytes());
+        wire.extend_from_slice(&1u32.to_le_bytes());
+        wire.extend_from_slice(b"CTRL");
+        wire.extend_from_slice(&8u32.to_le_bytes());
+        wire.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wire.extend_from_slice(body);
+        let sound = Sound::parse(&wire, &mut Budget::default()).unwrap();
+        assert_eq!(sound.format(), SoundFormat::Container);
+        assert_eq!(
+            sound.container().unwrap().control.str_field("_class"),
+            Some("CVoiceContainerParameterBlender")
+        );
     }
 }
