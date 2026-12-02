@@ -162,7 +162,10 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
                 .is_none_or(|keep| keep.contains(&m.name.as_str()))
         })
         .collect();
-    let skinned = |mesh: &Mesh| mesh.vertices.iter().all(|v| v.skin.is_some());
+    let skinned = |mesh: &Mesh| {
+        let mut draws = mesh.draws().peekable();
+        draws.peek().is_some() && draws.all(|p| mesh.vertices[p.vertices].skin.is_some())
+    };
     let any_skinned = meshes.iter().any(|m| skinned(m));
     let skin = (options.skeleton && any_skinned && !model.bones.is_empty())
         .then(|| b.inverse_binds(model))
@@ -175,14 +178,25 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
     let mut root = json!({
         "asset": { "version": "2.0", "generator": options.generator },
         "scene": 0,
-        "scenes": [{ "nodes": scene }],
-        "nodes": b.nodes,
-        "meshes": b.meshes,
-        "materials": b.materials,
-        "accessors": b.buf.accessors,
-        "bufferViews": b.buf.views,
-        "buffers": [{ "byteLength": b.buf.bin.len() }],
+        "scenes": [ {} ],
     });
+    if !scene.is_empty() {
+        root["scenes"][0]["nodes"] = json!(scene);
+    }
+    if !b.nodes.is_empty() {
+        root["nodes"] = json!(b.nodes);
+    }
+    if !b.meshes.is_empty() {
+        root["meshes"] = json!(b.meshes);
+    }
+    if !b.materials.is_empty() {
+        root["materials"] = json!(b.materials);
+    }
+    if !b.buf.bin.is_empty() {
+        root["accessors"] = json!(b.buf.accessors);
+        root["bufferViews"] = json!(b.buf.views);
+        root["buffers"] = json!([{ "byteLength": b.buf.bin.len() }]);
+    }
     if !animations.is_empty() {
         root["animations"] = json!(animations);
     }
@@ -232,17 +246,20 @@ fn push_child(node: &mut Json, child: usize) {
 fn container(root: &Json, bin: &[u8]) -> Vec<u8> {
     let mut text = root.to_string().into_bytes();
     text.resize(text.len().next_multiple_of(4), b' ');
-    let mut data = bin.to_vec();
-    data.resize(data.len().next_multiple_of(4), 0);
-    let total = 12 + 8 + text.len() + 8 + data.len();
+    let data_len = bin.len().next_multiple_of(4);
+    let total = 12 + 8 + text.len() + if bin.is_empty() { 0 } else { 8 + data_len };
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(b"glTF");
     out.extend_from_slice(&2u32.to_le_bytes());
     out.extend_from_slice(&(total as u32).to_le_bytes());
-    for (chunk, kind) in [(&text, b"JSON"), (&data, b"BIN\0")] {
-        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-        out.extend_from_slice(kind);
-        out.extend_from_slice(chunk);
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&text);
+    if !bin.is_empty() {
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(bin);
+        out.resize(total, 0);
     }
     out
 }
@@ -344,20 +361,17 @@ impl Builder {
     /// A node with the render mesh `mesh` (skinned with skin 0 when `skinned`); its index.
     fn mesh_node(&mut self, mesh: &Mesh, options: &GltfOptions, skinned: bool) -> Result<usize> {
         let name = format!("{}.{}", options.name, mesh.name);
-        let accessors: Vec<Option<Json>> = mesh
-            .vertices
-            .iter()
-            .map(|vertices| (!vertices.positions.is_empty()).then(|| self.attributes(vertices)))
-            .collect();
+        let mut draws = mesh.draws().peekable();
+        if draws.peek().is_none() {
+            self.nodes.push(json!({ "name": name }));
+            return Ok(self.nodes.len() - 1);
+        }
+        let mut accessors = vec![None; mesh.vertices.len()];
         let targets = self.targets(mesh);
         let mut primitives = Vec::new();
-        for p in &mesh.primitives {
-            let Some(attributes) = &accessors[p.vertices] else {
-                continue;
-            };
-            if p.indices.is_empty() {
-                continue;
-            }
+        for p in draws {
+            let attributes = accessors[p.vertices]
+                .get_or_insert_with(|| self.attributes(&mesh.vertices[p.vertices]));
             let indices = self.indices(&p.indices);
             let mut primitive = json!({ "attributes": attributes, "indices": indices });
             if let Some(material) = self.material(&p.material, p.tint, options)? {
@@ -600,6 +614,9 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
         for (i, p) in mesh.primitives.iter().enumerate() {
             let count = mesh.vertices.get(p.vertices).map(Vertices::len);
             let count = count.ok_or_else(|| bad(format!("{}: draw call {i}", mesh.name)))?;
+            if count == 0 || p.indices.is_empty() {
+                continue;
+            }
             if p.indices.iter().any(|&v| v as usize >= count) {
                 return Err(bad(format!(
                     "{}: an index past {count} vertices",
@@ -752,7 +769,7 @@ fn mesh_bounds(mesh: &Mesh) -> Option<([f32; 3], [f32; 3])> {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     let mut used = vec![false; mesh.vertices.len()];
-    for primitive in &mesh.primitives {
+    for primitive in mesh.draws() {
         used[primitive.vertices] = true;
     }
     for (vertices, used) in mesh.vertices.iter().zip(used) {

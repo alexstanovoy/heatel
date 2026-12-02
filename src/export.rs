@@ -206,7 +206,7 @@ pub fn export_model_in_group(
         .meshes
         .iter()
         .filter(|m| meshes.is_none_or(|keep| keep.contains(&m.name.as_str())))
-        .flat_map(|m| &m.primitives)
+        .flat_map(crate::model::Mesh::draws)
         .map(|p| p.material.as_str());
     for material in used {
         if materials.contains_key(material) || material.is_empty() {

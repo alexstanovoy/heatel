@@ -91,6 +91,18 @@ pub struct Primitive {
     pub tint: Option<[f32; 4]>,
 }
 
+impl Mesh {
+    pub(crate) fn draws(&self) -> impl Iterator<Item = &Primitive> {
+        self.primitives.iter().filter(|primitive| {
+            !primitive.indices.is_empty()
+                && self
+                    .vertices
+                    .get(primitive.vertices)
+                    .is_some_and(|vertices| !vertices.is_empty())
+        })
+    }
+}
+
 impl Model {
     /// Where a named attachment stands in the model's rest pose, in glTF metres.
     pub fn attachment_position(&self, name: &str) -> Option<[f32; 3]> {
