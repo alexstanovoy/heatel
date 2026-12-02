@@ -7,10 +7,11 @@
 //! The places depend on the system, which is a parameter ([`Os`]) so that each system's layout
 //! is tested on any machine.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result, malformed};
-use crate::keyvalues::{Kv, parse_kv_in, parse_ordered_in, text};
+use crate::keyvalues::{Kv, decode_text, parse_kv_in, parse_ordered_in, text};
 
 /// The folder Steam installs Dota 2 in, under a library's `steamapps/common`.
 pub const DOTA_FOLDER: &str = "dota 2 beta";
@@ -98,6 +99,11 @@ pub const MAX_LIBRARY_FILE: u64 = 1 << 20;
 
 /// The most libraries taken from all Steam folders together.
 pub const MAX_LIBRARIES: usize = 64;
+
+/// Most entries inspected when discovering an unknown game's mod.
+const MAX_GAME_ENTRIES: usize = 256;
+/// Bound the work and memory of expanding one relative mount path.
+const MAX_MOUNT_PATH_BYTES: usize = 4096;
 
 /// A VPK directory file starts with this signature (little-endian `0x55aa1234`).
 const VPK_SIGNATURE: [u8; 4] = [0x34, 0x12, 0xaa, 0x55];
@@ -290,6 +296,9 @@ pub fn libraries(root: &Path) -> Vec<PathBuf> {
 /// A file's bytes when it is at most `limit` long.
 fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::io::Read;
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
@@ -307,6 +316,9 @@ pub fn find_installs(roots: &[PathBuf]) -> Vec<Install> {
 /// Every install of `spec` in the libraries of the Steam folders `roots`, in their order,
 /// deduplicated across symlinks and bounded by [`MAX_LIBRARIES`].
 pub fn find_game_installs(roots: &[PathBuf], spec: GameSpec<'_>) -> Vec<Install> {
+    if !valid_game_spec(spec) {
+        return Vec::new();
+    }
     let mut libraries_seen: Vec<PathBuf> = Vec::new();
     let mut found: Vec<Install> = Vec::new();
     let mut real_games: Vec<PathBuf> = Vec::new();
@@ -351,6 +363,9 @@ fn install_at(folder: &Path, game_dir: &str) -> Option<Install> {
 /// Whether `path` is a VPK directory file: a file starting with the VPK signature.
 fn is_package(path: &Path) -> bool {
     use std::io::Read;
+    if !path.is_file() {
+        return false;
+    }
     let mut head = [0; 4];
     std::fs::File::open(path)
         .and_then(|mut file| file.read_exact(&mut head))
@@ -368,7 +383,7 @@ pub fn install_in(picked: &Path) -> Option<Install> {
 
 /// Like [`install_in`], but searches for any Source 2 game described by `spec`.
 pub fn install_for_game_in(picked: &Path, spec: GameSpec<'_>) -> Option<Install> {
-    if picked.as_os_str().is_empty() {
+    if picked.as_os_str().is_empty() || !valid_game_spec(spec) {
         return None;
     }
     let picked = without_parent_steps(&std::path::absolute(picked).ok()?);
@@ -398,9 +413,14 @@ pub fn install_for_game_in(picked: &Path, spec: GameSpec<'_>) -> Option<Install>
         .find_map(|folder| install_at(&folder, spec.game_dir))
 }
 
+fn valid_game_spec(spec: GameSpec<'_>) -> bool {
+    is_safe_component(spec.steam_folder) && is_safe_component(spec.game_dir)
+}
+
 /// Discovers any Source 2 install at or below `picked` (an install root, its `game` folder, or
-/// its `game/<mod>` folder). Checks [`KNOWN_GAMES`] first, then scans `game/*` for subdirectories
-/// containing both `gameinfo.gi` and `pak01_dir.vpk` in deterministic sorted order.
+/// its `game/<mod>` folder). Checks [`KNOWN_GAMES`] first, then scans `game/*` for packaged
+/// mods in sorted order, preferring those with `gameinfo.gi`. The generic scan skips directories
+/// with more than 256 entries.
 pub fn discover_install_in(picked: &Path) -> Option<GameInstall> {
     if picked.as_os_str().is_empty() {
         return None;
@@ -442,12 +462,18 @@ pub fn discover_install_in(picked: &Path) -> Option<GameInstall> {
     .into_iter()
     .flatten()
     .collect();
-    for (folder, game_root) in candidates {
+    'roots: for (folder, game_root) in candidates {
         let Ok(entries) = std::fs::read_dir(&game_root) else {
             continue;
         };
         let mut mods: Vec<(bool, String, PathBuf)> = Vec::new();
-        for entry in entries.flatten().take(256) {
+        for (index, entry) in entries.enumerate() {
+            if index == MAX_GAME_ENTRIES {
+                continue 'roots;
+            }
+            let Ok(entry) = entry else {
+                continue;
+            };
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -481,9 +507,9 @@ pub fn parse_gameinfo_search_paths(bytes: &[u8]) -> Result<Vec<SearchPathEntry>>
             format!("{} bytes exceeds {MAX_LIBRARY_FILE}", bytes.len()),
         ));
     }
-    let src = text(bytes)?;
+    let src = decode_text(bytes)?;
     let mut budget = crate::Budget::new(4 * MAX_LIBRARY_FILE as usize);
-    let tree = parse_ordered_in(src, &mut budget)?;
+    let tree = parse_ordered_in(&src, &mut budget)?;
     let Some(gameinfo) = find_block_ci(&tree, "GameInfo") else {
         return Err(malformed("gameinfo", "missing GameInfo block"));
     };
@@ -517,6 +543,7 @@ fn find_block_ci<'a>(node: &'a Kv, wanted: &str) -> Option<&'a Kv> {
 
 fn is_safe_relative_mount(rel: &str) -> bool {
     if rel.is_empty()
+        || rel.len() > MAX_MOUNT_PATH_BYTES
         || rel.starts_with(['/', '\\'])
         || rel.contains(':')
         || rel.chars().any(char::is_control)
@@ -525,6 +552,17 @@ fn is_safe_relative_mount(rel: &str) -> bool {
     }
     rel.split(['/', '\\'])
         .all(|step| !step.is_empty() && !step.trim_end_matches(['.', ' ']).is_empty())
+}
+
+fn is_safe_component(component: &str) -> bool {
+    !component.contains(['/', '\\']) && is_safe_relative_mount(component)
+}
+
+fn expand_language(value: &str, language: &str) -> Option<String> {
+    const TOKEN: &str = "*LANGUAGE*";
+    let slots = value.matches(TOKEN).count();
+    let len = value.len() - slots * TOKEN.len() + slots * language.len();
+    (len <= MAX_MOUNT_PATH_BYTES).then(|| value.replace(TOKEN, language))
 }
 
 /// Expands parsed `gameinfo.gi` [`SearchPathEntry`] rows into ordered mount directories under
@@ -538,11 +576,13 @@ pub fn expand_search_paths(
     entries: &[SearchPathEntry],
     options: MountOptions<'_>,
 ) -> Vec<PathBuf> {
-    let language = options.language.filter(|lang| {
-        !lang.is_empty() && !lang.contains(['/', '\\', ':']) && is_safe_relative_mount(lang)
-    });
+    let language = options.language.filter(|lang| is_safe_component(lang));
     let mut mounts = Vec::new();
+    let mut seen = HashSet::new();
     for entry in entries {
+        if entry.value.len() > MAX_MOUNT_PATH_BYTES {
+            continue;
+        }
         let rel = if entry.kind.eq_ignore_ascii_case("Game") {
             Some(entry.value.clone())
         } else if entry.kind.eq_ignore_ascii_case("Game_LowViolence") {
@@ -550,11 +590,7 @@ pub fn expand_search_paths(
         } else if entry.kind.eq_ignore_ascii_case("Game_UILanguage")
             || entry.kind.eq_ignore_ascii_case("Game_AudioLanguage")
         {
-            if entry.value.contains("*LANGUAGE*") {
-                language.map(|lang| entry.value.replace("*LANGUAGE*", lang))
-            } else {
-                language.map(|_| entry.value.clone())
-            }
+            language.and_then(|lang| expand_language(&entry.value, lang))
         } else {
             None
         };
@@ -568,7 +604,7 @@ pub fn expand_search_paths(
         for part in rel.split(['/', '\\']) {
             path.push(part);
         }
-        if !mounts.contains(&path) {
+        if seen.insert(path.clone()) {
             mounts.push(path);
         }
     }
@@ -580,21 +616,40 @@ pub fn expand_search_paths(
 /// `gameinfo.gi` is absent.
 pub fn resolve_gameinfo_mounts(game_dir: &Path, options: MountOptions<'_>) -> Result<Vec<PathBuf>> {
     let game_root = game_dir.parent().unwrap_or(game_dir);
-    let gameinfo_path = game_dir.join("gameinfo.gi");
-    if let Some(bytes) = read_bounded(&gameinfo_path, MAX_LIBRARY_FILE) {
+    let root = if game_root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        game_root
+    };
+    let Ok(real_root) = root.canonicalize() else {
+        return Ok(Vec::new());
+    };
+    let inside_root = |path: &Path| {
+        path.canonicalize()
+            .ok()
+            .filter(|resolved| resolved.starts_with(&real_root))
+    };
+    let gameinfo = inside_root(&game_dir.join("gameinfo.gi"));
+    if let Some(bytes) = gameinfo
+        .as_deref()
+        .and_then(|path| read_bounded(path, MAX_LIBRARY_FILE))
+    {
         let entries = parse_gameinfo_search_paths(&bytes)?;
         let expanded = expand_search_paths(game_root, &entries, options);
-        let existing: Vec<PathBuf> = expanded.into_iter().filter(|p| p.is_dir()).collect();
+        let existing: Vec<PathBuf> = expanded
+            .into_iter()
+            .filter(|p| inside_root(p).is_some_and(|real| real.is_dir()))
+            .collect();
         if !existing.is_empty() {
             return Ok(existing);
         }
     }
     let mut fallback = Vec::new();
-    if game_dir.is_dir() {
+    if inside_root(game_dir).is_some_and(|real| real.is_dir()) {
         fallback.push(game_dir.to_path_buf());
     }
     let core = game_root.join("core");
-    if core != game_dir && core.is_dir() {
+    if core != game_dir && inside_root(&core).is_some_and(|real| real.is_dir()) {
         fallback.push(core);
     }
     Ok(fallback)
@@ -1127,5 +1182,41 @@ mod tests {
                 game_root.join("core"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gameinfo_mounts_skip_directories_linked_outside_the_game_root() {
+        let tree = Tree::new("gameinfo-linked-mount");
+        let game_root = tree.0.join("game");
+        let mod_dir = game_root.join("mod");
+        let outside = tree.0.join("outside");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, game_root.join("outside")).unwrap();
+        fs::write(
+            mod_dir.join("gameinfo.gi"),
+            b"GameInfo { FileSystem { SearchPaths { Game outside Game mod } } }",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_gameinfo_mounts(&mod_dir, MountOptions::default()).unwrap(),
+            vec![mod_dir]
+        );
+    }
+
+    #[test]
+    fn game_spec_rejects_paths_as_steam_folder_names() {
+        let tree = Tree::new("game-spec-outside-library");
+        let common = tree.0.join("steamapps/common");
+        let outside = tree.0.join("steamapps/outside/game/mod");
+        fs::create_dir_all(&common).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join(PACKAGE), VPK_SIGNATURE).unwrap();
+        let spec = GameSpec {
+            steam_folder: "../outside",
+            game_dir: "mod",
+        };
+        assert!(find_game_installs(std::slice::from_ref(&tree.0), spec).is_empty());
     }
 }
