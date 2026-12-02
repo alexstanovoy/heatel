@@ -21,16 +21,21 @@ pub use crate::kv1::{Token, Tokens};
 /// Deepest nesting of a script's blocks.
 const MAX_DEPTH: usize = 64;
 
-/// Largest file read; the largest, the localization, is ~1.8 MB.
-const MAX_FILE: usize = 16 << 20;
+/// File-size limit for scripts and localization read through `text`.
+const MAX_SCRIPT_FILE: usize = 16 << 20;
+/// Dota's combined item definitions approach 50 MiB.
+const MAX_ORDERED_FILE: usize = 64 << 20;
+
+/// Cumulative allocation budget for the ordered tree and its per-block key indexes.
+const MAX_ORDERED_BYTES: usize = 512 << 20;
 
 /// Most tokens/nodes accepted by [`parse_ordered`] and [`parse_ordered_in`].
-pub const MAX_ORDERED_NODES: usize = 1 << 18;
+pub const MAX_ORDERED_NODES: usize = 1 << 22;
 
-/// A file as text, without a byte-order mark; one that is not UTF-8 or larger than any of
-/// Dota's (16 MiB) is an error.
+/// A script or localization file as text, without a byte-order mark. Invalid UTF-8 or files
+/// over 16 MiB are errors.
 pub fn text(bytes: &[u8]) -> Result<&str> {
-    if bytes.len() > MAX_FILE {
+    if bytes.len() > MAX_SCRIPT_FILE {
         return Err(malformed("keyvalues", format!("{} bytes", bytes.len())));
     }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
@@ -113,16 +118,19 @@ pub fn tokens(text: &str) -> Tokens<'_> {
 /// `soundscapes_manifest` root), preserves every repeated sibling sub-block (`playlooping`,
 /// `playrandom`, `rndwave`) and repeated string key in file order without merging, keeps
 /// anonymous `{ ... }` blocks under an empty key `""`, and rejects unbalanced braces,
-/// unterminated strings, files larger than 16 MiB, nesting deeper than 64, or more than
+/// unterminated strings, files larger than 64 MiB, nesting deeper than 64, or more than
 /// [`MAX_ORDERED_NODES`] tokens.
 pub fn parse_ordered(text: &str) -> Result<Kv> {
-    parse_ordered_in(text, &mut Budget::named("keyvalues"))
+    parse_ordered_in(
+        text,
+        &mut Budget::with_limit("keyvalues", MAX_ORDERED_BYTES),
+    )
 }
 
 /// [`parse_ordered`] within `budget`: every key, string, and block growth is charged before it
 /// is allocated.
 pub fn parse_ordered_in(text: &str, budget: &mut Budget) -> Result<Kv> {
-    if text.len() > MAX_FILE {
+    if text.len() > MAX_ORDERED_FILE {
         return Err(malformed("keyvalues", format!("{} bytes", text.len())));
     }
     let mut stack: Vec<(String, Block)> = vec![(String::new(), Block::default())];

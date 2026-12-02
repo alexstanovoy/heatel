@@ -102,7 +102,7 @@ impl<'a> OrderedTokens<'a> {
                     self.at += 1;
                     return Ok(Some(Token::Close));
                 }
-                b'"' => match quoted_end(bytes, i + 1) {
+                b'"' => match ordered_quoted_end(bytes, i + 1) {
                     Ok(end) => {
                         self.at = end + 1;
                         return Ok(Some(Token::Text(&self.text[i + 1..end])));
@@ -126,6 +126,19 @@ impl<'a> OrderedTokens<'a> {
         }
         Ok(None)
     }
+}
+
+fn ordered_quoted_end(bytes: &[u8], from: usize) -> std::result::Result<usize, usize> {
+    // Bindings use a single backslash between quotes. Longer strings can still contain
+    // escaped quotes, as in the league names in items_game.txt.
+    if let [b'\\', b'"', following @ ..] = &bytes[from..]
+        && following
+            .first()
+            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}'))
+    {
+        return Ok(from + 1);
+    }
+    quoted_end(bytes, from)
 }
 
 pub(crate) fn line_end(bytes: &[u8], from: usize) -> usize {
