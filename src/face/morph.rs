@@ -252,7 +252,7 @@ impl MorphSet {
         target: &mut Target,
         budget: &mut Budget,
     ) -> Result<()> {
-        let texels = |f: f32, of: usize| (f * of as f32).round().max(0.0) as usize;
+        let texels = |f: f32, of: usize| (f * of as f32).round_ties_even() as usize;
         let (rw, rh) = (texels(rect.width, aw), texels(rect.height, ah));
         if rect.x.checked_add(rw).is_none_or(|end| end > self.width)
             || rect.y.checked_add(rh).is_none_or(|end| end > self.height)
@@ -483,6 +483,33 @@ mod tests {
         assert!((unquantize(128, offset, range) - range / 255.0).abs() < 1e-7);
         assert!((unquantize(126, offset, range) + range / 255.0).abs() < 1e-7);
         assert_eq!(unquantize(127, 0.25, 0.0), 0.25);
+    }
+
+    #[test]
+    fn audit_half_texel_rectangles_use_the_even_atlas_coordinate() {
+        let source = Source {
+            u: 0.25,
+            v: 0.0,
+            offsets: [0.0; 4],
+            ranges: [1.0; 4],
+        };
+        let set = MorphSet {
+            width: 1,
+            height: 1,
+            bundles: vec![Bundle::NormalWrinkle],
+            rects: vec![vec![Rect {
+                x: 0,
+                y: 0,
+                width: 0.5,
+                height: 1.0,
+                sources: vec![source],
+            }]],
+            atlas: String::new(),
+            flex: Flex::default(),
+        };
+        let atlas = [255, 0, 0, 0, 0, 255, 0, 0];
+        let targets = set.targets(&atlas, (2, 1), 1).unwrap();
+        assert_eq!(targets[0].normals, [coords::direction([1.0, 0.0, 0.0])]);
     }
 
     #[test]
