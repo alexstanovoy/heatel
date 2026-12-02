@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value as Json, json};
 
-use super::inputs::{self, Channels, RGB, RGBA, Remap, Slot};
+use super::inputs::{self, RGB, RGBA, Remap, Slot};
 use super::look::GroundLayerLook;
-use super::pack::{Pack, orm_uri};
+use super::pack::{Pack, orm_channels_uri, orm_uri};
 use super::vmat::{Alpha, Material};
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
@@ -210,9 +210,6 @@ fn tie_textures(
             None => by_texture.push((path, list)),
         }
     }
-    let orm_occlusion = by_texture
-        .iter()
-        .any(|(_, l)| l.iter().any(|r| r.slot == Slot::MetallicRoughness));
     let mut orm: Vec<(&str, Vec<Remap>)> = Vec::new();
     for (path, list) in &mut by_texture {
         let (packed, rest) = list
@@ -240,25 +237,21 @@ fn tie_textures(
             pack,
             role,
         });
-        tie(out, main.slot, image, orm_occlusion);
+        tie(out, main.slot, image);
     }
     if !orm.is_empty() {
-        let image = orm_image(&orm, images, texture_uri)?;
-        tie(out, Slot::MetallicRoughness, image, orm_occlusion);
+        tie_orm(out, &orm, images, texture_uri)?;
     }
     Ok(())
 }
 
-fn tie(out: &mut GltfMaterial, slot: Slot, image: usize, orm_occlusion: bool) {
+fn tie(out: &mut GltfMaterial, slot: Slot, image: usize) {
     match slot {
         Slot::BaseColor => out.base_color_texture = Some(image),
         Slot::Normal => out.normal_texture = Some(image),
         Slot::MetallicRoughness => {
             out.metallic_roughness_texture = Some(image);
             out.metallic = 1.0;
-            if orm_occlusion {
-                out.occlusion_texture = Some(image);
-            }
         }
         Slot::SpecularFactor => out.specular_texture = Some(image),
         Slot::Occlusion => out.occlusion_texture = Some(image),
@@ -284,39 +277,66 @@ fn pack_of(remap: &Remap, path: &str) -> Result<Option<Pack>> {
     }
 }
 
-/// The occlusion/roughness/metallic image. Only the form Dota's materials take is made: one
-/// texture's blue channel as the metalness.
-fn orm_image(
+/// Binds the glTF ORM channels that come from a single Source texture.
+fn tie_orm(
+    out: &mut GltfMaterial,
     orm: &[(&str, Vec<Remap>)],
     images: &mut Images,
     texture_uri: &dyn Fn(&str) -> String,
-) -> Result<usize> {
-    let blue = |r: &Remap| channel(r.from) == 2 && channel(r.to) == 2;
-    match orm {
-        [(path, list)] if list.iter().all(blue) => {
-            Ok(images.get(format!("orm:{path}"), || ExportedTexture {
-                vtex: (*path).to_owned(),
-                uri: orm_uri(&texture_uri(path)),
-                pack: Some(Pack::Orm),
-                role: Role::Data,
-            }))
-        }
-        _ => {
-            let paths: Vec<&str> = orm.iter().map(|(p, _)| *p).collect();
-            Err(malformed(
-                "material",
-                format!("occlusion/roughness/metallic packing of {paths:?}"),
-            ))
+) -> Result<()> {
+    let [(path, list)] = orm else {
+        let paths: Vec<_> = orm.iter().map(|(p, _)| *p).collect();
+        return Err(malformed(
+            "material",
+            format!("occlusion/roughness/metallic packing of {paths:?}"),
+        ));
+    };
+    let mut channels = [None; 3];
+    for remap in list {
+        match (remap.slot, remap.from.0, remap.to.0) {
+            (_, [from], [to @ 0..=2]) => channels[usize::from(*to)] = Some(*from),
+            (Slot::Occlusion, [0, 1, 2, 3], [0, 1, 2, 3]) => channels[0] = Some(0),
+            (Slot::MetallicRoughness, [0, 1, 2, 3], [0, 1, 2, 3]) => {
+                channels[1..].copy_from_slice(&[Some(1), Some(2)]);
+            }
+            _ => {
+                return Err(malformed(
+                    "material",
+                    format!("{path}: invalid ORM channels"),
+                ));
+            }
         }
     }
-}
-
-/// The channel an ORM input reads or writes: a single one, else red.
-fn channel(c: Channels) -> u8 {
-    match c.0 {
-        [one] => *one,
-        _ => 0,
+    let [occlusion, roughness, metallic] = channels;
+    let pack = if channels == [None, None, Some(2)] {
+        Pack::Orm
+    } else {
+        Pack::OrmChannels(channels)
+    };
+    let image = images.get(format!("orm:{path}:{channels:?}"), || {
+        let uri = texture_uri(path);
+        let uri = if pack == Pack::Orm {
+            orm_uri(&uri)
+        } else {
+            orm_channels_uri(&uri, channels)
+        };
+        ExportedTexture {
+            vtex: (*path).to_owned(),
+            uri,
+            pack: Some(pack),
+            role: Role::Data,
+        }
+    });
+    if occlusion.is_some() {
+        out.occlusion_texture = Some(image);
     }
+    if roughness.is_some() || metallic.is_some() {
+        out.metallic_roughness_texture = Some(image);
+    }
+    if metallic.is_some() {
+        out.metallic = 1.0;
+    }
+    Ok(())
 }
 
 impl GltfMaterial {

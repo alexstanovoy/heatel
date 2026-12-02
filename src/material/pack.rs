@@ -12,6 +12,9 @@ pub enum Pack {
     /// (green 255), metallic as the blue channel, opaque. Written to [`orm_uri`] of the
     /// masks' file name.
     Orm,
+    /// Occlusion, roughness and metallic from one texture's source channels, with 255 for
+    /// each absent channel.
+    OrmChannels([Option<u8>; 3]),
     /// The colour channels, opaque.
     Rgb,
 }
@@ -26,6 +29,11 @@ impl Pack {
                     *px = [v, v, v, 255];
                 }
                 Self::Orm => *px = [255, 255, px[2], 255],
+                Self::OrmChannels([occlusion, roughness, metallic]) => {
+                    let value =
+                        |channel: Option<u8>| channel.map_or(255, |c| px[usize::from(c & 3)]);
+                    *px = [value(occlusion), value(roughness), value(metallic), 255];
+                }
                 Self::Rgb => px[3] = 255,
             }
         }
@@ -35,8 +43,20 @@ impl Pack {
 /// The file name of the occlusion/roughness/metallic image made from the masks written as
 /// `masks_uri` (`x.png` becomes `x_orm.png`).
 pub fn orm_uri(masks_uri: &str) -> String {
-    match masks_uri.rsplit_once('.') {
-        Some((stem, ext)) => format!("{stem}_orm.{ext}"),
-        None => format!("{masks_uri}_orm"),
+    suffix_uri(masks_uri, "orm")
+}
+
+pub(super) fn orm_channels_uri(uri: &str, channels: [Option<u8>; 3]) -> String {
+    let [occlusion, roughness, metallic] =
+        channels.map(|channel| channel.map_or('x', |c| char::from(b"rgba"[usize::from(c & 3)])));
+    suffix_uri(uri, &format!("orm_{occlusion}{roughness}{metallic}"))
+}
+
+fn suffix_uri(uri: &str, suffix: &str) -> String {
+    let ending = uri.find(['?', '#']).unwrap_or(uri.len());
+    let (path, ending) = uri.split_at(ending);
+    match path.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}_{suffix}.{ext}{ending}"),
+        None => format!("{path}_{suffix}{ending}"),
     }
 }
