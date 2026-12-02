@@ -7,8 +7,9 @@ use std::collections::HashMap;
 
 use heatel::Model;
 use heatel::anim::{Clip, ClipTracks, Keys, MorphTrack, Track};
-use heatel::face::Target;
+use heatel::face::{Controller, MorphSet, Op, Target};
 use heatel::gltf::{GltfOptions, write_glb};
+use heatel::kv3::Value;
 use heatel::material::Material;
 use heatel::model::{Bone, Mesh, Primitive};
 use heatel::vertices::{Attribute, InverseBind, Skin, Vertices};
@@ -225,6 +226,90 @@ fn run(u: &mut Unstructured) -> Result<()> {
     Ok(())
 }
 
+// Keep a drawable mesh and matching controller so arbitrary operands reach the
+// animation writer even when validation rejects the unconstrained model above.
+fn morph_animation(data: &[u8]) {
+    let Some((&first, rest)) = data.split_first() else {
+        return;
+    };
+    let mut morph =
+        MorphSet::read(&Value::object([("m_nWidth", 3), ("m_nHeight", 1)]), "").unwrap();
+    morph.flex.descs.push("shape".into());
+    morph.flex.controllers.push(Controller {
+        name: "face".into(),
+        min: 0.0,
+        max: 1.0,
+    });
+    let mut ops = vec![Op::Fetch1(0)];
+    for &b in rest.iter().take(8) {
+        ops.push(match b % 10 {
+            0 => Op::Add,
+            1 => Op::Sub,
+            2 => Op::Mul,
+            3 => Op::Div,
+            4 => Op::Neg,
+            5 => Op::Min,
+            6 => Op::Max,
+            7 => Op::Fetch1(usize::from(b >> 7)),
+            8 => Op::Fetch2(0),
+            _ => Op::Const(f32::from(b) - 128.0),
+        });
+    }
+    morph.flex.rules.push((0, ops));
+    let mesh = Mesh {
+        name: "head".into(),
+        vertices: vec![Vertices {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            ..Default::default()
+        }],
+        primitives: vec![Primitive {
+            vertices: 0,
+            indices: vec![0, 1, 2],
+            material: String::new(),
+            tint: None,
+        }],
+        morph: Some(morph),
+        targets: vec![Target {
+            desc: 0,
+            positions: vec![[0.01, 0., 0.]; 3],
+            normals: vec![[0.; 3]; 3],
+        }],
+    };
+    let model = Model {
+        meshes: vec![mesh],
+        bones: vec![],
+        material_groups: vec![],
+        attachments: vec![],
+    };
+    let clips = [Clip {
+        name: "expression".into(),
+        tracks: ClipTracks {
+            bones: vec![],
+            morphs: vec![MorphTrack {
+                name: "face".into(),
+                keys: Keys {
+                    times: vec![0., 1.],
+                    values: vec![[0.], [f32::from(first) / 255.]],
+                },
+            }],
+        },
+    }];
+    let options = GltfOptions {
+        name: "face",
+        meshes: None,
+        skeleton: true,
+        materials: &HashMap::new(),
+        texture_uri: &|s| s.to_owned(),
+        generator: "fuzz",
+        clips: &clips,
+    };
+    if let Ok((glb, _)) = write_glb(&model, &options) {
+        let file = gltf::Gltf::from_slice(&glb).expect("valid morph animation");
+        assert_eq!(file.animations().next().unwrap().channels().count(), 1);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
+    morph_animation(data);
     let _ = run(&mut Unstructured::new(data));
 });
