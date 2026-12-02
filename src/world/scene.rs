@@ -640,7 +640,7 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
             if let Some(skin) = skin {
                 name = format!("{name}.{}", self.infos[model].groups[skin].0);
             }
-            let key = (name.clone(), tint.map(f32::to_bits));
+            let key = (name.clone(), tint_key(tint));
             let shared = overrides.is_none_or(|overrides| !overrides.affects(m));
             let mesh = match shared.then(|| self.mesh_index.get(&key)).flatten() {
                 Some(&mesh) => mesh,
@@ -755,7 +755,7 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
 
     /// The render material drawn with `tint`, made once per path and tint.
     fn material(&mut self, file: &Material, tint: [f32; 4]) -> Result<usize> {
-        let key = (file.path.clone(), tint.map(f32::to_bits));
+        let key = (file.path.clone(), tint_key(tint));
         if let Some(&known) = self.material_index.get(&key) {
             return Ok(known);
         }
@@ -786,6 +786,17 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
             .insert(path.to_owned(), material.clone());
         Ok(material)
     }
+}
+
+fn tint_key(tint: [f32; 4]) -> [u32; 4] {
+    // The material converter uses the same white fallback for all nonfinite channels.
+    tint.map(|value| {
+        if value.is_finite() {
+            value.to_bits()
+        } else {
+            f32::NAN.to_bits()
+        }
+    })
 }
 
 /// The editor marks navigation surfaces, triggers and other tool geometry with this attribute.
@@ -1160,6 +1171,42 @@ mod tests {
             assert!((*channel - 0.045_814).abs() < 0.000_01, "{color:?}");
         }
         assert_eq!(color[3], 0.25);
+    }
+
+    #[test]
+    fn world_tint_caches_share_the_same_invalid_color_fallback() {
+        let source = SliceSource::<Vec<u8>>::default();
+        let mut builder = Builder::new(&source, &[], &str::to_owned);
+        let material = Rc::new(
+            Material::from_vmat("surface.vmat", &Value::Object(Object::default())).unwrap(),
+        );
+        builder.material_files.insert(
+            "surface.vmat".into(),
+            WorldMaterial::Visible(Rc::clone(&material)),
+        );
+        builder.scene.models.push("models/surface.vmdl".into());
+        builder.infos.push(mesh_info(
+            "surface",
+            vec![DrawCall {
+                vertices: 0,
+                material: "surface.vmat".into(),
+                tint: None,
+            }],
+        ));
+        for bits in [0x7fc0_0001, 0xffc0_1234] {
+            let tint = [f32::from_bits(std::hint::black_box(bits)), 0.5, 0.25, 1.0];
+            builder.place_model(0, &IDENTITY, tint, None, None).unwrap();
+        }
+        assert_eq!(builder.scene.nodes.len(), 2);
+        assert_eq!(builder.scene.meshes.len(), 1);
+        assert_eq!(
+            builder
+                .material(&material, [f32::INFINITY, 0.5, 0.25, 1.0])
+                .unwrap(),
+            0
+        );
+        assert_eq!(builder.scene.materials.len(), 1);
+        assert_eq!(builder.scene.materials[0].gltf.base_color[0], 1.0);
     }
 
     #[test]
