@@ -194,7 +194,7 @@ impl<'a> Parser<'a, '_> {
                 return Err(malformed("vxml", "unescaped < in attribute"));
             }
             self.budget.slots::<(&str, String)>(1)?;
-            attributes.push((name, unescape(raw, self.budget)?));
+            attributes.push((name, unescape(raw, false, self.budget)?));
         }
         Ok(attributes)
     }
@@ -219,7 +219,12 @@ impl<'a> Parser<'a, '_> {
         }
         self.require(">")?;
         loop {
-            if self.eat("</") {
+            let script = name == "script";
+            let closing_script = self
+                .rest
+                .strip_prefix("</script")
+                .is_some_and(|tail| tail.starts_with('>') || tail.starts_with(xml_space));
+            if (!script || closing_script) && self.eat("</") {
                 if self.name()? != name {
                     return Err(malformed("vxml", "mismatched XML close tag"));
                 }
@@ -232,13 +237,13 @@ impl<'a> Parser<'a, '_> {
             }
             if self.eat("<![CDATA[") {
                 let text = self.until("]]>")?;
-                if name != "script" {
+                if !script {
                     return Err(malformed("vxml", "CDATA outside a script"));
                 }
                 self.budget.bytes(text.len())?;
                 element.body.push_str(text);
             } else if self.rest.starts_with('<') {
-                if name == "script" {
+                if script {
                     // Inline Panorama <script> blocks without CDATA can contain raw `<`
                     // comparisons (such as `i < iterations`).
                     self.rest = &self.rest[1..];
@@ -257,8 +262,8 @@ impl<'a> Parser<'a, '_> {
                 if part.contains("]]>") {
                     return Err(malformed("vxml", "CDATA terminator in character data"));
                 }
-                if name == "script" {
-                    let text = unescape(part, self.budget)?;
+                if script {
+                    let text = unescape(part, true, self.budget)?;
                     self.budget.bytes(text.len())?;
                     element.body.push_str(&text);
                 } else if !part.chars().all(xml_space) {
@@ -299,7 +304,7 @@ fn xml_name_char(ch: char) -> bool {
         || matches!(ch, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
 }
 
-fn unescape(raw: &str, budget: &mut Budget) -> Result<String> {
+fn unescape(raw: &str, script: bool, budget: &mut Budget) -> Result<String> {
     if !raw.contains('&') {
         return budget.copy(raw);
     }
@@ -308,36 +313,56 @@ fn unescape(raw: &str, budget: &mut Budget) -> Result<String> {
     let mut rest = raw;
     while let Some((plain, entity)) = rest.split_once('&') {
         out.push_str(plain);
-        let (name, tail) = entity
-            .split_once(';')
-            .ok_or_else(|| malformed("vxml", "unterminated entity"))?;
-        let character = match name {
-            "amp" => '&',
-            "lt" => '<',
-            "gt" => '>',
-            "quot" => '"',
-            "apos" => '\'',
-            _ => {
-                let n = if let Some(hex) = name.strip_prefix("#x") {
-                    hex.bytes()
-                        .all(|b| b.is_ascii_hexdigit())
-                        .then(|| u32::from_str_radix(hex, 16).ok())
-                        .flatten()
-                } else {
-                    name.strip_prefix('#')
-                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
-                        .and_then(|v| v.parse::<u32>().ok())
-                };
-                n.and_then(char::from_u32)
-                    .filter(|&ch| xml_char(ch))
-                    .ok_or_else(|| malformed("vxml", "invalid XML character reference"))?
-            }
+        let pair = if script {
+            // Raw JavaScript may contain ampersands. Stop the candidate at the first
+            // non-entity character so repeated operators take linear time.
+            entity
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '#')
+                .and_then(|at| Some((&entity[..at], entity[at..].strip_prefix(';')?)))
+        } else {
+            entity.split_once(';')
         };
-        out.push(character);
-        rest = tail;
+        if let Some((character, tail)) =
+            pair.and_then(|(name, tail)| entity_character(name).map(|character| (character, tail)))
+        {
+            out.push(character);
+            rest = tail;
+        } else if script {
+            out.push('&');
+            rest = entity;
+        } else if pair.is_some() {
+            return Err(malformed("vxml", "invalid XML character reference"));
+        } else {
+            return Err(malformed("vxml", "unterminated entity"));
+        }
     }
     out.push_str(rest);
     Ok(out)
+}
+
+fn entity_character(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let code = if let Some(hex) = name.strip_prefix("#x") {
+                if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                u32::from_str_radix(hex, 16).ok()?
+            } else {
+                let digits = name.strip_prefix('#')?;
+                if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                digits.parse::<u32>().ok()?
+            };
+            char::from_u32(code).filter(|&ch| xml_char(ch))
+        }
+    }
 }
 
 fn push<T>(out: &mut Vec<T>, value: T, max: usize, budget: &mut Budget) -> Result<()> {
@@ -419,6 +444,14 @@ pub(super) fn layout(text: &str, budget: &mut Budget) -> Result<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_scripts_preserve_raw_operators_and_markup_strings() {
+        let body = r#"if (i < 2 && ok) { show("<b>text</b>"); }"#;
+        let source = format!("<root><scripts><script>{body}</script></scripts></root>");
+        let parsed = layout(&source, &mut Budget::default()).unwrap();
+        assert_eq!(parsed.scripts, [Script::Inline { body: body.into() }]);
+    }
 
     #[test]
     fn stored_xml_preserves_panel_hierarchy_resource_schemes_and_script_bodies() {
