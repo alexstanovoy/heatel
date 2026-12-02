@@ -18,7 +18,7 @@ const LAYERED: [&str; 2] = ["multiblend.vfx", "water_dota.vfx"];
 /// Decoded models kept while the band is written (its nodes come model by model).
 const MODEL_CACHE: usize = 8;
 /// Most live decoded bytes held in the model cache at once.
-const MAX_CACHE_BYTES: usize = 512 << 20;
+const MAX_CACHE_BYTES: usize = 768 << 20;
 
 /// What [`export_world`] keeps of the world and how it names its files.
 #[derive(Clone, Copy)]

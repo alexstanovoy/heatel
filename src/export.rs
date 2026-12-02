@@ -165,7 +165,7 @@ pub fn export_model(
 }
 
 /// Memory budget for a full mounted model export (model, animations, morphs, materials, and GLB).
-const MAX_EXPORT_BYTES: usize = 512 << 20;
+const MAX_EXPORT_BYTES: usize = 768 << 20;
 
 /// [`export_model`] with the model's skin `group` (a name of its material groups, `"1"` for the
 /// sentry ward's) in place of its default one: each draw call's material is swapped for the one

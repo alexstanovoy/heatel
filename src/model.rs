@@ -21,7 +21,7 @@ use crate::vpk::Vpk;
 
 /// Cumulative decode budget for model data, including source buffers, converted vertices and
 /// draw indices. Large multi-game environment models need space for several such streams.
-const MAX_MODEL_BYTES: usize = 512 << 20;
+const MAX_MODEL_BYTES: usize = 768 << 20;
 /// Each draw owns a copy of its index range, even when many draws reference the same range.
 const MAX_DRAW_INDEX_BYTES: usize = 128 << 20;
 
