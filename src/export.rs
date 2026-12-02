@@ -164,6 +164,9 @@ pub fn export_model(
     export_model_in_group(src, packages, path, options, None)
 }
 
+/// Memory budget for a full mounted model export (model, animations, morphs, materials, and GLB).
+const MAX_EXPORT_BYTES: usize = 512 << 20;
+
 /// [`export_model`] with the model's skin `group` (a name of its material groups, `"1"` for the
 /// sentry ward's) in place of its default one: each draw call's material is swapped for the one
 /// the group lists at the same place. A group the model lacks is an error.
@@ -182,7 +185,7 @@ pub fn export_model_in_group(
         texture_uri,
         generator,
     } = *options;
-    let mut budget = Budget::named("export");
+    let mut budget = Budget::with_limit("export", MAX_EXPORT_BYTES);
     let bytes = read_from_in(src, packages, path, &mut budget)?;
     let resource = Resource::parse_in(&bytes, &mut budget)?;
     let (data, ctrl) = Model::decode_blocks(&resource, &mut budget)?;

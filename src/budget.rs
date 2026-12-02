@@ -1,9 +1,8 @@
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
 
-/// Most memory one decoded tree may take (values plus the strings and blobs they copy); large
-/// multi-game maps and physics data reach ~500 MiB.
-const MAX_TREE_BYTES: usize = 512 << 20;
+/// Most memory one decoded tree may take (values plus the strings and blobs they copy).
+const MAX_TREE_BYTES: usize = 256 << 20;
 /// Deepest nesting of arrays, objects and structs.
 const MAX_DEPTH: usize = 256;
 /// What a heap string takes besides its bytes: the allocator's header and rounding.
