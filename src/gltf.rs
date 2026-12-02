@@ -21,7 +21,7 @@ use serde_json::{Value as Json, json};
 
 use crate::anim::{Clip, Keys};
 use crate::budget::Budget;
-use crate::coords::{max_ordered, min_ordered, multiply, rotate, valid_bone_scale};
+use crate::coords::{bounds, multiply, rotate, union_bounds, valid_bone_scale};
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
 use crate::material::{Images, Material, convert, extensions_used};
@@ -379,7 +379,7 @@ impl Builder {
 
     fn attributes(&mut self, v: &Vertices) -> Json {
         let position = self.floats(&v.positions, "VEC3");
-        if let Some((min, max)) = bounds(&v.positions) {
+        if let Some([min, max]) = bounds(&v.positions) {
             self.buf.set_bounds(position, min, max);
         }
         let mut attributes = json!({ "POSITION": position });
@@ -468,7 +468,7 @@ impl Builder {
         if let (false, Some(set)) = (mesh.targets.is_empty(), &mesh.morph) {
             gltf_mesh["extras"] = face_extras(mesh, &set.flex);
         }
-        if let Some((min, max)) = mesh_bounds(mesh) {
+        if let Some([min, max]) = mesh_bounds(mesh) {
             gltf_mesh["extras"]["render_bounds"] = json!({ "min": min, "max": max });
         }
         self.meshes.push(gltf_mesh);
@@ -493,7 +493,7 @@ impl Builder {
         for target in &mesh.targets {
             let positions = &target.positions[range.clone()];
             let position = self.floats_for(positions, "VEC3", None);
-            if let Some((min, max)) = bounds(positions) {
+            if let Some([min, max]) = bounds(positions) {
                 self.buf.set_bounds(position, min, max);
             }
             let mut attributes = json!({ "POSITION": position });
@@ -982,42 +982,19 @@ fn check_clip(clip: &crate::anim::Clip, bones: usize) -> Result<usize> {
     Ok(size)
 }
 
-fn bounds(points: &[[f32; 3]]) -> Option<([f32; 3], [f32; 3])> {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
-    for p in points {
-        for i in 0..3 {
-            min[i] = min_ordered(min[i], p[i]);
-            max[i] = max_ordered(max[i], p[i]);
-        }
-    }
-    (!points.is_empty()).then_some((min, max))
-}
-
 /// Render bounds remain available to clients that release CPU vertex buffers after upload.
-fn mesh_bounds(mesh: &Mesh) -> Option<([f32; 3], [f32; 3])> {
-    let mut min = [f32::INFINITY; 3];
-    let mut max = [f32::NEG_INFINITY; 3];
+fn mesh_bounds(mesh: &Mesh) -> Option<[[f32; 3]; 2]> {
     let mut used = vec![false; mesh.vertices.len()];
     for primitive in mesh.draws() {
         used[primitive.vertices] = true;
     }
+    let mut total = None;
     for (vertices, used) in mesh.vertices.iter().zip(used) {
-        if !used {
-            continue;
-        }
-        let Some((low, high)) = bounds(&vertices.positions) else {
-            continue;
-        };
-        for axis in 0..3 {
-            min[axis] = min_ordered(min[axis], low[axis]);
-            max[axis] = max_ordered(max[axis], high[axis]);
+        if used {
+            total = union_bounds(total, bounds(&vertices.positions));
         }
     }
-    min.iter()
-        .chain(&max)
-        .all(|value| value.is_finite())
-        .then_some((min, max))
+    total.filter(|[min, max]| min.iter().chain(max).all(|value| value.is_finite()))
 }
 
 /// The inverse of rotation `r` then translation `t`, as a column-major 4×4 matrix.
@@ -1042,7 +1019,7 @@ mod tests {
     #[test]
     fn position_bounds_order_signed_zero_extrema() {
         for points in [[[0.0; 3], [-0.0; 3]], [[-0.0; 3], [0.0; 3]]] {
-            let (min, max) = bounds(&std::hint::black_box(points)).unwrap();
+            let [min, max] = bounds(&std::hint::black_box(points)).unwrap();
             assert_eq!(min.map(f32::to_bits), [(-0.0f32).to_bits(); 3]);
             assert_eq!(max.map(f32::to_bits), [0; 3]);
         }

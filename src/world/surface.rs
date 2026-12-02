@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use super::environment::path_in;
 use super::geometry::{WorldGeometry, WorldPropPlacement};
 use super::scene::{
-    MAX_SCENE_BYTES, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES, compiled, data_in, skin_material,
+    MAX_SCENE_BYTES, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES, charge_world_read, compiled,
+    data_in, skin_material,
 };
 use super::{GroundLayerLook, WaterLook};
 use crate::error::malformed;
@@ -316,14 +317,7 @@ impl<S: Source + ?Sized> Reader<'_, S> {
     }
 
     fn charge(&mut self, bytes: usize) -> Result<()> {
-        self.bytes_read = self.bytes_read.saturating_add(bytes as u64);
-        if self.bytes_read > MAX_WORLD_READ_BYTES {
-            return Err(malformed(
-                "world",
-                format!("reading more than {MAX_WORLD_READ_BYTES} bytes"),
-            ));
-        }
-        Ok(())
+        charge_world_read(&mut self.bytes_read, bytes, MAX_WORLD_READ_BYTES)
     }
 }
 

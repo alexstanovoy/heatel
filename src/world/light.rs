@@ -167,11 +167,11 @@ pub(super) fn read_lighting<'a>(
     }
 
     let global_light = entities.clone().find(|e| class(e) == "env_global_light");
-    let sun_dir = vec2(raw_zones[0], "light_direction_day")
-        .or_else(|| global_light.and_then(|e| vec2(e, "angles")))
+    let sun_dir = vec_n(raw_zones[0], "light_direction_day")
+        .or_else(|| global_light.and_then(|e| vec_n(e, "angles")))
         .ok_or_else(|| malformed("lighting", "light zone 0: sun direction"))?;
-    let spec_dir = vec2(raw_zones[0], "specular_direction_day")
-        .or_else(|| global_light.and_then(|e| vec2(e, "specularangles")))
+    let spec_dir = vec_n(raw_zones[0], "specular_direction_day")
+        .or_else(|| global_light.and_then(|e| vec_n(e, "specularangles")))
         .ok_or_else(|| malformed("lighting", "light zone 0: specular direction"))?;
 
     let fog_ctrl = entities
@@ -203,7 +203,7 @@ pub(super) fn read_lighting<'a>(
 }
 
 fn read_zone(entity: &Value, index: usize) -> Result<LightZone> {
-    let center = vec2(entity, "origin")
+    let center = vec_n(entity, "origin")
         .ok_or_else(|| malformed("lighting", format!("light zone {index}: origin")))?;
     let inner = scalar(entity, "inner_radius")
         .ok_or_else(|| malformed("lighting", format!("light zone {index}: inner radius")))?;
@@ -212,144 +212,84 @@ fn read_zone(entity: &Value, index: usize) -> Result<LightZone> {
     if !(inner >= 0.0 && outer > inner) {
         return Err(malformed("lighting", format!("light zone {index}: radius")));
     }
-    let day = read_zone_shade(entity, index, "day")?;
-    let night = read_zone_shade(entity, index, "night")?;
     Ok(LightZone {
         center,
         inner,
         outer,
-        day,
-        night,
+        day: read_zone_shade(entity, index, "day")?,
+        night: read_zone_shade(entity, index, "night")?,
     })
 }
 
 fn read_zone_shade(entity: &Value, index: usize, time: &str) -> Result<ZoneShade> {
     let err = |label: &str| malformed("lighting", format!("light zone {index}: {time} {label}"));
     let color = |prefix: &str, label: &str| {
-        vec3(entity, &format!("{prefix}_{time}")).ok_or_else(|| err(label))
+        vec_n(entity, &format!("{prefix}_{time}")).ok_or_else(|| err(label))
     };
     let num = |prefix: &str, label: &str| {
         scalar(entity, &format!("{prefix}_{time}")).ok_or_else(|| err(label))
     };
-
-    let sun = color("color", "sun colour")?;
-    let sun_scale = num("light_scale", "sun scale")?;
-    let sky = color("ambient_color", "sky colour")?;
-    let sky_scale = num("ambient_scale", "sky scale")?;
-    let shade = color("shadow_color", "shade colour")?;
-    let shade_scale = num("shadow_scale", "shade scale")?;
-    let ground_scale = num("shadow_ground_scale", "ground scale")?;
-    let specular = color("specular_color", "specular colour")?;
-    let fog = color("fog_color", "fog colour")?;
-    let fog_start = num("fog_start", "fog start")?;
-    let fog_end = num("fog_end", "fog end")?;
-    let veil_darkness = scalar(entity, &format!("fow_darkess_{time}"))
-        .or_else(|| scalar(entity, &format!("fow_darkness_{time}")))
-        .ok_or_else(|| err("veil darkness"))?;
-    let veil_cast = [
-        num("fow_color_r", "veil cast")?,
-        num("fow_color_g", "veil cast")?,
-        num("fow_color_b", "veil cast")?,
-    ];
-    let sky_tint = color("skybox_tint_color", "sky tint")?;
-
     Ok(ZoneShade {
-        sun,
-        sun_scale,
-        sky,
-        sky_scale,
-        shade,
-        shade_scale,
-        ground_scale,
-        specular,
-        fog,
-        fog_start,
-        fog_end,
-        veil_darkness,
-        veil_cast,
-        sky_tint,
+        sun: color("color", "sun colour")?,
+        sun_scale: num("light_scale", "sun scale")?,
+        sky: color("ambient_color", "sky colour")?,
+        sky_scale: num("ambient_scale", "sky scale")?,
+        shade: color("shadow_color", "shade colour")?,
+        shade_scale: num("shadow_scale", "shade scale")?,
+        ground_scale: num("shadow_ground_scale", "ground scale")?,
+        specular: color("specular_color", "specular colour")?,
+        fog: color("fog_color", "fog colour")?,
+        fog_start: num("fog_start", "fog start")?,
+        fog_end: num("fog_end", "fog end")?,
+        veil_darkness: scalar(entity, &format!("fow_darkess_{time}"))
+            .or_else(|| scalar(entity, &format!("fow_darkness_{time}")))
+            .ok_or_else(|| err("veil darkness"))?,
+        veil_cast: [
+            num("fow_color_r", "veil cast")?,
+            num("fow_color_g", "veil cast")?,
+            num("fow_color_b", "veil cast")?,
+        ],
+        sky_tint: color("skybox_tint_color", "sky tint")?,
     })
 }
 
 fn blend_center(zones: &[LightZone]) -> Result<(Light, Light)> {
     let weights: Vec<f64> = zones.iter().map(|z| z.weight_at([0.0, 0.0])).collect();
     let total: f64 = weights.iter().sum();
-    if !(total > 0.0 && total.is_finite()) {
-        let first = &zones[0];
-        return Ok((
-            Light {
-                day: Shade {
-                    color: first.day.sun,
-                    scale: first.day.sun_scale,
-                },
-                night: Shade {
-                    color: first.night.sun,
-                    scale: first.night.sun_scale,
-                },
-            },
-            Light {
-                day: Shade {
-                    color: first.day.sky,
-                    scale: first.day.sky_scale,
-                },
-                night: Shade {
-                    color: first.night.sky,
-                    scale: first.night.sky_scale,
-                },
-            },
-        ));
-    }
-
-    let blend_rgb = |pick: fn(&LightZone) -> Rgb| -> Result<Rgb> {
-        let mut out = [0.0f64; 3];
+    let blend = |pick: fn(&LightZone) -> (Rgb, f64)| -> Result<Shade> {
+        if !(total > 0.0 && total.is_finite()) {
+            let (color, scale) = pick(&zones[0]);
+            return Ok(Shade { color, scale });
+        }
+        let (mut color, mut scale) = ([0.0; 3], 0.0);
         for (zone, &w) in zones.iter().zip(&weights) {
             if w == 0.0 {
                 continue;
             }
-            let c = pick(zone);
+            let (c, s) = pick(zone);
             for i in 0..3 {
-                out[i] += c[i] * w / total;
+                color[i] += c[i] * w / total;
             }
+            scale += s * w / total;
         }
-        out.iter()
-            .all(|v| v.is_finite())
-            .then_some(out)
-            .ok_or_else(|| malformed("lighting", "centre blend colour is not finite"))
-    };
-    let blend_scalar = |pick: fn(&LightZone) -> f64| -> Result<f64> {
-        let mut out = 0.0f64;
-        for (zone, &w) in zones.iter().zip(&weights) {
-            if w == 0.0 {
-                continue;
-            }
-            out += pick(zone) * w / total;
+        if !color.iter().all(|v| v.is_finite()) {
+            return Err(malformed("lighting", "centre blend colour is not finite"));
         }
-        out.is_finite()
-            .then_some(out)
-            .ok_or_else(|| malformed("lighting", "centre blend scale is not finite"))
+        if !scale.is_finite() {
+            return Err(malformed("lighting", "centre blend scale is not finite"));
+        }
+        Ok(Shade { color, scale })
     };
-
-    let sun = Light {
-        day: Shade {
-            color: blend_rgb(|z| z.day.sun)?,
-            scale: blend_scalar(|z| z.day.sun_scale)?,
+    Ok((
+        Light {
+            day: blend(|z| (z.day.sun, z.day.sun_scale))?,
+            night: blend(|z| (z.night.sun, z.night.sun_scale))?,
         },
-        night: Shade {
-            color: blend_rgb(|z| z.night.sun)?,
-            scale: blend_scalar(|z| z.night.sun_scale)?,
+        Light {
+            day: blend(|z| (z.day.sky, z.day.sky_scale))?,
+            night: blend(|z| (z.night.sky, z.night.sky_scale))?,
         },
-    };
-    let ambient = Light {
-        day: Shade {
-            color: blend_rgb(|z| z.day.sky)?,
-            scale: blend_scalar(|z| z.day.sky_scale)?,
-        },
-        night: Shade {
-            color: blend_rgb(|z| z.night.sky)?,
-            scale: blend_scalar(|z| z.night.sky_scale)?,
-        },
-    };
-    Ok((sun, ambient))
+    ))
 }
 
 fn scalar(entity: &Value, key: &str) -> Option<f64> {
@@ -360,18 +300,13 @@ fn scalar(entity: &Value, key: &str) -> Option<f64> {
     }
 }
 
-fn vec2(entity: &Value, key: &str) -> Option<[f64; 2]> {
+fn vec_n<const N: usize>(entity: &Value, key: &str) -> Option<[f64; N]> {
     let list = entity.get(key)?.as_array()?;
-    Some([list.first()?.finite_f64()?, list.get(1)?.finite_f64()?])
-}
-
-fn vec3(entity: &Value, key: &str) -> Option<Rgb> {
-    let list = entity.get(key)?.as_array()?;
-    Some([
-        list.first()?.finite_f64()?,
-        list.get(1)?.finite_f64()?,
-        list.get(2)?.finite_f64()?,
-    ])
+    let mut out = [0.0; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = list.get(i)?.finite_f64()?;
+    }
+    Some(out)
 }
 
 fn class(entity: &Value) -> &str {

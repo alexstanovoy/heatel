@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use super::environment::{boolean, copy_in, path_in, text, vector};
 use super::place::{self, IDENTITY};
-use super::scene::{active_entity_lumps_from_world, data_in, entity_int, vector4};
+use super::scene::{
+    active_entity_lumps_from_world, data_in, entity_int, fragment_tint, scene_object_tint,
+};
 use super::surface::{self, TerrainMaterial, TerrainMeshRef, WaterMaterial, WaterSurfaceRef};
 use super::{EntityLump, WorldEnvironment};
 use crate::error::malformed;
 use crate::kv3::Value;
-use crate::material::linear_tint;
 use crate::{Budget, Error, Result, Source, Vpk};
 
 /// Renderer-neutral descriptors for a world at startup.
@@ -241,12 +242,7 @@ impl WorldGeometry {
             };
             let mut placement = new_placement(model, source, layer, budget)?;
             placement.transform = node_transform(row)?;
-            let tint = vector4(row.get("m_vTintColor"));
-            placement.tint = if tint == [0.0; 4] {
-                [1.0; 4]
-            } else {
-                linear_tint(tint)
-            };
+            placement.tint = scene_object_tint(row);
             placement.skin = copy_in(text(row, "m_skin"), budget)?;
             placement.material_overrides = overrides.remove(&object).unwrap_or_default();
             self.placements.push(placement);
@@ -300,10 +296,7 @@ impl WorldGeometry {
                 Some(fragment.usize_field("m_nDrawCallIndex").ok_or_else(|| {
                     malformed("world", format!("{model}: fragment {index} draw call"))
                 })?);
-            if let Some(tint) = fragment.get("m_vTintColor") {
-                let [r, g, b, _] = vector4(Some(tint));
-                placement.tint = linear_tint([r / 255.0, g / 255.0, b / 255.0, 1.0]);
-            }
+            placement.tint = fragment_tint(fragment);
             self.placements.push(placement);
         }
         Ok(())

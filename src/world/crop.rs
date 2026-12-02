@@ -9,7 +9,7 @@ use std::f64::consts::SQRT_2;
 use serde_json::{Value as Json, json};
 
 use super::scene::{Bounds, Scene, SceneMesh, overlay_positions};
-use crate::coords::SCALE;
+use crate::coords::{SCALE, bounds};
 use crate::error::{Result, malformed};
 use crate::gltf::{ARRAY_BUFFER, GltfBuffer, write_material_bindings};
 use crate::model::{Mesh, Model};
@@ -292,7 +292,7 @@ impl Writer {
             .iter()
             .filter_map(|&i| positions.get(i).copied())
             .collect();
-        if let Some([min, max]) = super::scene::bounds_of(&picked) {
+        if let Some([min, max]) = bounds(&picked) {
             self.buf.set_bounds(accessor, min, max);
         }
         Ok(accessor)

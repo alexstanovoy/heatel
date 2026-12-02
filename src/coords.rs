@@ -20,6 +20,33 @@ pub(crate) fn max_ordered(a: f32, b: f32) -> f32 {
     if a.total_cmp(&b).is_ge() { a } else { b }
 }
 
+/// Axis-aligned `[min, max]` bounds over 3D points, preserving signed-zero extrema.
+pub(crate) fn bounds(points: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
+    let mut out: Option<[[f32; 3]; 2]> = None;
+    for p in points {
+        let b = out.get_or_insert([*p, *p]);
+        for i in 0..3 {
+            b[0][i] = min_ordered(b[0][i], p[i]);
+            b[1][i] = max_ordered(b[1][i], p[i]);
+        }
+    }
+    out
+}
+
+/// Union of two optional `[min, max]` bounds, preserving signed-zero extrema.
+pub(crate) fn union_bounds(
+    a: Option<[[f32; 3]; 2]>,
+    b: Option<[[f32; 3]; 2]>,
+) -> Option<[[f32; 3]; 2]> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some([
+            std::array::from_fn(|i| min_ordered(a[0][i], b[0][i])),
+            std::array::from_fn(|i| max_ordered(a[1][i], b[1][i])),
+        ]),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Whether a bone rest scale is finite, non-zero, and invertible.
 pub(crate) fn valid_bone_scale(scale: f32) -> bool {
     scale.is_finite() && scale != 0.0 && scale.recip().is_finite()

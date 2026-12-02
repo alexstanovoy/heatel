@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::crop::{Band, Cut, crop};
-use super::scene::{Builder, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES};
+use super::scene::{Builder, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES, charge_world_read};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
@@ -85,13 +85,7 @@ pub fn export_world(
         let decoded =
             Model::read_from_in(src, packages, &format!("{model_path}_c"), &mut model_budget);
         let spent = model_budget.spent();
-        total_read = total_read.saturating_add(spent as u64);
-        if total_read > MAX_WORLD_READ_BYTES {
-            return Err(malformed(
-                "world",
-                format!("reading more than {MAX_WORLD_READ_BYTES} bytes"),
-            ));
-        }
+        charge_world_read(&mut total_read, spent, MAX_WORLD_READ_BYTES)?;
         let model = Rc::new(decoded?);
         while !cache.is_empty()
             && (cache.len() == MODEL_CACHE || cache_bytes.saturating_add(spent) > MAX_CACHE_BYTES)

@@ -12,7 +12,7 @@ use super::entities::EntityLump;
 use super::export::SkippedModel;
 use super::place::{self, Affine, IDENTITY};
 use crate::budget::Budget;
-use crate::coords::{max_ordered, min_ordered};
+use crate::coords::{bounds, finite, union_bounds};
 use crate::error::{Error, Result, malformed};
 use crate::export::read_from_in;
 use crate::kv3::Value;
@@ -400,14 +400,7 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
     }
 
     fn charge_read(&mut self, bytes: usize) -> Result<()> {
-        self.total_read = self.total_read.saturating_add(bytes as u64);
-        if self.total_read > self.max_read {
-            return Err(malformed(
-                "world",
-                format!("reading more than {} bytes", self.max_read),
-            ));
-        }
-        Ok(())
+        charge_world_read(&mut self.total_read, bytes, self.max_read)
     }
 
     /// The scene of the world at `path` (`maps/.../world.vwrld_c`) and cumulative read bytes.
@@ -483,14 +476,10 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
                 continue;
             };
             let affine = place::affine(object.get("m_vTransform")).unwrap_or(IDENTITY);
-            let mut tint = vector4(object.get("m_vTintColor"));
-            if tint == [0.0; 4] {
-                tint = [1.0; 4];
-            }
             self.place_model(
                 model,
                 &affine,
-                linear_tint(tint),
+                scene_object_tint(object),
                 object.str_field("m_skin"),
                 overrides.get(&object_index),
             )?;
@@ -543,13 +532,7 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
                     continue;
                 }
             }
-            let tint = match fragment.get("m_vTintColor") {
-                Some(t) => {
-                    let [r, g, b, _] = vector4(Some(t));
-                    linear_tint([r / 255.0, g / 255.0, b / 255.0, 1.0])
-                }
-                None => [1.0; 4],
-            };
+            let tint = fragment_tint(fragment);
             let draw_call = fragment
                 .usize_field("m_nDrawCallIndex")
                 .filter(|&i| i < self.infos[model].meshes[0].draw_calls.len())
@@ -729,7 +712,7 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
                 .buffers
                 .get(vertices)
                 .ok_or_else(|| malformed("world", format!("{name}: vertex buffer {vertices}")))?;
-            bounds = union(bounds, buffer[usize::from(overlay)]);
+            bounds = union_bounds(bounds, buffer[usize::from(overlay)]);
             primitives.push(ScenePrimitive {
                 draw_call: d,
                 material,
@@ -843,7 +826,7 @@ fn info(model: &Model) -> Result<ModelInfo> {
                     .iter()
                     .map(|v| {
                         let lifted = overlay_positions(v)?;
-                        Ok([bounds_of(&v.positions), bounds_of(&lifted)])
+                        Ok([bounds(&v.positions), bounds(&lifted)])
                     })
                     .collect::<Result<_>>()?,
             })
@@ -870,12 +853,7 @@ pub(super) fn overlay_positions(vertices: &Vertices) -> Result<Vec<[f32; 3]>> {
         .positions
         .iter()
         .zip(normals)
-        .map(|(p, n)| {
-            std::array::from_fn(|i| {
-                let v = p[i] + n[i] * OVERLAY_LIFT;
-                if v.is_finite() { v } else { 0.0 }
-            })
-        })
+        .map(|(p, n)| std::array::from_fn(|i| finite(p[i] + n[i] * OVERLAY_LIFT)))
         .collect())
 }
 
@@ -888,25 +866,30 @@ fn is_overlay(material: &Material) -> bool {
         || material.shader == "citadel_overlay.vfx"
 }
 
-pub(super) fn bounds_of(points: &[[f32; 3]]) -> Option<Bounds> {
-    let mut out: Option<Bounds> = None;
-    for p in points {
-        let b = out.get_or_insert([*p, *p]);
-        for i in 0..3 {
-            b[0][i] = min_ordered(b[0][i], p[i]);
-            b[1][i] = max_ordered(b[1][i], p[i]);
-        }
+pub(super) fn charge_world_read(total: &mut u64, bytes: usize, max: u64) -> Result<()> {
+    *total = total.saturating_add(bytes as u64);
+    if *total > max {
+        return Err(malformed("world", format!("reading more than {max} bytes")));
     }
-    out
+    Ok(())
 }
 
-fn union(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some([
-            std::array::from_fn(|i| min_ordered(a[0][i], b[0][i])),
-            std::array::from_fn(|i| max_ordered(a[1][i], b[1][i])),
-        ]),
-        (a, b) => a.or(b),
+pub(super) fn scene_object_tint(object: &Value) -> [f32; 4] {
+    let tint = vector4(object.get("m_vTintColor"));
+    if tint == [0.0; 4] {
+        [1.0; 4]
+    } else {
+        linear_tint(tint)
+    }
+}
+
+pub(super) fn fragment_tint(fragment: &Value) -> [f32; 4] {
+    match fragment.get("m_vTintColor") {
+        Some(t) => {
+            let [r, g, b, _] = vector4(Some(t));
+            linear_tint([r / 255.0, g / 255.0, b / 255.0, 1.0])
+        }
+        None => [1.0; 4],
     }
 }
 
@@ -917,7 +900,7 @@ fn check_count(count: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn vector4(value: Option<&Value>) -> [f32; 4] {
+fn vector4(value: Option<&Value>) -> [f32; 4] {
     let items = value.map_or(&[][..], Value::slice);
     std::array::from_fn(|i| items.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32)
 }
@@ -1526,11 +1509,11 @@ mod tests {
     fn world_bounds_order_signed_zero_extrema() {
         for points in [[[0.0; 3], [-0.0; 3]], [[-0.0; 3], [0.0; 3]]] {
             let points = std::hint::black_box(points);
-            for bounds in [
-                bounds_of(&points),
-                union(bounds_of(&points[..1]), bounds_of(&points[1..])),
+            for b in [
+                bounds(&points),
+                union_bounds(bounds(&points[..1]), bounds(&points[1..])),
             ] {
-                let [min, max] = bounds.unwrap();
+                let [min, max] = b.unwrap();
                 assert_eq!(min.map(f32::to_bits), [(-0.0f32).to_bits(); 3]);
                 assert_eq!(max.map(f32::to_bits), [0; 3]);
             }
