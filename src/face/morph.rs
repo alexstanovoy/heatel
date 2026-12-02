@@ -140,16 +140,22 @@ impl MorphSet {
     /// a rectangle or controller without its numbers, and a rule that reads past the
     /// controllers or flexes. A rule with an operation not known here is left out.
     pub fn read(data: &Value, atlas: &str) -> Result<Self> {
+        Self::read_in(data, atlas, &mut Budget::named(WHAT))
+    }
+
+    /// Reads the grid, rectangle sources and controller rules within a shared budget.
+    pub fn read_in(data: &Value, atlas: &str, budget: &mut Budget) -> Result<Self> {
         let (Some(width), Some(height)) =
             (data.usize_field("m_nWidth"), data.usize_field("m_nHeight"))
         else {
             return Err(malformed(WHAT, "no grid size"));
         };
-        if width.saturating_mul(height) > MAX_TEXELS {
+        if width.max(1).saturating_mul(height.max(1)) > MAX_TEXELS {
             return Err(malformed(WHAT, format!("a grid of {width} x {height}")));
         }
-        let bundles = data
-            .array("m_bundleTypes")
+        let types = data.array("m_bundleTypes");
+        budget.slots::<Bundle>(types.len())?;
+        let bundles = types
             .iter()
             .map(|b| match b.as_str() {
                 Some("MORPH_BUNDLE_TYPE_POSITION_SPEED") => Bundle::PositionSpeed,
@@ -161,17 +167,18 @@ impl MorphSet {
         if datas.len() > MAX_FLEXES {
             return Err(malformed(WHAT, format!("{} flexes", datas.len())));
         }
+        budget.slots::<Vec<Rect>>(datas.len())?;
         let rects = datas
             .iter()
-            .map(|data| rects(data, width, height))
+            .map(|data| rects(data, width, height, budget))
             .collect::<Result<_>>()?;
         Ok(Self {
             width,
             height,
             bundles,
             rects,
-            atlas: atlas.to_owned(),
-            flex: Flex::read(data)?,
+            atlas: budget.copy(atlas)?,
+            flex: Flex::read(data, budget)?,
         })
     }
 
@@ -218,7 +225,7 @@ impl MorphSet {
             .checked_mul(per_target)
             .ok_or_else(|| malformed(WHAT, "morph targets overflow"))?;
         budget.charge(total)?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.rects.len());
         for (desc, rects) in self.rects.iter().enumerate() {
             let mut target = Target {
                 desc,
@@ -252,6 +259,9 @@ impl MorphSet {
         {
             return Err(malformed(WHAT, "a rectangle past the grid"));
         }
+        if rw == 0 || rh == 0 {
+            return Ok(());
+        }
         for (source, kind) in rect.sources.iter().zip(&self.bundles) {
             let list = match kind {
                 Bundle::PositionSpeed => &mut target.positions,
@@ -273,7 +283,7 @@ impl MorphSet {
                     };
                     let at = ((sv + row) * aw + su + col) * 4;
                     let delta: [f32; 3] = std::array::from_fn(|c| {
-                        source.offsets[c] + source.ranges[c] * f32::from(atlas[at + c]) / 255.0
+                        unquantize(atlas[at + c], source.offsets[c], source.ranges[c])
                     });
                     *slot = match kind {
                         Bundle::PositionSpeed => coords::position(delta),
@@ -286,8 +296,24 @@ impl MorphSet {
     }
 }
 
+// The compiler puts rest on the nearest quantization level of each component.
+// Cancel its rounding residue before converting to glTF coordinates.
+fn unquantize(byte: u8, offset: f32, range: f32) -> f32 {
+    let value = f32::from(byte) / 255.0 * range + offset;
+    if value.abs() < range.abs() / 510.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
 /// A flex's rectangles (`m_morphRectDatas`).
-fn rects(data: &Value, grid_width: usize, grid_height: usize) -> Result<Vec<Rect>> {
+fn rects(
+    data: &Value,
+    grid_width: usize,
+    grid_height: usize,
+    budget: &mut Budget,
+) -> Result<Vec<Rect>> {
     let list = data.array("m_morphRectDatas");
     if list.len() > MAX_RECTS {
         return Err(malformed(
@@ -295,6 +321,7 @@ fn rects(data: &Value, grid_width: usize, grid_height: usize) -> Result<Vec<Rect
             format!("{} rectangles of one flex", list.len()),
         ));
     }
+    budget.slots::<Rect>(list.len())?;
     list.iter()
         .map(|r| {
             let at = (r.usize_field("m_nXLeftDst"), r.usize_field("m_nYTopDst"));
@@ -306,8 +333,9 @@ fn rects(data: &Value, grid_width: usize, grid_height: usize) -> Result<Vec<Rect
                 return Err(malformed(WHAT, "a rectangle past the grid"));
             }
             let fraction = |f: f32| (0.0..=1.0).contains(&f);
-            let sources = r
-                .array("m_bundleDatas")
+            let bundles = r.array("m_bundleDatas");
+            budget.slots::<Source>(bundles.len())?;
+            let sources = bundles
                 .iter()
                 .map(|b| {
                     let (Some(u), Some(v)) =
@@ -344,16 +372,18 @@ impl Flex {
     /// `m_FlexDesc`, `m_FlexControllers` and `m_FlexRules`. Rules with an operation this reader
     /// does not know are left out whole (their flex keeps its rest weight); a malformed one is
     /// an error.
-    fn read(data: &Value) -> Result<Self> {
+    fn read(data: &Value, budget: &mut Budget) -> Result<Self> {
         let descriptions = data.array("m_FlexDesc");
         let list = data.array("m_FlexControllers");
         if descriptions.len() > MAX_FLEXES || list.len() > MAX_CONTROLLERS {
             return Err(malformed(WHAT, "too many flexes or controllers"));
         }
-        let descs: Vec<_> = descriptions
+        budget.slots::<String>(descriptions.len())?;
+        budget.slots::<Controller>(list.len())?;
+        let descs = descriptions
             .iter()
-            .map(|d| d.str_field("m_szFacs").unwrap_or_default().to_owned())
-            .collect();
+            .map(|d| budget.copy(d.str_field("m_szFacs").unwrap_or_default()))
+            .collect::<Result<Vec<_>>>()?;
         let controllers = list
             .iter()
             .map(|c| {
@@ -363,7 +393,7 @@ impl Flex {
                     c.f32_field("max"),
                 ) {
                     (Some(name), Some(min), Some(max)) if min <= max => Ok(Controller {
-                        name: name.to_owned(),
+                        name: budget.copy(name)?,
                         min,
                         max,
                     }),
@@ -375,20 +405,23 @@ impl Flex {
         if rules_list.len() > MAX_FLEXES {
             return Err(malformed(WHAT, "too many flex rules"));
         }
-        let mut rules = Vec::new();
+        budget.slots::<(usize, Vec<Op>)>(rules_list.len())?;
+        let mut rules = Vec::with_capacity(rules_list.len());
         for rule in rules_list {
             let flex = rule.usize_field("m_nFlex").filter(|&f| f < descs.len());
             let ops = rule.array("m_FlexOps");
             let (Some(flex), true) = (flex, ops.len() <= MAX_OPS) else {
                 return Err(malformed(WHAT, "a rule of no flex, or too long"));
             };
-            let ops: Vec<Option<Op>> = ops
-                .iter()
-                .map(|op| self::op(op, descs.len(), controllers.len()))
-                .collect::<Result<_>>()?;
-            let known: Option<Vec<Op>> = ops.into_iter().collect();
-            if let Some(ops) = known.filter(|ops| balanced(ops)) {
-                rules.push((flex, ops));
+            budget.slots::<Op>(ops.len())?;
+            let mut decoded = Vec::with_capacity(ops.len());
+            for value in ops {
+                if let Some(op) = op(value, descs.len(), controllers.len())? {
+                    decoded.push(op);
+                }
+            }
+            if decoded.len() == ops.len() && balanced(&decoded) {
+                rules.push((flex, decoded));
             }
         }
         Ok(Self {
@@ -436,4 +469,26 @@ fn balanced(ops: &[Op]) -> bool {
         };
     }
     depth == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_morph_level_is_exact_but_adjacent_levels_still_move() {
+        let range = 1.375;
+        let offset = -127.0 * range / 255.0;
+        assert_eq!(unquantize(127, offset, range), 0.0);
+        assert!((unquantize(128, offset, range) - range / 255.0).abs() < 1e-7);
+        assert!((unquantize(126, offset, range) + range / 255.0).abs() < 1e-7);
+        assert_eq!(unquantize(127, 0.25, 0.0), 0.25);
+    }
+
+    #[test]
+    fn morph_metadata_charges_the_shared_budget() {
+        let data = Value::object([("m_nWidth", Value::int(1)), ("m_nHeight", Value::int(1))]);
+        assert!(MorphSet::read_in(&data, "atlas", &mut Budget::new(5)).is_err());
+        assert!(MorphSet::read_in(&data, "atlas", &mut Budget::new(21)).is_ok());
+    }
 }

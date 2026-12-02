@@ -590,9 +590,10 @@ fn read_embedded(
         .str_field("morph_texture")
         .filter(|atlas| !atlas.is_empty());
     if let (Some(set), Some(atlas)) = (block(&["m_nMorphBlock", "morph_block"]), atlas) {
-        mesh.morph = Some(MorphSet::read(
+        mesh.morph = Some(MorphSet::read_in(
             &kv3::decode_in(resource.bytes(set)?, budget)?.root,
             atlas,
+            budget,
         )?);
     }
     Ok((mesh, data))
