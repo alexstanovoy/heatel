@@ -584,6 +584,26 @@ fn rgba16f_texture_decodes_to_rgba8_and_png() {
     let decoder = png::Decoder::new(std::io::Cursor::new(&png));
     let reader = decoder.read_info().unwrap();
     assert_eq!((reader.info().width, reader.info().height), (1, 1));
+
+    // Khronos KTX2 DFD requires binary32 -1.0/1.0 bounds even for 16-bit SFLOAT formats.
+    let ktx = tex.to_ktx2(Encoding::Linear);
+    let ktx_reader = ktx2::Reader::new(&ktx).unwrap();
+    let idx = ktx_reader.header().index;
+    let dfd =
+        &ktx[idx.dfd_byte_offset as usize..(idx.dfd_byte_offset + idx.dfd_byte_length) as usize];
+    // 4-byte totalSize + 24-byte basic descriptor header = 28 bytes before the 4 16-byte samples.
+    let samples = &dfd[28..];
+    assert_eq!(samples.len(), 64);
+    for sample in samples.as_chunks::<16>().0 {
+        assert_eq!(
+            u32::from_le_bytes(sample[8..12].try_into().unwrap()),
+            (-1.0f32).to_bits()
+        );
+        assert_eq!(
+            u32::from_le_bytes(sample[12..16].try_into().unwrap()),
+            1.0f32.to_bits()
+        );
+    }
 }
 
 #[test]

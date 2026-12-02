@@ -87,7 +87,10 @@ fn unorm(bits: u32, channels: &[u32], srgb: bool) -> Vec<Sample> {
 }
 
 fn float(bits: u32, channels: &[u32]) -> Vec<Sample> {
-    let one = if bits == 32 { 1.0f32.to_bits() } else { 0x3C00 };
+    // Khronos DFD §3.2: float sampleLower/sampleUpper are always IEEE-754 binary32 (-1.0 / 1.0)
+    // regardless of whether the channel itself is 16-bit or 32-bit float.
+    let lower = (-1.0f32).to_bits();
+    let upper = 1.0f32.to_bits();
     channels
         .iter()
         .zip(0..)
@@ -96,12 +99,8 @@ fn float(bits: u32, channels: &[u32]) -> Vec<Sample> {
             bits,
             channel,
             qualifiers: FLOAT | 0x4,
-            lower: if bits == 32 {
-                (-1.0f32).to_bits()
-            } else {
-                0xBC00
-            },
-            upper: one,
+            lower,
+            upper,
         })
         .collect()
 }
