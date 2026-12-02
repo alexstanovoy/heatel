@@ -7,7 +7,8 @@ use crate::resource::Resource;
 
 /// A compiled entity lump (`vents_c`).
 pub struct EntityLump {
-    /// Each entity's key values (`classname`, `origin`, `angles`, `scales`, `model`, ...).
+    /// Each entity's key values (`classname`, `origin`, `angles`, `scales`, `model`, ...)
+    /// and its authored Entity I/O records, when present, in the `m_connections` array.
     pub entities: Vec<Value>,
     /// The included lumps' paths (`maps/.../x.vents`, without `_c`).
     pub children: Vec<String>,
@@ -28,7 +29,16 @@ impl EntityLump {
         let mut entities = Vec::new();
         for entity in data.array("m_entityKeyValues") {
             match entity.get("keyValues3Data").and_then(|k| k.get("values")) {
-                Some(values) => entities.push(values.clone()),
+                Some(values) => {
+                    let mut values = values.clone();
+                    let connections = entity.array("m_connections");
+                    if let Value::Object(object) = &mut values
+                        && !connections.is_empty()
+                    {
+                        object.insert("m_connections", Value::Array(connections.to_vec()));
+                    }
+                    entities.push(values);
+                }
                 None if entity
                     .get("m_keyValuesData")
                     .and_then(Value::as_blob)
