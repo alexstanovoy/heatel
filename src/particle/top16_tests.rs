@@ -699,3 +699,80 @@ fn model_particle_control_points_clamp_count_at_the_last_point() {
     assert_eq!(points.first_control_point.index(), 63);
     assert_eq!(points.count, 1);
 }
+
+#[test]
+fn legacy_random_initializers_keep_source_field_range_and_exponent() {
+    let members = [
+        ("m_fLifetimeMin", 2.0.into()),
+        ("m_fLifetimeMax", 6.0.into()),
+        ("m_fLifetimeRandExponent", 20.0.into()),
+    ];
+    assert_eq!(
+        initializer("C_INIT_RandomLifeTime", &members),
+        Initializer::InitFloat {
+            field: Field::LIFE_DURATION,
+            value: FloatInput::Random {
+                min: 2.0,
+                max: 6.0,
+                bias: Some(super::Bias {
+                    exponential: true,
+                    parameter: -1.0
+                }),
+                varying: false,
+                sign_flip: false
+            },
+            set_method: SetMethod::Replace,
+            strength: FloatInput::Literal(1.0),
+        }
+    );
+    assert_eq!(
+        initializer("C_INIT_RandomRadius", &[]),
+        Initializer::InitFloat {
+            field: Field::RADIUS,
+            value: FloatInput::Literal(1.0),
+            set_method: SetMethod::Replace,
+            strength: FloatInput::Literal(1.0),
+        }
+    );
+    assert!(
+        read(
+            INITIALIZERS,
+            "C_INIT_RandomRadius",
+            &[("m_flRadiusMin", f32::NAN.into())]
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn simplex_inputs_preserve_sampling_scale_octaves_and_mapping() {
+    let value = |kind: Value, octaves| {
+        Value::object([
+            ("m_nType", "PF_TYPE_PARTICLE_NOISE".into()),
+            ("m_nNoiseType", kind),
+            ("m_flNoiseScale", 3.0.into()),
+            ("m_nNoiseOctaves", Value::from(octaves)),
+        ])
+    };
+    for kind in [Value::from(1), Value::from("PF_NOISE_TYPE_SIMPLEX")] {
+        let params = [("m_InputValue", value(kind, 3))];
+        let Initializer::InitFloat {
+            value: FloatInput::SimplexNoise(noise),
+            ..
+        } = initializer("C_INIT_InitFloat", &params)
+        else {
+            panic!("simplex noise")
+        };
+        assert_eq!(noise.scale, 3.0);
+        assert_eq!(noise.octaves, 3);
+        assert_eq!(noise.mapping, Mapping::Direct);
+    }
+    assert!(
+        read(
+            INITIALIZERS,
+            "C_INIT_InitFloat",
+            &[("m_InputValue", value(Value::from(1), 0))]
+        )
+        .is_err()
+    );
+}

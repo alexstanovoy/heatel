@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, malformed};
 
 use super::field::{Field, SetMethod};
-use super::input::{FloatInput, VectorInput};
+use super::input::{Bias, FloatInput, VectorInput};
 use super::models::OnModel;
 use super::noise::CreationNoise;
 use super::path::SequentialPath;
@@ -695,6 +695,22 @@ impl Initializer {
                 )?),
                 strength: FloatInput::read(obj, "m_InputStrength", 1.0)?,
             },
+            "C_INIT_RandomLifeTime" => legacy_random(
+                obj,
+                Field::LIFE_DURATION,
+                [
+                    "m_fLifetimeMin",
+                    "m_fLifetimeMax",
+                    "m_fLifetimeRandExponent",
+                ],
+                0.0,
+            )?,
+            "C_INIT_RandomRadius" => legacy_random(
+                obj,
+                Field::RADIUS,
+                ["m_flRadiusMin", "m_flRadiusMax", "m_flRadiusRandExponent"],
+                1.0,
+            )?,
             "C_INIT_RandomColor" => Self::RandomColor {
                 min: obj.color("m_ColorMin", [1.0; 3])?,
                 max: obj.color("m_ColorMax", [1.0; 3])?,
@@ -953,12 +969,67 @@ fn skinned_snapshot(obj: &Obj<'_>) -> Result<Initializer> {
     )))
 }
 
+// VPCF 38's two scalar initializers compile to InitFloat from VPCF 39 on.
+fn legacy_random(
+    obj: &Obj<'_>,
+    field: Field,
+    [lo, hi, exponent]: [&str; 3],
+    default: f32,
+) -> Result<Initializer> {
+    let min = obj.float(lo, default)?;
+    let max = obj.float(hi, default)?;
+    let value = if min == max && !obj.has(exponent) {
+        FloatInput::Literal(min)
+    } else {
+        let bias = if obj.has(exponent) {
+            let e = obj.float(exponent, 1.0)?;
+            let parameter = if e >= 1.0 {
+                -((e - 1.0) / 19.0).min(1.0)
+            } else {
+                1.0 - e.max(0.0)
+            };
+            Some(Bias {
+                exponential: true,
+                parameter,
+            })
+        } else {
+            None
+        };
+        FloatInput::Random {
+            min,
+            max,
+            bias,
+            varying: false,
+            sign_flip: false,
+        }
+    };
+    Ok(Initializer::InitFloat {
+        field,
+        value,
+        set_method: SetMethod::Replace,
+        strength: FloatInput::Literal(1.0),
+    })
+}
+
 fn snapshot_attribute(obj: &Obj<'_>) -> Result<SnapshotAttribute> {
     let key = "m_nAttributeToRead";
     let input = match obj.get(key) {
         None => None,
-        Some(value) if value.as_i64() == Some(-1) => None,
-        Some(_) => Some(obj.field(key, Field::POSITION)?),
+        Some(value) => {
+            // Alyx authored the field number as a decimal string.
+            let id = value
+                .as_i64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .ok_or_else(|| malformed(WHAT, "invalid snapshot input field"))?;
+            if id == -1 {
+                None
+            } else {
+                Some(
+                    Field::from_id(id)
+                        .ok_or_else(|| malformed(WHAT, "unknown snapshot input field"))?,
+                )
+            }
+        }
     };
     let subset = obj.str("m_strSnapshotSubset")?.unwrap_or_default();
     if subset.len() > MAX_NAME {

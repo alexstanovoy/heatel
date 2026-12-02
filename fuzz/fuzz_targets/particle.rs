@@ -10,7 +10,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(resource) = Resource::parse(data) else {
         return;
     };
-    if let Ok(snapshot) = Snapshot::read(&resource) {
+    if let Ok(snapshot) = Snapshot::read_in(&resource, &mut heatel::Budget::new(2 << 20)) {
         assert!(snapshot.validate().is_ok());
     }
     let Ok(system) = System::read(&resource) else {

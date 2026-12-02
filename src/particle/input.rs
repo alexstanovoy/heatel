@@ -81,9 +81,11 @@ pub enum FloatInput {
     },
     /// Spatial Perlin noise evaluated from a particle vector attribute.
     ParticleNoise(Box<ParticleNoise>),
+    /// Spatial simplex noise evaluated with the same bounded sampling parameters.
+    SimplexNoise(Box<ParticleNoise>),
 }
 
-/// Bounded Perlin spatial input, without turbulence or post modifiers.
+/// Bounded spatial noise input, without turbulence or post modifiers.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[non_exhaustive]
@@ -394,7 +396,7 @@ impl FloatInput {
                 }
                 mapping.validate()
             }
-            Self::ParticleNoise(n) => {
+            Self::ParticleNoise(n) | Self::SimplexNoise(n) => {
                 if !(1..=8).contains(&n.octaves) {
                     return Err(malformed(WHAT, "noise octaves outside 1..=8"));
                 }
@@ -491,17 +493,24 @@ impl FloatInput {
     fn parse(input: &Obj<'_>) -> Result<Self> {
         let kind = input.str("m_nType")?.unwrap_or("PF_TYPE_LITERAL");
         let mapping = || Mapping::read(input);
+        let noise_index = |key: &str, names: &[&str]| match input.get(key) {
+            None => Some(0),
+            Some(v) => v
+                .as_str()
+                .and_then(|name| names.iter().position(|&known| known == name))
+                .or_else(|| v.as_usize().filter(|&i| i < names.len())),
+        };
+        let noise = noise_index(
+            "m_nNoiseType",
+            &["PF_NOISE_TYPE_PERLIN", "PF_NOISE_TYPE_SIMPLEX"],
+        );
         Ok(match kind {
             "PF_TYPE_PARTICLE_NOISE"
-                if input.get("m_nNoiseType").is_none_or(|v| {
-                    v.as_str() == Some("PF_NOISE_TYPE_PERLIN") || v.as_i64() == Some(0)
-                }) && input.get("m_nNoiseTurbulence").is_none_or(|v| {
-                    v.as_str() == Some("PF_NOISE_TURB_NONE") || v.as_i64() == Some(0)
-                }) && input.get("m_nNoiseModifier").is_none_or(|v| {
-                    v.as_str() == Some("PF_NOISE_MODIFIER_NONE") || v.as_i64() == Some(0)
-                }) =>
+                if noise.is_some()
+                    && noise_index("m_nNoiseTurbulence", &["PF_NOISE_TURB_NONE"]).is_some()
+                    && noise_index("m_nNoiseModifier", &["PF_NOISE_MODIFIER_NONE"]).is_some() =>
             {
-                Self::ParticleNoise(Box::new(ParticleNoise {
+                let params = Box::new(ParticleNoise {
                     field: input.field("m_nNoiseInputVectorAttribute", Field::POSITION)?,
                     output: [
                         input.float("m_flNoiseOutputMin", 0.0)?,
@@ -512,7 +521,12 @@ impl FloatInput {
                     offset: input.float("m_flNoiseOffset", 0.0)?,
                     octaves: input.int_in("m_nNoiseOctaves", 1, 1, 8)? as u8,
                     mapping: mapping()?,
-                }))
+                });
+                if noise == Some(1) {
+                    Self::SimplexNoise(params)
+                } else {
+                    Self::ParticleNoise(params)
+                }
             }
             "PF_TYPE_LITERAL" => Self::Literal(input.float("m_flLiteralValue", 0.0)?),
             "PF_TYPE_RANDOM_UNIFORM" | "PF_TYPE_RANDOM_BIASED" => Self::Random {
@@ -590,6 +604,10 @@ impl FloatInput {
             Self::ParticleNoise(mut n) => {
                 n.mapping = f(n.mapping);
                 Self::ParticleNoise(n)
+            }
+            Self::SimplexNoise(mut n) => {
+                n.mapping = f(n.mapping);
+                Self::SimplexNoise(n)
             }
             Self::CollectionAge(m) => Self::CollectionAge(f(m)),
             Self::EndCapAge(m) => Self::EndCapAge(f(m)),
