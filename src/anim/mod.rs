@@ -1,5 +1,6 @@
 mod clip;
 mod layers;
+mod nm;
 mod segment;
 mod sequence;
 #[cfg(test)]
@@ -15,4 +16,5 @@ pub use layers::{
     BlendDimensions, BlendGrid, BoneMask, BoneReference, BoneScaleSet, LayeredSequence,
     PoseParameter, SequenceFlags, SequenceReference,
 };
+pub use nm::{NmBone, NmClip, NmGraph, NmQuantRange, NmSkeleton, NmTrackCompression, NmVariation};
 pub use sequence::{Activity, AnimEvent, EventData, Sequence, read_sequences};

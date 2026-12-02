@@ -213,6 +213,9 @@ pub fn export_model_in_group(
             &mut budget,
             Some(&mut |path, budget| read_from_in(src, packages, path, budget)),
         )?
+        .into_iter()
+        .filter(|clip| clip_has_bound_channels(clip, &model, meshes))
+        .collect()
     } else {
         Vec::new()
     };
@@ -322,5 +325,69 @@ impl ExportedTexture {
             }
         };
         Ok(image.to_ktx2(encoding))
+    }
+}
+
+/// Whether `clip` binds at least one bone or morph-weight channel on `model`'s kept meshes.
+fn clip_has_bound_channels(
+    clip: &crate::anim::Clip,
+    model: &Model,
+    meshes: Option<&[&str]>,
+) -> bool {
+    if !model.bones.is_empty() && !clip.tracks.bones.is_empty() {
+        return true;
+    }
+    if clip.tracks.morphs.is_empty() {
+        return false;
+    }
+    model.meshes.iter().any(|mesh| {
+        meshes.is_none_or(|keep| keep.contains(&mesh.name.as_str()))
+            && !mesh.targets.is_empty()
+            && mesh.draws().next().is_some()
+            && mesh.morph.as_ref().is_some_and(|set| {
+                !set.flex.rules.is_empty()
+                    && set.flex.controllers.iter().any(|controller| {
+                        clip.tracks.morphs.iter().any(|track| {
+                            track.name == controller.name && !track.keys.times.is_empty()
+                        })
+                    })
+            })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anim::{Clip, ClipTracks};
+    use crate::model::{Mesh, Model, Primitive};
+    use crate::vertices::Vertices;
+
+    #[test]
+    fn clip_bound_channel_filter_drops_empty_clips_on_boneless_models() {
+        let model = Model {
+            bones: Vec::new(),
+            meshes: vec![Mesh {
+                name: "fx".into(),
+                vertices: vec![Vertices {
+                    positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    ..Vertices::default()
+                }],
+                primitives: vec![Primitive {
+                    vertices: 0,
+                    indices: vec![0, 1, 2],
+                    material: String::new(),
+                    tint: None,
+                }],
+                morph: None,
+                targets: Vec::new(),
+            }],
+            material_groups: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let empty_clip = Clip {
+            name: "bindPose".into(),
+            tracks: ClipTracks::default(),
+        };
+        assert!(!clip_has_bound_channels(&empty_clip, &model, None));
     }
 }

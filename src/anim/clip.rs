@@ -217,7 +217,10 @@ pub(crate) fn read_clips_with_ctrl(
     let groups = load
         .as_ref()
         .map_or(&[][..], |_| data.array("m_refAnimGroups"));
-    if embedded.is_none() && groups.is_empty() {
+    let ag2_refs = load
+        .as_ref()
+        .map_or(&[][..], |_| data.array("m_animGraph2Refs"));
+    if embedded.is_none() && groups.is_empty() && ag2_refs.is_empty() {
         return Ok(Vec::new());
     }
     let bones = source_skeleton(data, mem_budget)?;
@@ -237,6 +240,9 @@ pub(crate) fn read_clips_with_ctrl(
     }
     if let Some(load) = load {
         selection.read_groups(groups, &bones, load, mem_budget)?;
+        if !ag2_refs.is_empty() {
+            selection.read_animgraph2(ag2_refs, &bones, load, mem_budget)?;
+        }
     }
     Ok(selection.clips)
 }
@@ -338,6 +344,82 @@ impl ClipSelection<'_> {
                 let resource = Resource::parse_in(&bytes, memory)?;
                 let animation = animation_data(&resource, memory)?;
                 self.append(&animation, &group, None, bones, memory)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_animgraph2(
+        &mut self,
+        graph_refs: &[Value],
+        bones: &[SourceBone],
+        load: &mut AnimationLoader<'_>,
+        memory: &mut MemBudget,
+    ) -> Result<()> {
+        use super::nm::{NmClip, NmGraph, NmSkeleton};
+
+        let mut links_left = MAX_ANIMATION_LINKS;
+        Budget::spend(&mut links_left, graph_refs.len(), "animgraph2 links")?;
+        let mut skeletons: HashMap<String, NmSkeleton> = HashMap::new();
+        for entry in graph_refs {
+            let Some(graph_path) = entry.str_field("m_hGraph").filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(bytes) = read_link(graph_path, load, memory)? else {
+                continue;
+            };
+            let resource = Resource::parse_in(&bytes, memory)?;
+            let graph = NmGraph::read(&resource, memory)?;
+            Budget::spend(&mut links_left, graph.resources.len(), "animgraph2 clips")?;
+            for res_path in &graph.resources {
+                let Some(full_name) = res_path
+                    .strip_suffix(".vnmclip")
+                    .or_else(|| res_path.strip_suffix(".vnmclip_c"))
+                else {
+                    continue;
+                };
+                let stem = full_name.rsplit('/').next().unwrap_or(full_name);
+                let matched = if self.names.contains(&full_name) {
+                    Some(full_name)
+                } else if self.names.contains(&stem) {
+                    Some(stem)
+                } else {
+                    None
+                };
+                let Some(clip_name) = matched else {
+                    continue;
+                };
+                if self.clips.iter().any(|c| c.name == clip_name) {
+                    continue;
+                }
+                let Some(clip_bytes) = read_link(res_path, load, memory)? else {
+                    continue;
+                };
+                let clip_res = Resource::parse_in(&clip_bytes, memory)?;
+                let nm_clip = NmClip::read(&clip_res, memory)?;
+                if nm_clip.is_additive {
+                    continue;
+                }
+                let skel_path = if nm_clip.skeleton.is_empty() {
+                    graph.skeleton.as_str()
+                } else {
+                    nm_clip.skeleton.as_str()
+                };
+                if skel_path.is_empty() {
+                    continue;
+                }
+                if !skeletons.contains_key(skel_path) {
+                    let Some(skel_bytes) = read_link(skel_path, load, memory)? else {
+                        continue;
+                    };
+                    let skel_res = Resource::parse_in(&skel_bytes, memory)?;
+                    let skel = NmSkeleton::read(&skel_res, memory)?;
+                    skeletons.insert(skel_path.to_owned(), skel);
+                }
+                if let Some(skel) = skeletons.get(skel_path) {
+                    self.clips
+                        .push(nm_clip.decode_for_skeleton(clip_name, skel, bones, memory)?);
+                }
             }
         }
         Ok(())
