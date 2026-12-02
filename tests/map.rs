@@ -112,12 +112,14 @@ fn every_collision_block_of_the_install_reads() {
                     let actual = Shapes::read(&physics);
                     let declared = Shapes::declared(&document.root);
                     assert_eq!(actual, declared, "{name}: {}", entry.path());
+                    assert_eq!(physics.unread, 0, "{name}: {}", entry.path());
                     counts.blocks += 1;
                     counts.shapes.meshes += actual.meshes;
                     counts.shapes.hulls += actual.hulls;
                     counts.shapes.older_hulls += actual.older_hulls;
                     counts.shapes.vector_hulls += actual.vector_hulls;
-                    counts.shapes.spheres_and_capsules += actual.spheres_and_capsules;
+                    counts.shapes.spheres += actual.spheres;
+                    counts.shapes.capsules += actual.capsules;
                 }
                 Err(e) => refused.push(format!("{name}: {}: {e}", entry.path())),
             }
@@ -149,7 +151,8 @@ struct Shapes {
     hulls: usize,
     older_hulls: usize,
     vector_hulls: usize,
-    spheres_and_capsules: usize,
+    spheres: usize,
+    capsules: usize,
 }
 
 impl Shapes {
@@ -181,9 +184,8 @@ impl Shapes {
                     shapes.older_hulls += 1;
                 }
             }
-            for key in ["m_spheres", "m_capsules"] {
-                shapes.spheres_and_capsules += list(key).map_or(0, <[_]>::len);
-            }
+            shapes.spheres += list("m_spheres").map_or(0, <[_]>::len);
+            shapes.capsules += list("m_capsules").map_or(0, <[_]>::len);
         }
         shapes
     }
@@ -192,7 +194,8 @@ impl Shapes {
         let mut shapes = Self {
             meshes: physics.meshes.len(),
             hulls: physics.hulls.len(),
-            spheres_and_capsules: physics.unread,
+            spheres: physics.spheres.len(),
+            capsules: physics.capsules.len(),
             ..Self::default()
         };
         for hull in &physics.hulls {

@@ -1,13 +1,11 @@
 //! A model's collision shapes (its `PHYS` block): triangle meshes (a map's ground and walls) and
-//! convex hulls (a trigger's volume), each naming what it collides as: its collision group and
+//! convex hulls (a trigger's volume), spheres, and capsules. Each names a collision group and
 //! the layers it interacts as (`water`, `playerclip`, ...).
 //!
 //! Positions are in the model's frame, in the units the block stores them in (the map's own for a
 //! map's world). Every key the reader uses is required: a block without one is an error naming
 //! it, except that a hull's corners are `m_VertexPositions` or, in an older block, `m_Vertices`
-//! (see [`CornerStore`](crate::physics::CornerStore)). The one optional part is the spheres and capsules
-//! ([`OPTIONAL_SHAPES`](crate::physics::OPTIONAL_SHAPES)): absent, there are none; present, they are counted toward
-//! [`MAX_SHAPES`](crate::physics::MAX_SHAPES), not read.
+//! (see [`CornerStore`](crate::physics::CornerStore)). Absent sphere and capsule lists are empty.
 
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
@@ -65,6 +63,30 @@ pub struct Hull {
     pub stored: CornerStore,
 }
 
+/// A sphere in the model's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Sphere {
+    /// Index into [`Physics::attributes`] for its collision group and layers.
+    pub attributes: usize,
+    /// The sphere's center, finite.
+    pub center: [f32; 3],
+    /// The sphere's radius, finite and nonnegative.
+    pub radius: f32,
+}
+
+/// A capsule in the model's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Capsule {
+    /// Index into [`Physics::attributes`] for its collision group and layers.
+    pub attributes: usize,
+    /// The centers of its two ends, finite and in file order.
+    pub centers: [[f32; 3]; 2],
+    /// The capsule's radius, finite and nonnegative.
+    pub radius: f32,
+}
+
 /// Where a hull's corners were kept. Which one a block uses is told by its data: a hull of `V`
 /// corners (Euler's formula over its half-edges and faces) keeps them in `m_VertexPositions` when
 /// it has that key, and then `m_Vertices` holds one byte a vertex; an older hull without it keeps
@@ -91,8 +113,11 @@ pub struct Physics {
     pub meshes: Vec<Mesh>,
     /// Every convex hull of every part, in file order.
     pub hulls: Vec<Hull>,
-    /// The spheres and capsules, which are not read: a caller that needs every shape refuses a
-    /// model with any.
+    /// Every sphere of every part, in file order.
+    pub spheres: Vec<Sphere>,
+    /// Every capsule of every part, in file order.
+    pub capsules: Vec<Capsule>,
+    /// Null sphere and capsule slots with no geometry to read.
     pub unread: usize,
 }
 
@@ -102,10 +127,9 @@ impl Physics {
     ///
     /// # Errors
     ///
-    /// When the block is present but cannot be decoded, lacks a key the reader uses, a triangle names a vertex its
-    /// mesh lacks, a vertex is not finite (NaN and infinities are refused), a shape names a
-    /// collision attribute the block lacks, the shapes exceed [`MAX_SHAPES`], [`MAX_VERTICES`],
-    /// [`MAX_TRIANGLES`], [`MAX_ATTRIBUTES`] or [`MAX_LAYERS`], or `budget` runs out.
+    /// When the block cannot be decoded, required fields or indices are invalid, any coordinate
+    /// or radius is non-finite, or a radius is negative. The shapes must fit [`MAX_SHAPES`],
+    /// [`MAX_VERTICES`], [`MAX_TRIANGLES`], [`MAX_ATTRIBUTES`], [`MAX_LAYERS`], and `budget`.
     pub fn read(resource: &Resource, budget: &mut Budget) -> Result<Self> {
         match resource.kv3_in(b"PHYS", budget) {
             None => Ok(Self::default()),
@@ -121,29 +145,27 @@ impl Physics {
     /// As [`Physics::read`].
     pub fn from_document_root(root: &Value, budget: &mut Budget) -> Result<Self> {
         let attributes = list(root, "m_collisionAttributes", MAX_ATTRIBUTES)?;
+        let parts = list(root, "m_parts", MAX_SHAPES)?;
+        let [meshes, hulls, spheres, capsules] = shape_counts(parts)?;
         budget.slots::<Attributes>(attributes.len())?;
+        budget.slots::<Mesh>(meshes)?;
+        budget.slots::<Hull>(hulls)?;
+        budget.slots::<Sphere>(spheres)?;
+        budget.slots::<Capsule>(capsules)?;
         let mut physics = Self {
             attributes: attributes
                 .iter()
                 .map(|a| attributes_of(a, budget))
                 .collect::<Result<_>>()?,
+            meshes: Vec::with_capacity(meshes),
+            hulls: Vec::with_capacity(hulls),
+            spheres: Vec::with_capacity(spheres),
+            capsules: Vec::with_capacity(capsules),
             ..Self::default()
         };
         let mut counts = Counts::default();
-        for part in list(root, "m_parts", MAX_SHAPES)? {
-            let shape = required(part, "m_rnShape")?;
-            for key in OPTIONAL_SHAPES {
-                if shape.get(key).is_some() {
-                    let unread = list(shape, key, MAX_SHAPES)?.len();
-                    counts.shapes(unread)?;
-                    physics.unread += unread;
-                }
-            }
-            let meshes = list(shape, "m_meshes", MAX_SHAPES)?;
-            let hulls = list(shape, "m_hulls", MAX_SHAPES)?;
-            counts.shapes(meshes.len() + hulls.len())?;
-            budget.slots::<Mesh>(meshes.len())?;
-            budget.slots::<Hull>(hulls.len())?;
+        for part in parts {
+            let [meshes, hulls, spheres, capsules] = shape_lists(part)?;
             for mesh in meshes {
                 let body = required(mesh, "m_Mesh")?;
                 let vertices = points(required(body, "m_Vertices")?, &mut counts, budget)?;
@@ -169,25 +191,93 @@ impl Physics {
                     stored,
                 });
             }
+            physics.read_round_shapes(spheres, capsules)?;
         }
         Ok(physics)
     }
+
+    fn read_round_shapes(&mut self, spheres: &[Value], capsules: &[Value]) -> Result<()> {
+        let attribute_count = self.attributes.len();
+        for shape in spheres {
+            if matches!(shape.unflagged(), Value::Null) {
+                self.unread += 1;
+                continue;
+            }
+            let body = required(shape, "m_Sphere")?;
+            self.spheres.push(Sphere {
+                attributes: attribute_index(shape, attribute_count)?,
+                center: center_of(required(body, "m_vCenter")?)?,
+                radius: radius_of(body)?,
+            });
+        }
+        for shape in capsules {
+            if matches!(shape.unflagged(), Value::Null) {
+                self.unread += 1;
+                continue;
+            }
+            let body = required(shape, "m_Capsule")?;
+            let Some([first, last]) = required(body, "m_vCenter")?.as_array() else {
+                return Err(malformed(
+                    WHAT,
+                    "m_vCenter of m_Capsule must have two centers",
+                ));
+            };
+            self.capsules.push(Capsule {
+                attributes: attribute_index(shape, attribute_count)?,
+                centers: [center_of(first)?, center_of(last)?],
+                radius: radius_of(body)?,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn shape_lists(part: &Value) -> Result<[&[Value]; 4]> {
+    let shape = required(part, "m_rnShape")?;
+    let optional = |key| match shape.get(key) {
+        Some(_) => list(shape, key, MAX_SHAPES),
+        None => Ok(&[][..]),
+    };
+    Ok([
+        list(shape, "m_meshes", MAX_SHAPES)?,
+        list(shape, "m_hulls", MAX_SHAPES)?,
+        optional(OPTIONAL_SHAPES[0])?,
+        optional(OPTIONAL_SHAPES[1])?,
+    ])
+}
+
+fn shape_counts(parts: &[Value]) -> Result<[usize; 4]> {
+    let mut counts = [0; 4];
+    let mut total = 0;
+    for part in parts {
+        for (shapes, count) in shape_lists(part)?.into_iter().zip(&mut counts) {
+            total = add_within(total, shapes.len(), MAX_SHAPES, "shapes")?;
+            // Each per-kind count is bounded by the checked total.
+            *count += shapes.len();
+        }
+    }
+    Ok(counts)
+}
+
+fn center_of(value: &Value) -> Result<[f32; 3]> {
+    value
+        .f32_array()
+        .ok_or_else(|| malformed(WHAT, "m_vCenter is not three finite numbers"))
+}
+
+fn radius_of(body: &Value) -> Result<f32> {
+    required(body, "m_flRadius")?
+        .finite_f32()
+        .filter(|&radius| radius >= 0.0)
+        .ok_or_else(|| malformed(WHAT, "m_flRadius is not a finite nonnegative number"))
 }
 
 /// What the shapes read so far add up to, each checked against its limit before the shape is
 /// made.
 #[derive(Default)]
 struct Counts {
-    shapes: usize,
     vertices: usize,
     triangles: usize,
-}
-
-impl Counts {
-    fn shapes(&mut self, more: usize) -> Result<()> {
-        self.shapes = add_within(self.shapes, more, MAX_SHAPES, "shapes")?;
-        Ok(())
-    }
 }
 
 fn add_within(total: usize, more: usize, limit: usize, what: &str) -> Result<usize> {
@@ -333,20 +423,18 @@ fn hull_corners(
 /// How many elements of `stride` bytes a list holds: a blob's or a byte array's bytes over the
 /// stride, or the items of an array of structs (as data decoded from older blocks has them).
 fn elements(value: &Value, stride: usize, key: &str) -> Result<usize> {
-    let bytes = match value {
-        Value::Blob(blob) => blob.len(),
-        Value::Array(items)
-            if items.iter().all(|i| i.as_object().is_some()) && !items.is_empty() =>
-        {
+    let bytes = if let Some(blob) = value.as_blob() {
+        blob.len()
+    } else if let Some(items) = value.as_array() {
+        if !items.is_empty() && items.iter().all(|i| i.as_object().is_some()) {
             return Ok(items.len());
         }
-        Value::Array(items) => items.len(),
-        _ => {
-            return Err(malformed(
-                WHAT,
-                format!("{key} is neither a list nor bytes"),
-            ));
-        }
+        items.len()
+    } else {
+        return Err(malformed(
+            WHAT,
+            format!("{key} is neither a list nor bytes"),
+        ));
     };
     match bytes % stride {
         0 => Ok(bytes / stride),
@@ -374,26 +462,24 @@ fn geometry<'a>(
     check: impl FnOnce(usize) -> Result<()>,
     budget: &mut Budget,
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
-    match value {
-        Value::Blob(blob) => {
-            check(blob.len())?;
-            Ok(std::borrow::Cow::Borrowed(blob))
-        }
-        Value::Array(items) => {
-            check(items.len())?;
-            budget.bytes(items.len())?;
-            items
-                .iter()
-                .map(|item| {
-                    item.as_u64()
-                        .and_then(|b| u8::try_from(b).ok())
-                        .ok_or_else(|| malformed(WHAT, "a byte array holds a non-byte"))
-                })
-                .collect::<Result<Vec<u8>>>()
-                .map(std::borrow::Cow::Owned)
-        }
-        _ => Err(malformed(WHAT, "geometry that is neither a blob nor bytes")),
+    if let Some(blob) = value.as_blob() {
+        check(blob.len())?;
+        return Ok(std::borrow::Cow::Borrowed(blob));
     }
+    let items = value
+        .as_array()
+        .ok_or_else(|| malformed(WHAT, "geometry that is neither a blob nor bytes"))?;
+    check(items.len())?;
+    budget.bytes(items.len())?;
+    let mut bytes = Vec::with_capacity(items.len());
+    for item in items {
+        let byte = item
+            .as_u64()
+            .and_then(|b| u8::try_from(b).ok())
+            .ok_or_else(|| malformed(WHAT, "a byte array holds a non-byte"))?;
+        bytes.push(byte);
+    }
+    Ok(std::borrow::Cow::Owned(bytes))
 }
 
 /// Three little-endian floats each, counted against [`MAX_VERTICES`] and charged before they are
@@ -456,14 +542,26 @@ fn vectors_of(items: &[Value], counts: &mut Counts, budget: &mut Budget) -> Resu
         .collect()
 }
 
-/// Three little-endian `u32` vertex indices each, every one below `count`, counted against
-/// [`MAX_TRIANGLES`] and charged before they are made.
+/// Three vertex indices below `count`, in a byte stream or an older array of records.
 fn corners(
     value: &Value,
     count: usize,
     counts: &mut Counts,
     budget: &mut Budget,
 ) -> Result<Vec<[u32; 3]>> {
+    if let Some(items) = value.as_array().filter(|items| {
+        items
+            .first()
+            .is_some_and(|first| first.as_object().is_some())
+    }) {
+        counts.triangles = add_within(counts.triangles, items.len(), MAX_TRIANGLES, "triangles")?;
+        budget.slots::<[u32; 3]>(items.len())?;
+        let mut triangles = Vec::with_capacity(items.len());
+        for item in items {
+            triangles.push(legacy_triangle(item, count)?);
+        }
+        return Ok(triangles);
+    }
     let raw = geometry(
         value,
         |len| {
@@ -480,19 +578,36 @@ fn corners(
         .0
         .iter()
         .map(|chunk| {
-            let corner: [u32; 3] = std::array::from_fn(|i| {
+            let indices = std::array::from_fn(|i| {
                 let at = i * 4;
                 u32::from_le_bytes([chunk[at], chunk[at + 1], chunk[at + 2], chunk[at + 3]])
             });
-            match corner.iter().all(|&i| (i as usize) < count) {
-                true => Ok(corner),
-                false => Err(malformed(
-                    WHAT,
-                    format!("a triangle {corner:?} of {count} vertices"),
-                )),
-            }
+            checked_triangle(indices, count)
         })
         .collect()
+}
+
+fn legacy_triangle(value: &Value, count: usize) -> Result<[u32; 3]> {
+    let Some([first, second, third]) = required(value, "m_nIndex")?.as_array() else {
+        return Err(malformed(WHAT, "m_nIndex is not three indices"));
+    };
+    let [Some(first), Some(second), Some(third)] =
+        [first, second, third].map(|index| index.as_u64().and_then(|i| u32::try_from(i).ok()))
+    else {
+        return Err(malformed(WHAT, "m_nIndex holds a value outside u32"));
+    };
+    checked_triangle([first, second, third], count)
+}
+
+fn checked_triangle(indices: [u32; 3], count: usize) -> Result<[u32; 3]> {
+    if indices.iter().all(|&i| (i as usize) < count) {
+        Ok(indices)
+    } else {
+        Err(malformed(
+            WHAT,
+            format!("a triangle {indices:?} of {count} vertices"),
+        ))
+    }
 }
 
 #[cfg(test)]
