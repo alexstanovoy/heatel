@@ -1,8 +1,8 @@
 //! The first binary KV3 (`VKV\x03`): an encoding GUID, then one stream holding the string table
 //! and the values inline.
 
-use super::decode::{buffer, lz4, node, string};
-use super::value::{Document, Object, Value};
+use super::decode::{buffer, lz4, node, read_type, string};
+use super::value::{ArrayEncoding, BinaryType, Document, Flag, Object, Value};
 use crate::budget::Budget;
 use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
@@ -112,15 +112,19 @@ struct Decoder<'a, 'b> {
 }
 
 impl Decoder<'_, '_> {
-    fn read_type(&mut self) -> Result<u8> {
-        let byte = self.c.u8()?;
-        if byte & 0x80 != 0 && self.c.u8()? & 0x80 != 0 {
-            return Err(malformed("KV3", "unknown flag"));
-        }
-        Ok(byte & 0x7F)
+    fn read_type(&mut self) -> Result<BinaryType> {
+        read_type(&mut self.c, 0)
     }
 
-    fn value(&mut self, ty: u8, depth: usize) -> Result<Value> {
+    fn value(&mut self, ty: BinaryType, depth: usize) -> Result<Value> {
+        let value = self.unflagged_value(ty.code, depth)?;
+        match ty.flag {
+            Some(flag) => value.with_flag(Flag::Binary(flag), self.budget),
+            None => Ok(value),
+        }
+    }
+
+    fn unflagged_value(&mut self, ty: u8, depth: usize) -> Result<Value> {
         self.budget.node(depth)?;
         let c = &mut self.c;
         Ok(match ty {
@@ -159,9 +163,13 @@ impl Decoder<'_, '_> {
                 let element = self.read_type()?;
                 let mut items = self.list(len)?;
                 for _ in 0..len {
-                    items.push(self.value(element, depth + 1)?);
+                    items.push(self.unflagged_value(element.code, depth + 1)?);
                 }
-                Value::Array(items)
+                Value::TypedArray {
+                    encoding: ArrayEncoding::Length32,
+                    element,
+                    items,
+                }
             }
             node::OBJECT => self.object(depth)?,
             _ => return Err(malformed("KV3", format!("unknown node type {ty}"))),

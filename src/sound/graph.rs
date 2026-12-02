@@ -79,7 +79,7 @@ impl SoundEventGraph {
     fn resolve_bases<'a>(&'a self, name: &str, mut definition: &'a Value) -> Result<BaseChain<'a>> {
         let mut chain = BaseChain::default();
         loop {
-            let base = match definition.get("base") {
+            let base = match definition.get("base").map(Value::unflagged) {
                 None | Some(Value::Null) => return Ok(chain),
                 Some(Value::String(base)) if base.is_empty() => return Ok(chain),
                 Some(Value::String(base)) => base,
@@ -144,7 +144,7 @@ struct Definitions {
 
 impl Definitions {
     fn add(&mut self, data: Value, format: &'static str, budget: &mut Budget) -> Result<()> {
-        let Value::Object(root) = data else {
+        let Value::Object(root) = data.into_unflagged() else {
             return Err(malformed(format, "not an object"));
         };
         let names = || {

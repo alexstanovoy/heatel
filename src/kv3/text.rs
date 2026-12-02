@@ -18,8 +18,7 @@ const MAX_VALUES: usize = 1 << 17;
 const MAX_TOKEN: usize = 1 << 12;
 
 /// Reads a text KV3 document. Numbers read as `Float` (or `Int` for whole ones), and a flag in
-/// front of a string (`resource:"x"`) is dropped, as the binary reader drops it. Anything the
-/// grammar above does not hold is refused, with where it was met.
+/// front of a string (`resource:"x"`) is retained. Syntax errors include their location.
 pub fn parse_text(bytes: &[u8]) -> Result<Document> {
     parse_text_in(bytes, &mut Budget::named("kv3 text"))
 }
@@ -369,9 +368,10 @@ impl Reader<'_, '_> {
 
     /// `true`, `false`, `null`, a number, or a flag in front of a string.
     fn word(&mut self) -> Result<Value> {
-        let word = self.token()?;
+        let mut word = self.token()?;
         if self.peek() == Some(b'"') && word.ends_with(':') {
-            return Ok(Value::String(self.string()?));
+            word.pop();
+            return Value::String(self.string()?).with_flag(super::Flag::Text(word), self.budget);
         }
         match word.as_str() {
             "true" => Ok(Value::Bool(true)),

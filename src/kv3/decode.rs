@@ -1,6 +1,7 @@
-use super::value::Document;
+use super::value::{BinaryFlag, BinaryType, Document};
 use super::{binary, legacy};
 use crate::budget::Budget;
+use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
 
 /// `VKV\x03`: the first binary KV3 header, with an encoding GUID.
@@ -37,6 +38,33 @@ pub(crate) mod node {
     pub const ARRAY_TYPE_AUXILIARY_BUFFER: u8 = 25;
     pub const UINT32_ZERO: u8 = 26;
     pub const UINT32_ONE: u8 = 27;
+}
+
+/// Binary versions 3 and later use an enum instead of a bit field for the flag.
+pub(crate) fn read_type(types: &mut Cursor<'_>, version: u32) -> Result<BinaryType> {
+    let byte = types.u8()?;
+    let flag = if byte & 0x80 != 0 {
+        let raw = types.u8()?;
+        Some(match version {
+            0..=2 if raw & 0x80 == 0 => BinaryFlag::Legacy(raw),
+            3.. if (1..=7).contains(&raw) => BinaryFlag::Versioned(raw),
+            _ => return Err(malformed("KV3", "unknown flag")),
+        })
+    } else {
+        None
+    };
+    let mask = if version >= 3 {
+        if byte & 0x40 != 0 {
+            types.u8()?; // Reserved type extension.
+        }
+        0x3F
+    } else {
+        0x7F
+    };
+    Ok(BinaryType {
+        code: byte & mask,
+        flag,
+    })
 }
 
 /// Largest buffer zstd data of unknown decoded size may claim; real ones are a few MB at most.

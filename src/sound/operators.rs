@@ -167,7 +167,7 @@ impl<'a> ResolvedSoundEvent<'a> {
 
     /// Reads a Boolean, including numeric flags and stack strings.
     pub fn flag(&self, key: &str) -> Option<bool> {
-        match self.get(key)? {
+        match self.get(key)?.unflagged() {
             Value::Bool(flag) => Some(*flag),
             Value::String(text) if text.trim().eq_ignore_ascii_case("true") => Some(true),
             Value::String(text) if text.trim().eq_ignore_ascii_case("false") => Some(false),
@@ -304,7 +304,7 @@ impl<'a> ResolvedSoundEvent<'a> {
 }
 
 fn number(value: &Value) -> Option<f32> {
-    match value {
+    match value.unflagged() {
         Value::String(text) => finite_number(text),
         value => value.finite_f32(),
     }
@@ -409,8 +409,8 @@ impl<'a> SoundFileTrack<'a> {
 }
 
 fn file_values(value: &Value) -> impl Iterator<Item = &Value> {
-    let scalar = match value {
-        Value::Object(_) | Value::Array(_) | Value::Null => None,
+    let scalar = match value.unflagged() {
+        Value::Object(_) | Value::Array(_) | Value::TypedArray { .. } | Value::Null => None,
         _ => Some(value),
     };
     let keyed = value.as_object().into_iter().flat_map(|object| {

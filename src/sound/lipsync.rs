@@ -133,7 +133,7 @@ impl Lipsync {
         })
         .collect::<Result<Vec<_>>>()?;
         let morph = match sentence.get("m_morphData") {
-            Some(data @ Value::Object(_)) => MorphCurves::from_kv3(data)?,
+            Some(data) if data.as_object().is_some() => MorphCurves::from_kv3(data)?,
             _ => None,
         };
         Self {

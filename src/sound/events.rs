@@ -193,12 +193,12 @@ pub(super) struct EventVolume {
 pub(super) fn parse_volume(value: &Value) -> Option<EventVolume> {
     let decimal = |text: &str| text.trim().parse::<f32>().ok().filter(|n| n.is_finite());
     let mut volume = EventVolume::default();
-    match value {
+    match value.unflagged() {
         Value::String(text) => match text.split_once(',') {
             Some((first, last)) => volume.range = Some((decimal(first)?, decimal(last)?)),
             None => volume.scalar = Some(decimal(text)?),
         },
-        Value::Array(values) => {
+        Value::Array(values) | Value::TypedArray { items: values, .. } => {
             let [first, last] = values.as_slice() else {
                 return None;
             };
@@ -286,14 +286,11 @@ fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
 
 /// The files of `vsnd_files`: one string, or a list of them, charged before they are copied.
 fn files(value: Option<&Value>, budget: &mut Budget) -> Result<Vec<String>> {
-    let list = match value {
-        Some(Value::String(one)) => {
-            budget.slots::<String>(1)?;
-            return Ok(vec![budget.copy(one)?]);
-        }
-        Some(Value::Array(list)) => list,
-        _ => return Ok(Vec::new()),
-    };
+    if let Some(one) = value.and_then(Value::as_str) {
+        budget.slots::<String>(1)?;
+        return Ok(vec![budget.copy(one)?]);
+    }
+    let list = value.and_then(Value::as_array).unwrap_or_default();
     if list.len() > MAX_FILES {
         return Err(malformed("vsndevts", "more files than any event has"));
     }
@@ -315,7 +312,7 @@ pub(super) fn limiter_event_name<'a>(get: impl Fn(&str) -> Option<&'a Value>) ->
 /// copies; a stack states its numbers as strings.
 fn limits<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> SoundLimits {
     let number = |key: &str| {
-        get(key).and_then(|v| match v {
+        get(key).and_then(|v| match v.unflagged() {
             Value::String(text) => text.trim().parse::<f64>().ok(),
             other => other.as_f64(),
         })
@@ -326,7 +323,7 @@ fn limits<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> SoundLimits {
         limiter_on: flag("limiter_on"),
         limiter_max: float("limiter_max"),
         limiter_match_entity: flag("limiter_match_entity"),
-        limiter_stop_oldest: get("limiter_stop_oldest").and_then(|v| match v {
+        limiter_stop_oldest: get("limiter_stop_oldest").and_then(|v| match v.unflagged() {
             Value::String(text) => Some(text != "false" && text != "0"),
             other => other.as_f64().map(|n| n != 0.0),
         }),
@@ -390,7 +387,7 @@ fn stack_defaults<'a>(
     get: impl Fn(&str) -> Option<&'a Value>,
 ) -> Result<SoundDefaults> {
     let float = |key: &str| -> Result<Option<f32>> {
-        let Some(n) = get(key).and_then(|v| match v {
+        let Some(n) = get(key).and_then(|v| match v.unflagged() {
             Value::String(text) => text.trim().parse::<f64>().ok(),
             other => other.as_f64(),
         }) else {

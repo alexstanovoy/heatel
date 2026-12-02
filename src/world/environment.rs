@@ -326,7 +326,7 @@ pub(super) fn path_in(text: Option<&str>, budget: &mut Budget) -> Result<Option<
 }
 
 pub(super) fn scalar(entity: &Value, key: &str) -> Option<f64> {
-    match entity.get(key)? {
+    match entity.get(key)?.unflagged() {
         Value::String(text) => text
             .trim()
             .parse::<f64>()
@@ -337,7 +337,7 @@ pub(super) fn scalar(entity: &Value, key: &str) -> Option<f64> {
 }
 
 pub(super) fn vector(entity: &Value, key: &str) -> Option<[f64; 3]> {
-    match entity.get(key)? {
+    match entity.get(key)?.unflagged() {
         Value::String(text) => {
             let mut parts = text.split_ascii_whitespace();
             let mut result = [0.0; 3];
@@ -362,7 +362,7 @@ pub(super) fn vector(entity: &Value, key: &str) -> Option<[f64; 3]> {
 }
 
 pub(super) fn boolean(entity: &Value, key: &str) -> Option<bool> {
-    match entity.get(key)? {
+    match entity.get(key)?.unflagged() {
         Value::String(text) => match text.trim() {
             "true" => Some(true),
             "false" => Some(false),

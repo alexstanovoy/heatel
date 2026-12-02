@@ -101,7 +101,7 @@ impl Transform {
                 range_max: None,
             });
         };
-        if !matches!(value, Value::Object(_)) {
+        if value.as_object().is_none() {
             return Ok(Self::point(obj.control_point(key, 0)?));
         }
         let input = Obj::new(value)?;

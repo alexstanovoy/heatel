@@ -1,3 +1,5 @@
+use crate::{budget::Budget, error::Result};
+
 /// A decoded KV3 document: the format GUID its writer stamped (generic, modeldoc, ...) and the
 /// root value, usually an object.
 #[derive(Clone, Debug, PartialEq)]
@@ -8,9 +10,55 @@ pub struct Document {
     pub root: Value,
 }
 
-/// A KV3 value. The binary forms collapse into these: every integer width into `Int` or
-/// `UInt`, `float` and `double` into `Float`, typed arrays into `Array`. Flags (resource,
-/// sound event, ...) are read and dropped.
+/// The raw subtype attached to a binary KV3 value or a typed array's element declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryFlag {
+    /// The flag bit field used by legacy KV3 and versions 1 and 2.
+    Legacy(u8),
+    /// The flag number used by versions 3 and later.
+    Versioned(u8),
+}
+
+/// A value annotation such as a resource reference or sound event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Flag {
+    /// A flag from a binary type byte.
+    Binary(BinaryFlag),
+    /// The name before the colon in a text KV3 value.
+    Text(String),
+}
+
+/// The encoding of a binary KV3 typed array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArrayEncoding {
+    /// Wire type 10, with a 32-bit length.
+    Length32,
+    /// Wire type 24, with an 8-bit length.
+    Length8,
+    /// Wire type 25, with an 8-bit length and values in the auxiliary buffer.
+    Auxiliary,
+}
+
+/// The shared element declaration of a typed array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryType {
+    /// The wire type byte after removing the flag bits.
+    pub code: u8,
+    /// The flag shared by the elements, if present.
+    pub flag: Option<BinaryFlag>,
+}
+
+/// A value with an explicit flag.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlaggedValue {
+    /// The annotation.
+    pub flag: Flag,
+    /// The annotated value.
+    pub value: Value,
+}
+
+/// A KV3 value. Integer widths share `Int` and `UInt`, and float and double share `Float`.
+/// Typed arrays preserve their shared wire type and flags preserve their source representation.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Value {
@@ -28,8 +76,19 @@ pub enum Value {
     String(String),
     /// A binary blob.
     Blob(Vec<u8>),
-    /// An array, typed or not.
+    /// An untyped array.
     Array(Vec<Value>),
+    /// A binary array with a shared element type.
+    TypedArray {
+        /// How this array was encoded.
+        encoding: ArrayEncoding,
+        /// The shared type and flag of its elements.
+        element: BinaryType,
+        /// The decoded items.
+        items: Vec<Value>,
+    },
+    /// A value with an explicit flag.
+    Flagged(Box<FlaggedValue>),
     /// An object.
     Object(Object),
 }
@@ -172,9 +231,30 @@ impl Value {
         self.as_object()?.get(key)
     }
 
+    /// The value without its flag, if present.
+    pub fn unflagged(&self) -> &Self {
+        let mut value = self;
+        while let Self::Flagged(flagged) = value {
+            value = &flagged.value;
+        }
+        value
+    }
+
+    pub(crate) fn into_unflagged(mut self) -> Self {
+        while let Self::Flagged(flagged) = self {
+            self = flagged.value;
+        }
+        self
+    }
+
+    pub(crate) fn with_flag(self, flag: Flag, budget: &mut Budget) -> Result<Self> {
+        budget.slots::<FlaggedValue>(1)?;
+        Ok(Self::Flagged(Box::new(FlaggedValue { flag, value: self })))
+    }
+
     /// The boolean, if it is one.
     pub fn as_bool(&self) -> Option<bool> {
-        match *self {
+        match *self.unflagged() {
             Value::Bool(b) => Some(b),
             _ => None,
         }
@@ -182,7 +262,7 @@ impl Value {
 
     /// The integer, if it is one that fits in an `i64`.
     pub fn as_i64(&self) -> Option<i64> {
-        match *self {
+        match *self.unflagged() {
             Value::Int(i) => Some(i),
             Value::UInt(u) => i64::try_from(u).ok(),
             _ => None,
@@ -191,7 +271,7 @@ impl Value {
 
     /// The integer, if it is one that fits in a `u64`.
     pub fn as_u64(&self) -> Option<u64> {
-        match *self {
+        match *self.unflagged() {
             Value::Int(i) => u64::try_from(i).ok(),
             Value::UInt(u) => Some(u),
             _ => None,
@@ -200,7 +280,7 @@ impl Value {
 
     /// Any number as `f64`.
     pub fn as_f64(&self) -> Option<f64> {
-        match *self {
+        match *self.unflagged() {
             Value::Float(f) => Some(f),
             Value::Int(i) => Some(i as f64),
             Value::UInt(u) => Some(u as f64),
@@ -259,7 +339,7 @@ impl Value {
 
     /// The string, if it is one.
     pub fn as_str(&self) -> Option<&str> {
-        match self {
+        match self.unflagged() {
             Value::String(s) => Some(s),
             _ => None,
         }
@@ -267,7 +347,7 @@ impl Value {
 
     /// The blob, if it is one.
     pub fn as_blob(&self) -> Option<&[u8]> {
-        match self {
+        match self.unflagged() {
             Value::Blob(b) => Some(b),
             _ => None,
         }
@@ -275,19 +355,20 @@ impl Value {
 
     /// The array's items, if it is one.
     pub fn as_array(&self) -> Option<&[Value]> {
-        match self {
-            Value::Array(a) => Some(a),
+        match self.unflagged() {
+            Value::Array(items) | Value::TypedArray { items, .. } => Some(items),
             _ => None,
         }
     }
 
     /// The object, if it is one.
     pub fn as_object(&self) -> Option<&Object> {
-        match self {
+        match self.unflagged() {
             Value::Object(o) => Some(o),
             _ => None,
         }
     }
+
 }
 
 impl From<bool> for Value {
@@ -398,7 +479,8 @@ mod tests {
 }
 
 /// KV3 as serde data: a document as `{ "format": <GUID bytes>, "root": <value> }`, an object as a
-/// map in file order, a blob as bytes.
+/// map in file order, a blob as bytes. Arrays and flagged values serialize as their decoded
+/// contents, so the JSON shape is the same as that of the corresponding untyped values.
 #[cfg(feature = "serde")]
 mod serialize {
     use serde::ser::{Serialize, SerializeMap, SerializeStruct, Serializer};
@@ -426,7 +508,10 @@ mod serialize {
                 Self::Float(f) => serializer.serialize_f64(*f),
                 Self::String(s) => serializer.serialize_str(s),
                 Self::Blob(b) => serializer.serialize_bytes(b),
-                Self::Array(items) => serializer.collect_seq(items),
+                Self::Array(items) | Self::TypedArray { items, .. } => {
+                    serializer.collect_seq(items)
+                }
+                Self::Flagged(flagged) => flagged.value.serialize(serializer),
                 Self::Object(object) => object.serialize(serializer),
             }
         }

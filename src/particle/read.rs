@@ -33,7 +33,10 @@ impl<'a> Obj<'a> {
     }
 
     pub(super) fn get(&self, key: &str) -> Option<&'a Value> {
-        self.object.get(key).filter(|v| !matches!(v, Value::Null))
+        self.object
+            .get(key)
+            .map(Value::unflagged)
+            .filter(|v| !matches!(v, Value::Null))
     }
 
     pub(super) fn has(&self, key: &str) -> bool {

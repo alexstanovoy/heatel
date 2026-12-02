@@ -252,7 +252,7 @@ fn placed_scape(entity: &Value) -> Option<PlacedSoundscape> {
 }
 
 fn is_disabled(value: &Value) -> bool {
-    match value {
+    match value.unflagged() {
         Value::Bool(b) => *b,
         Value::String(s) => {
             let s = s.trim();
@@ -263,7 +263,7 @@ fn is_disabled(value: &Value) -> bool {
 }
 
 fn entity_number(value: &Value) -> Option<f64> {
-    match value {
+    match value.unflagged() {
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         other => other.as_f64().filter(|v| v.is_finite()),
     }

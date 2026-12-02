@@ -168,7 +168,7 @@ fn check_lump_path(path: &str) -> Result<()> {
 }
 
 pub(super) fn entity_int(entity: &Value, key: &str) -> Option<i64> {
-    match entity.get(key)? {
+    match entity.get(key)?.unflagged() {
         Value::String(text) => text.trim().parse().ok(),
         other => other.as_i64(),
     }

@@ -109,8 +109,7 @@ pub(super) fn entity_tint(entity: &Value) -> [f32; 4] {
 
 /// Three numbers of key `key`: an array, or a string of three numbers separated by spaces.
 fn vector3(entity: &Value, key: &str, default: [f32; 3]) -> [f32; 3] {
-    match entity.get(key) {
-        Some(Value::Array(items)) => std::array::from_fn(|i| number(items.get(i)).unwrap_or(0.0)),
+    match entity.get(key).map(Value::unflagged) {
         Some(Value::String(text)) => {
             let parts: Vec<f32> = text
                 .split(' ')
@@ -121,12 +120,15 @@ fn vector3(entity: &Value, key: &str, default: [f32; 3]) -> [f32; 3] {
                 _ => default,
             }
         }
+        Some(Value::Array(items) | Value::TypedArray { items, .. }) => {
+            std::array::from_fn(|i| number(items.get(i)).unwrap_or(0.0))
+        }
         _ => default,
     }
 }
 
 fn number(value: Option<&Value>) -> Option<f32> {
-    match value? {
+    match value?.unflagged() {
         Value::String(text) => text.trim().parse().ok(),
         other => other.as_f64().map(|v| v as f32),
     }

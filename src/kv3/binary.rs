@@ -1,8 +1,8 @@
 //! Binary KV3 versions 1 to 5 (`\x0n3VK`): values split into lanes by width, a string table,
 //! a type stream and binary blobs, optionally LZ4 or zstd compressed.
 
-use super::decode::{LZ4_RATIO, buffer, lz4, node, string, zstd};
-use super::value::{Document, Object, Value};
+use super::decode::{LZ4_RATIO, buffer, lz4, node, read_type, string, zstd};
+use super::value::{ArrayEncoding, BinaryType, Document, Flag, Object, Value};
 use crate::budget::Budget;
 use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
@@ -401,23 +401,8 @@ struct Decoder<'a, 'b> {
 }
 
 impl<'a> Decoder<'a, '_> {
-    /// A type byte, skipping the flag byte (and a reserved one) that may follow it.
-    fn read_type(&mut self) -> Result<u8> {
-        let types = &mut self.layout.types;
-        let byte = types.u8()?;
-        if self.version >= 3 {
-            if byte & 0x80 != 0 && !(1..=7).contains(&types.u8()?) {
-                return Err(malformed("KV3", "unknown flag"));
-            }
-            if byte & 0x40 != 0 {
-                types.u8()?;
-            }
-            return Ok(byte & 0x3F);
-        }
-        if byte & 0x80 != 0 && types.u8()? & 0x80 != 0 {
-            return Err(malformed("KV3", "unknown flag"));
-        }
-        Ok(byte & 0x7F)
+    fn read_type(&mut self) -> Result<BinaryType> {
+        read_type(&mut self.layout.types, self.version)
     }
 
     fn lanes(&mut self, aux: bool) -> &mut Lanes<'a> {
@@ -427,8 +412,16 @@ impl<'a> Decoder<'a, '_> {
         }
     }
 
+    fn value(&mut self, ty: BinaryType, aux: bool, depth: usize) -> Result<Value> {
+        let value = self.unflagged_value(ty.code, aux, depth)?;
+        match ty.flag {
+            Some(flag) => value.with_flag(Flag::Binary(flag), self.budget),
+            None => Ok(value),
+        }
+    }
+
     /// A value of type `ty`; its primitive bytes come from the auxiliary lanes when `aux`.
-    fn value(&mut self, ty: u8, aux: bool, depth: usize) -> Result<Value> {
+    fn unflagged_value(&mut self, ty: u8, aux: bool, depth: usize) -> Result<Value> {
         self.budget.node(depth)?;
         Ok(match ty {
             node::NULL => Value::Null,
@@ -452,14 +445,16 @@ impl<'a> Decoder<'a, '_> {
             node::UINT64 => Value::UInt(self.lanes(aux).b8.u64()?),
             node::DOUBLE => Value::Float(f64::from_bits(self.lanes(aux).b8.u64()?)),
             node::STRING => {
-                let id = self.layout.main.b4.i32()?;
+                let id = self.lanes(aux).b4.i32()?;
                 Value::String(string(&self.layout.strings, id, self.budget)?)
             }
             node::BINARY_BLOB => Value::Blob(self.blob()?),
-            node::ARRAY => self.array(depth)?,
-            node::ARRAY_TYPED
-            | node::ARRAY_TYPE_BYTE_LENGTH
-            | node::ARRAY_TYPE_AUXILIARY_BUFFER => self.typed_array(ty, depth)?,
+            node::ARRAY => self.array(aux, depth)?,
+            node::ARRAY_TYPED => self.typed_array(ArrayEncoding::Length32, aux, depth)?,
+            node::ARRAY_TYPE_BYTE_LENGTH => self.typed_array(ArrayEncoding::Length8, aux, depth)?,
+            node::ARRAY_TYPE_AUXILIARY_BUFFER if self.layout.aux.is_some() => {
+                self.typed_array(ArrayEncoding::Auxiliary, aux, depth)?
+            }
             node::OBJECT => self.object(depth)?,
             _ => return Err(malformed("KV3", format!("unknown node type {ty}"))),
         })
@@ -483,32 +478,35 @@ impl<'a> Decoder<'a, '_> {
         Ok(Vec::with_capacity(len.min(4096)))
     }
 
-    fn array(&mut self, depth: usize) -> Result<Value> {
-        let len = self.layout.main.b4.len32()?;
+    fn array(&mut self, aux: bool, depth: usize) -> Result<Value> {
+        let len = self.lanes(aux).b4.len32()?;
         let mut items = self.list(len)?;
         for _ in 0..len {
             let ty = self.read_type()?;
-            items.push(self.value(ty, false, depth + 1)?);
+            items.push(self.value(ty, aux, depth + 1)?);
         }
         Ok(Value::Array(items))
     }
 
-    fn typed_array(&mut self, ty: u8, depth: usize) -> Result<Value> {
-        let len = if ty == node::ARRAY_TYPED {
-            self.layout.main.b4.len32()?
-        } else {
-            usize::from(self.layout.main.b1.u8()?)
+    fn typed_array(&mut self, encoding: ArrayEncoding, aux: bool, depth: usize) -> Result<Value> {
+        let len = match encoding {
+            ArrayEncoding::Length32 => self.lanes(aux).b4.len32()?,
+            _ => usize::from(self.lanes(aux).b1.u8()?),
         };
         if len == 0 && self.version >= 2 {
             return Err(malformed("KV3", "an empty typed array"));
         }
         let element = self.read_type()?;
-        let aux = ty == node::ARRAY_TYPE_AUXILIARY_BUFFER;
+        let aux = aux || encoding == ArrayEncoding::Auxiliary;
         let mut items = self.list(len)?;
         for _ in 0..len {
-            items.push(self.value(element, aux, depth + 1)?);
+            items.push(self.unflagged_value(element.code, aux, depth + 1)?);
         }
-        Ok(Value::Array(items))
+        Ok(Value::TypedArray {
+            encoding,
+            element,
+            items,
+        })
     }
 
     fn object(&mut self, depth: usize) -> Result<Value> {
