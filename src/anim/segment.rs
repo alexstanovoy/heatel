@@ -2,6 +2,7 @@
 //! rotations or scales, stored by one of Valve's `CCompressed*` codecs. Reading a frame writes
 //! the values into a pose and leaves the bones the segment does not cover alone.
 
+use crate::budget::Budget;
 use crate::error::{Result, malformed};
 
 /// What a channel of the decode key animates (`m_szVariableName`).
@@ -116,16 +117,33 @@ pub(crate) struct Segment<'a> {
 }
 
 impl<'a> Segment<'a> {
-    /// Parses a segment's container: an `i16` codec index into `codecs` (the block's
-    /// `m_decoderArray` names), an `i16` cardinality, an `i16` element count, an `i16` length,
-    /// the elements' ids (`i16` each), then the codec's data. `remap[bone]` is the bone's
-    /// element id in the segment's channel. `None` for a codec or channel that animates nothing
-    /// a skeleton shows.
+    #[cfg(test)]
     pub(crate) fn parse(
         container: &'a [u8],
         codecs: &[&str],
         attribute: Option<Attribute>,
         remap: &[Option<i64>],
+    ) -> Result<Option<Self>> {
+        Self::parse_in(
+            container,
+            codecs,
+            attribute,
+            remap,
+            &mut Budget::named("animation"),
+        )
+    }
+
+    /// Parses a segment's container: an `i16` codec index into `codecs` (the block's
+    /// `m_decoderArray` names), an `i16` cardinality, an `i16` element count, an `i16` length,
+    /// the elements' ids (`i16` each), then the codec's data. `remap[bone]` is the bone's
+    /// element id in the segment's channel. `None` for a codec or channel that animates nothing
+    /// a skeleton shows.
+    pub(crate) fn parse_in(
+        container: &'a [u8],
+        codecs: &[&str],
+        attribute: Option<Attribute>,
+        remap: &[Option<i64>],
+        budget: &mut Budget,
     ) -> Result<Option<Self>> {
         let word = |i: usize| -> Result<i16> {
             container
@@ -139,26 +157,31 @@ impl<'a> Segment<'a> {
             .ok_or_else(|| malformed("animation", "a segment names no codec"))?;
         let elements = usize::try_from(word(2)?)
             .map_err(|_| malformed("animation", "a segment has a negative element count"))?;
-        let ids = (0..elements)
-            .map(|i| word(4 + i))
-            .collect::<Result<Vec<_>>>()?;
+        // The element count is a nonnegative i16, so its two-byte extent always fits usize.
+        let data_start = 8 + elements * 2;
+        let ids = container
+            .get(8..data_start)
+            .ok_or_else(|| malformed("animation", "a segment header runs past its end"))?;
         let (Some(codec), Some(attribute)) = (Codec::from_name(codec), attribute) else {
             return Ok(None);
         };
         // Element id -> its first position, as Valve's reader looks it up.
-        let mut first = std::collections::HashMap::with_capacity(ids.len());
-        for (position, &id) in ids.iter().enumerate() {
+        budget.slots::<(i64, usize)>(elements.saturating_mul(2))?;
+        let mut first = std::collections::HashMap::with_capacity(elements);
+        for (position, id) in ids.as_chunks::<2>().0.iter().enumerate() {
+            let id = i16::from_le_bytes(*id);
             first.entry(i64::from(id)).or_insert(position);
         }
         let wanted = remap
             .iter()
             .enumerate()
-            .filter_map(|(bone, id)| Some((*first.get(&(*id)?)?, bone)))
-            .collect();
+            .filter_map(|(bone, id)| Some((*first.get(&(*id)?)?, bone)));
+        budget.slots::<(usize, usize)>(wanted.clone().count())?;
+        let wanted = wanted.collect();
         Ok(Some(Self {
             codec,
             attribute,
-            data: container.get(8 + elements * 2..).unwrap_or_default(),
+            data: &container[data_start..],
             elements,
             wanted,
         }))

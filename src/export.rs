@@ -200,6 +200,7 @@ pub fn export_model_in_group(
             anims,
             in_place_activities,
             &mut budget,
+            Some(&mut |path, budget| read_from_in(src, packages, path, budget)),
         )?
     } else {
         Vec::new()

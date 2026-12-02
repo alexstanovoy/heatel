@@ -3,14 +3,14 @@
 use std::collections::HashMap;
 
 use super::clip::{Decoder, SourceTracks, block};
-use super::sequence::{AnimEvent, MAX_SEQUENCES, frame_rate, frames, read_events};
+use super::sequence::{AnimEvent, MAX_SEQUENCES, frame_rate, frames, read_events, standalone_data};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
 use crate::model::{SourceBone, bone_indices, floats, source_skeleton};
 use crate::resource::Resource;
 
-/// The sequences and animation clips embedded in a compiled model.
+/// The authored sequences and clips of a compiled model or standalone sequence library.
 pub struct AnimationSet {
     /// ASEQ sequence descriptors in file order, including bind poses and blends.
     pub sequences: Vec<LayeredSequence>,
@@ -298,8 +298,7 @@ flags! {
 }
 
 impl AnimationSet {
-    /// Reads the embedded ANIM, ASEQ and AGRP blocks of a model. A model with no embedded
-    /// animations yields an empty set.
+    /// Reads the embedded ANIM, ASEQ and AGRP blocks of a model or a standalone sequence library.
     pub fn read(resource: &Resource) -> Result<Self> {
         let mut budget = Budget::named("animation set");
         let ctrl = resource.kv3_in(b"CTRL", &mut budget).transpose()?;
@@ -312,9 +311,9 @@ impl AnimationSet {
                 block(resource, ctrl, "anim_data_block", &mut budget)?,
                 block(resource, ctrl, "seqgroup_data_block", &mut budget)?,
             ),
-            None => (None, None, None),
+            None => (None, None, standalone_data(resource, &mut budget)?),
         };
-        let bones = if animation.is_some() || sequence.is_some() {
+        let bones = if embedded.is_some() && (animation.is_some() || sequence.is_some()) {
             let data = resource
                 .data_in(&mut budget)
                 .ok_or_else(|| malformed("animation", "no model DATA"))??;
@@ -378,8 +377,9 @@ impl AnimationSet {
             .get(index)
             .ok_or_else(|| malformed("animation", format!("no clip {index}")))?;
         let group = self.group.as_ref().unwrap_or(&Value::Null);
-        Decoder::new(animation, group, &self.bones, true)?
-            .source_tracks(clip, &mut Budget::named("animation decode"))
+        let mut budget = Budget::named("animation decode");
+        Decoder::new_in(animation, group, &self.bones, true, &mut budget)?
+            .source_tracks(clip, &mut budget)
     }
 }
 

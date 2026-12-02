@@ -32,9 +32,10 @@ pub struct Sequence {
     pub activities: Vec<Activity>,
     /// Whether it loops.
     pub looping: bool,
-    /// The frames of its animation (the first one it plays, for a blend).
+    /// The frames of its animation (the first one it plays, for a blend). Zero when a
+    /// standalone sequence defines no animation data.
     pub frames: u32,
-    /// Its frame rate, in frames a second.
+    /// Its frame rate, in frames a second. One when a standalone sequence has no frame data.
     pub fps: f32,
     /// The events of its animation, by frame.
     pub events: Vec<AnimEvent>,
@@ -149,16 +150,19 @@ pub enum EventData {
 }
 
 /// The sequences of the model `resource`, in the order the model lists them (its sequences,
-/// then the animations no sequence names). A sequence without an animation (a bind pose, a blend
-/// of nothing) is left out. A model without embedded animation has none.
+/// then the animations no sequence names). For a standalone sequence library, each authored
+/// descriptor is returned with its metadata and no frame data.
 pub fn read_sequences(resource: &Resource) -> Result<Vec<Sequence>> {
     let mut budget = Budget::named("animation");
-    let Some(ctrl) = resource.kv3_in(b"CTRL", &mut budget) else {
-        return Ok(Vec::new());
-    };
-    let ctrl = ctrl?.root;
-    let Some(embedded) = ctrl.get("embedded_animation") else {
-        return Ok(Vec::new());
+    let ctrl = resource.kv3_in(b"CTRL", &mut budget).transpose()?;
+    let Some(embedded) = ctrl
+        .as_ref()
+        .and_then(|ctrl| ctrl.root.get("embedded_animation"))
+    else {
+        return match standalone_data(resource, &mut budget)? {
+            Some(data) => read_standalone(&data, &mut budget),
+            None => Ok(Vec::new()),
+        };
     };
     let Some(anim) = block(resource, embedded, "anim_data_block", &mut budget)? else {
         return Ok(Vec::new());
@@ -167,18 +171,16 @@ pub fn read_sequences(resource: &Resource) -> Result<Vec<Sequence>> {
     let descs = anim.array("m_animArray");
     let mut out = Vec::new();
     let mut events = 0;
-    for (name, desc, sequence) in listing(sequences.as_ref(), descs) {
-        if out.len() == MAX_SEQUENCES {
-            return Err(malformed("animation", "more sequences than any model has"));
-        }
+    for (name, desc, sequence) in listing(sequences.as_ref(), descs, &mut budget)? {
         let (flags, activities) = match sequence {
             Some(seq) => (seq.get("m_flags"), seq.get("m_activityArray")),
             None => (desc.get("m_flags"), desc.get("m_activityArray")),
         };
         let own = read_events(desc, &mut events)?;
+        budget.slots::<Sequence>(1)?;
         out.push(Sequence {
-            name: name.to_owned(),
-            activities: read_activities(activities)?,
+            name: budget.copy(name)?,
+            activities: read_activities(activities, &mut budget)?,
             looping: flags.and_then(|f| f.get("m_bLooping")?.as_bool()) == Some(true),
             frames: frames(desc),
             fps: frame_rate(desc),
@@ -188,10 +190,52 @@ pub fn read_sequences(resource: &Resource) -> Result<Vec<Sequence>> {
     Ok(out)
 }
 
+pub(super) fn standalone_data(resource: &Resource, budget: &mut Budget) -> Result<Option<Value>> {
+    Ok(resource.data_in(budget).transpose()?.filter(|data| {
+        data.get("m_localS1SeqDescArray")
+            .is_some_and(|rows| rows.as_array().is_some())
+    }))
+}
+
+fn read_standalone(data: &Value, budget: &mut Budget) -> Result<Vec<Sequence>> {
+    let rows = data.array("m_localS1SeqDescArray");
+    if rows.len() > MAX_SEQUENCES {
+        return Err(malformed("animation", "too many sequence descriptors"));
+    }
+    budget.slots::<Sequence>(rows.len())?;
+    rows.iter()
+        .map(|row| {
+            Ok(Sequence {
+                name: budget.copy(row.str_field("m_sName").unwrap_or_default())?,
+                activities: read_activities(row.get("m_activityArray"), budget)?,
+                looping: row
+                    .get("m_flags")
+                    .and_then(|flags| flags.get("m_bLooping")?.as_bool())
+                    == Some(true),
+                frames: 0,
+                fps: 1.0,
+                events: Vec::new(),
+            })
+        })
+        .collect()
+}
+
 pub(super) fn frames(desc: &Value) -> u32 {
-    desc.get("m_pData")
-        .and_then(|d| d.get("m_nFrames")?.as_u64())
+    frame_data(desc)
+        .1
+        .and_then(Value::as_u64)
         .map_or(0, |f| u32::try_from(f).unwrap_or(u32::MAX))
+}
+
+/// Legacy standalone animations store the frame table directly on the descriptor.
+pub(super) fn frame_data(desc: &Value) -> (&Value, Option<&Value>) {
+    match desc
+        .get("m_pData")
+        .filter(|data| data.as_object().is_some())
+    {
+        Some(data) => (data, data.get("m_nFrames")),
+        None => (desc, desc.get("numframes")),
+    }
 }
 
 pub(super) fn frame_rate(desc: &Value) -> f32 {
@@ -206,29 +250,36 @@ pub(super) fn frame_rate(desc: &Value) -> f32 {
 
 /// The activities of an `m_activityArray`: each `ACT_` entry, with the plain entries after it as
 /// its modifiers. Plain entries before any activity belong to none and are left out.
-pub(super) fn read_activities(entries: Option<&Value>) -> Result<Vec<Activity>> {
+fn read_activities(entries: Option<&Value>, budget: &mut Budget) -> Result<Vec<Activity>> {
     let entries = entries.map_or(&[][..], Value::slice);
+    check_activity_count(entries)?;
+    let mut out: Vec<Activity> = Vec::new();
+    for entry in entries {
+        let name = entry.str_field("m_name").unwrap_or_default();
+        if name.starts_with(ACTIVITY_PREFIX) {
+            let weight = entry.get("m_nWeight").and_then(Value::as_u64);
+            budget.slots::<Activity>(1)?;
+            out.push(Activity {
+                name: budget.copy(name)?,
+                weight: weight.map_or(1, |w| u32::try_from(w).unwrap_or(u32::MAX)),
+                modifiers: Vec::new(),
+            });
+        } else if let (false, Some(last)) = (name.is_empty(), out.last_mut()) {
+            budget.slots::<String>(1)?;
+            last.modifiers.push(budget.copy(name)?);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn check_activity_count(entries: &[Value]) -> Result<()> {
     if entries.len() > MAX_ACTIVITY_ENTRIES {
         return Err(malformed(
             "animation",
             "more activities than any sequence has",
         ));
     }
-    let mut out: Vec<Activity> = Vec::new();
-    for entry in entries {
-        let name = entry.str_field("m_name").unwrap_or_default();
-        if name.starts_with(ACTIVITY_PREFIX) {
-            let weight = entry.get("m_nWeight").and_then(Value::as_u64);
-            out.push(Activity {
-                name: name.to_owned(),
-                weight: weight.map_or(1, |w| u32::try_from(w).unwrap_or(u32::MAX)),
-                modifiers: Vec::new(),
-            });
-        } else if let (false, Some(last)) = (name.is_empty(), out.last_mut()) {
-            last.modifiers.push(name.to_owned());
-        }
-    }
-    Ok(out)
+    Ok(())
 }
 
 /// The events of an animation, charged to `total`, sorted by frame (stably).
