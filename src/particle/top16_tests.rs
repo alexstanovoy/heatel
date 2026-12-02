@@ -707,8 +707,8 @@ fn newly_read_fields_reject_invalid_types_and_bounds() {
             INITIALIZERS,
             "C_INIT_InitSkinnedPositionFromCPSnapshot",
             "m_nSnapShotStartPoint",
-            5001.into(),
-            "m_nSnapShotStartPoint 5001 is outside 0..=5000",
+            (super::MAX_SNAPSHOT_POINTS as i64 + 1).into(),
+            "m_nSnapShotStartPoint 16385 is outside 0..=16384",
         ),
         (
             PRE_EMISSION,
@@ -722,6 +722,58 @@ fn newly_read_fields_reject_invalid_types_and_bounds() {
         let error = read(stage, class, &[(member, value)]).expect_err(class);
         assert!(error.to_string().contains(expected), "{class}: {error}");
     }
+}
+
+#[test]
+fn null_constant_color_alpha_numeric_strings_and_legacy_random_initializers_parse() {
+    let doc = crate::kv3::parse_text(
+        br#"<!-- kv3 -->{
+            m_ConstantColor = [72, 79, 88, null]
+            m_Initializers = [
+                {
+                    _class = "C_INIT_RandomRotation"
+                    m_flDegreesMin = 10.0
+                    m_flDegreesMax = 90.0
+                    m_bRandomlyFlipDirection = false
+                    m_nFieldOutput = "4"
+                    m_flOpStrength = "1.0"
+                },
+                {
+                    _class = "C_INIT_RandomAlpha"
+                    m_nAlphaMin = 128
+                    m_nAlphaMax = 255
+                    m_nFieldOutput = "7"
+                }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let system = System::from_document(&doc).unwrap();
+    assert_eq!(system.constants.color[3], 1.0);
+    assert!((system.constants.color[0] - 72.0 / 255.0).abs() < 1e-6);
+    assert_eq!(system.initializers.len(), 2);
+    assert_eq!(
+        system.initializers[0].class,
+        Initializer::InitFloat {
+            field: Field::ROLL,
+            value: FloatInput::Random {
+                min: 10.0,
+                max: 90.0,
+                varying: false,
+                bias: None,
+                sign_flip: false,
+            },
+            set_method: SetMethod::Replace,
+            strength: FloatInput::Literal(1.0),
+        }
+    );
+    assert!(matches!(
+        system.initializers[1].class,
+        Initializer::InitFloat {
+            field: Field::ALPHA,
+            ..
+        }
+    ));
 }
 
 #[test]

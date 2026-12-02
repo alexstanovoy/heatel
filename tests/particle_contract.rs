@@ -513,10 +513,11 @@ fn snapshot_placement_paths_and_start_point_bounds() {
             vec![("m_nSnapShotStartPoint", K::Int(value))],
         ))
     };
-    for value in [-1, 5001, i64::MAX] {
+    let limit = heatel::particle::MAX_SNAPSHOT_POINTS as i64;
+    for value in [-1, limit + 1, i64::MAX] {
         assert!(start_res(value).is_err(), "{value}");
     }
-    assert!(start_res(5000).expect("limit itself").validate().is_ok());
+    assert!(start_res(limit).expect("limit itself").validate().is_ok());
 }
 
 #[test]

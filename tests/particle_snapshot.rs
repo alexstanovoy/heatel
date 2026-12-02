@@ -4,7 +4,10 @@ mod fixture;
 #[path = "support/wire_builders.rs"]
 mod wire;
 use fixture::{K, kv3_file, s};
-use heatel::{Resource, particle::Snapshot};
+use heatel::{
+    Resource,
+    particle::{MAX_SNAPSHOT_POINTS, Skinning, Snapshot, SnapshotStream, StreamValues},
+};
 use wire::{floats, resource};
 
 fn snap_resource(data: Vec<u8>, snap: Vec<u8>) -> Vec<u8> {
@@ -107,7 +110,10 @@ fn raw_and_compressed_snapshot_positions_match() {
 #[test]
 fn hostile_snapshot_counts_offsets_numbers_and_backreferences_are_errors() {
     for (bytes, expected) in [
-        (file(5001, 0, &[], true), "invalid particle count"),
+        (
+            file(MAX_SNAPSHOT_POINTS as i64 + 1, 0, &[], true),
+            "invalid particle count",
+        ),
         (
             file(1, i64::MAX, &[0.0; 3], true),
             "invalid attribute offset",
@@ -151,20 +157,11 @@ fn overlapping_backreferences_decode_without_reading_unwritten_data() {
 }
 
 #[test]
-fn root_skinning_and_normals_are_retained_and_other_bones_are_named() {
+fn root_and_non_root_skinning_streams_are_preserved_with_normals() {
     let mut stream = floats(&[10.0, 20.0, 30.0, 0.0, 0.0, 1.0]);
     stream.extend([0u8; 8]);
     stream.extend(floats(&[1.0, 0.0, 0.0, 0.0]));
-    for (name, expected) in [
-        (
-            "root",
-            Snapshot::Points {
-                positions: vec![[10.0, 20.0, 30.0]],
-                normals: Some(vec![[0.0, 0.0, 1.0]]),
-            },
-        ),
-        ("spine", Snapshot::Unsupported("skinning bone spine".into())),
-    ] {
+    for name in ["root", "spine"] {
         let bytes = raw_snapshot(
             1,
             vec![
@@ -175,7 +172,21 @@ fn root_skinning_and_normals_are_retained_and_other_bones_are_named() {
             vec![s(name)],
             &stream,
         );
-        assert_eq!(read(&bytes).expect("snapshot"), expected);
+        assert_eq!(
+            read(&bytes).expect("snapshot"),
+            Snapshot::Streams {
+                positions: vec![[10.0, 20.0, 30.0]],
+                normals: Some(vec![[0.0, 0.0, 1.0]]),
+                attributes: vec![SnapshotStream {
+                    name: "skinning".into(),
+                    values: StreamValues::Skinning(vec![Skinning {
+                        bones: [0; 4],
+                        weights: [1.0, 0.0, 0.0, 0.0],
+                    }]),
+                }],
+                strings: vec![name.into()],
+            }
+        );
     }
 }
 
@@ -216,7 +227,8 @@ fn unsupported_names_are_cut_at_a_character_boundary() {
 
 #[test]
 fn counts_outside_the_limit_are_errors_with_the_count_named() {
-    for count in [i64::MAX, -1, 5001, i64::from(u32::MAX), 1 << 40] {
+    let over = heatel::particle::MAX_SNAPSHOT_POINTS as i64 + 1;
+    for count in [i64::MAX, -1, over, i64::from(u32::MAX), 1 << 40] {
         let bytes = raw_snapshot(count, vec![position()], vec![], &floats(&[0.0; 3]));
         assert!(
             read_error(&bytes).contains("invalid particle count"),

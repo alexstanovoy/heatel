@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 const WHAT: &str = "vsnap";
 /// Maximum points decoded from one snapshot.
-pub const MAX_SNAPSHOT_POINTS: usize = 5000;
+pub const MAX_SNAPSHOT_POINTS: usize = 16_384;
 /// Longest name an [`Snapshot::Unsupported`] carries: the reader cuts what it formats to this, and
 /// [`Snapshot::validate`] rejects more, so a snapshot the reader returns always validates.
 pub const MAX_UNSUPPORTED_NAME: usize = 512;
@@ -425,8 +425,8 @@ fn read_streams(
     snapshot_from_columns(positions, normals, extra, strings, budget)
 }
 
-// Keep the compact Points representation for geometry-only snapshots. A caller
-// of that older variant can place root-bound points without a skeleton.
+// Keep the compact Points representation for geometry-only snapshots, while preserving any
+// authored extra streams (including skinning bindings for both root and non-root bones).
 fn snapshot_from_columns(
     positions: Vec<[f32; 3]>,
     normals: Option<Vec<[f32; 3]>>,
@@ -435,30 +435,6 @@ fn snapshot_from_columns(
     budget: &mut Budget,
 ) -> Result<Snapshot> {
     if extra.is_empty() {
-        return Ok(Snapshot::Points { positions, normals });
-    }
-    if let [
-        SnapshotStream {
-            name,
-            values: StreamValues::Skinning(bindings),
-        },
-    ] = extra.as_slice()
-        && name == "skinning"
-    {
-        for point in bindings {
-            for (i, weight) in point.bones.into_iter().zip(point.weights) {
-                if weight > 0.0 {
-                    let bone = strings
-                        .get(usize::from(i))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| malformed(WHAT, "invalid bone name"))?;
-                    if bone != "root" {
-                        budget.string_of(bone.len() + 14)?;
-                        return Ok(unsupported(format!("skinning bone {bone}")));
-                    }
-                }
-            }
-        }
         return Ok(Snapshot::Points { positions, normals });
     }
     budget.slots::<String>(strings.len())?;

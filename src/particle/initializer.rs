@@ -711,6 +711,14 @@ impl Initializer {
                 ["m_flRadiusMin", "m_flRadiusMax", "m_flRadiusRandExponent"],
                 1.0,
             )?,
+            "C_INIT_RandomRotation" => legacy_rotation(obj, Field::ROLL)?,
+            "C_INIT_RandomRotationSpeed" => legacy_rotation(obj, Field::ROLL_SPEED)?,
+            "C_INIT_RandomYaw" => legacy_rotation(obj, Field::YAW)?,
+            "C_INIT_RandomAlpha" => legacy_alpha(obj)?,
+            "C_INIT_RandomScalar" => {
+                let field = obj.field("m_nFieldOutput", Field::RADIUS)?;
+                legacy_random(obj, field, ["m_flMin", "m_flMax", "m_flExponent"], 0.0)?
+            }
             "C_INIT_RandomColor" => Self::RandomColor {
                 min: obj.color("m_ColorMin", [1.0; 3])?,
                 max: obj.color("m_ColorMax", [1.0; 3])?,
@@ -969,7 +977,7 @@ fn skinned_snapshot(obj: &Obj<'_>) -> Result<Initializer> {
     )))
 }
 
-// VPCF 38's two scalar initializers compile to InitFloat from VPCF 39 on.
+// Legacy VPCF scalar initializers compile to InitFloat from VPCF 39 on.
 fn legacy_random(
     obj: &Obj<'_>,
     field: Field,
@@ -978,7 +986,37 @@ fn legacy_random(
 ) -> Result<Initializer> {
     let min = obj.float(lo, default)?;
     let max = obj.float(hi, default)?;
-    let value = if min == max && !obj.has(exponent) {
+    legacy_init_float(obj, field, min, max, exponent, false)
+}
+
+fn legacy_rotation(obj: &Obj<'_>, default_field: Field) -> Result<Initializer> {
+    let field = obj.field("m_nFieldOutput", default_field)?;
+    let base = obj.float("m_flDegrees", 0.0)?;
+    let min = base + obj.float("m_flDegreesMin", 0.0)?;
+    let max = base + obj.float("m_flDegreesMax", 360.0)?;
+    if !min.is_finite() || !max.is_finite() {
+        return Err(malformed(WHAT, "rotation range is not finite"));
+    }
+    let sign_flip = obj.bool("m_bRandomlyFlipDirection", true)?;
+    legacy_init_float(obj, field, min, max, "m_flRotationRandExponent", sign_flip)
+}
+
+fn legacy_alpha(obj: &Obj<'_>) -> Result<Initializer> {
+    let field = obj.field("m_nFieldOutput", Field::ALPHA)?;
+    let min = obj.float("m_nAlphaMin", 255.0)?.clamp(0.0, 255.0) / 255.0;
+    let max = obj.float("m_nAlphaMax", 255.0)?.clamp(0.0, 255.0) / 255.0;
+    legacy_init_float(obj, field, min, max, "m_flAlphaRandExponent", false)
+}
+
+fn legacy_init_float(
+    obj: &Obj<'_>,
+    field: Field,
+    min: f32,
+    max: f32,
+    exponent: &str,
+    sign_flip: bool,
+) -> Result<Initializer> {
+    let value = if min == max && !sign_flip && !obj.has(exponent) {
         FloatInput::Literal(min)
     } else {
         let bias = if obj.has(exponent) {
@@ -1000,7 +1038,7 @@ fn legacy_random(
             max,
             bias,
             varying: false,
-            sign_flip: false,
+            sign_flip,
         }
     };
     Ok(Initializer::InitFloat {

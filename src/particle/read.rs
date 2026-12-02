@@ -58,6 +58,7 @@ impl<'a> Obj<'a> {
                         .filter(|f| f.fract() == 0.0 && f.abs() < 1e15)
                         .map(|f| f as i64)
                 })
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
                 .ok_or_else(|| malformed(WHAT, format!("{key} is not an integer"))),
         }
     }
@@ -160,13 +161,16 @@ impl<'a> Obj<'a> {
         Ok(rgb)
     }
 
-    /// A colour of 0..255 channels as 0..1, alpha 1 when it has none.
+    /// A colour of 0..255 channels as 0..1, alpha 1 when absent or null.
     pub(super) fn color4(&self, key: &str) -> Result<Option<[f32; 4]>> {
         let Some(items) = self.color_items(key)? else {
             return Ok(None);
         };
         let mut rgba = [1.0; 4];
-        for (out, item) in rgba.iter_mut().zip(items) {
+        for (i, (out, item)) in rgba.iter_mut().zip(items).enumerate() {
+            if i == 3 && matches!(item.unflagged(), Value::Null) {
+                continue;
+            }
             *out = number(key, item)?.clamp(0.0, 255.0) / 255.0;
         }
         Ok(Some(rgba))
@@ -208,6 +212,7 @@ impl<'a> Obj<'a> {
             Some(v) => {
                 let id = v
                     .as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
                     .ok_or_else(|| malformed(WHAT, format!("{key} is not a particle field")))?;
                 Field::from_id(id)
                     .ok_or_else(|| malformed(WHAT, format!("{key} field {id} is not known")))
@@ -240,6 +245,10 @@ impl<'a> Obj<'a> {
 fn number(key: &str, value: &Value) -> Result<f32> {
     let float = match value {
         Value::Bool(b) => f64::from(u8::from(*b)),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| malformed(WHAT, format!("{key} is not a number")))?,
         v => v
             .as_f64()
             .ok_or_else(|| malformed(WHAT, format!("{key} is not a number")))?,
