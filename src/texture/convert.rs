@@ -70,6 +70,12 @@ fn byte(v: f32) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
 }
 
+/// Positive tangent-space Z for the two unsigned components stored in BC5.
+pub(super) fn bc5_normal_z(r: u8, g: u8) -> u8 {
+    let [x, y] = [r, g].map(|axis| 2.0 * (f32::from(axis) / 255.0) - 1.0);
+    super::rgba::unorm8(0.5 + 0.5 * (1.0 - x * x - y * y).max(0.0).sqrt())
+}
+
 /// Scaled YCoCg-DXT5: luma in alpha, chroma in red and green around 128 divided by a scale kept
 /// in blue's top five bits.
 fn ycocg(r: u8, g: u8, b: u8, y: u8) -> [u8; 4] {

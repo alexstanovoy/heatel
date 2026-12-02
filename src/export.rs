@@ -244,16 +244,14 @@ pub fn export_model_in_group(
 
 impl ExportedTexture {
     /// The image as a PNG of its largest level: `source` (the decoded [`vtex`](Self::vtex))
-    /// with its channels [packed](Pack::apply) when the image is made of them.
+    /// with its channels [packed](Pack::apply) when the image is made of them. BC5 normal maps
+    /// get their positive Z channel reconstructed.
     pub fn to_png(&self, source: &Texture) -> Result<Vec<u8>> {
-        match self.pack {
-            None => source.to_png(),
-            Some(pack) => {
-                let mut pixels = source.to_rgba8()?;
-                pack.apply(&mut pixels);
-                Texture::from_rgba8(source.width(), source.height(), pixels)?.to_png()
-            }
+        let mut pixels = source.rgba8_level(0, self.role == Role::Normal)?;
+        if let Some(pack) = self.pack {
+            pack.apply(&mut pixels);
         }
+        source.encode_png(&pixels)
     }
 
     /// The image as a KTX2 file with every mip level, block-compressed: `source` (the decoded

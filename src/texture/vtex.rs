@@ -1,6 +1,6 @@
 use std::io::Cursor as IoCursor;
 
-use super::convert::Content;
+use super::convert::{Content, bc5_normal_z};
 use super::format::{PixelFormat, Stored, VTexFormat};
 use super::ktx2::{self, Encoding};
 use super::native::{TextureFlags, TextureMeta};
@@ -258,14 +258,28 @@ impl Texture {
     /// Every level as RGBA8 pixels (see [`to_rgba8`](Self::to_rgba8)), largest first.
     pub fn levels_rgba8(&self) -> Result<Vec<Vec<u8>>> {
         rgba8_size(self.width, self.height)?;
-        self.mips
-            .iter()
-            .enumerate()
-            .map(|(level, mip)| {
-                let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
-                rgba::decode(self.format, mip, w, h)
-            })
+        (0..self.mips.len())
+            .map(|level| self.rgba8_level(level, false))
             .collect()
+    }
+
+    pub(crate) fn rgba8_level(&self, level: usize, normal: bool) -> Result<Vec<u8>> {
+        let mip = self
+            .mips
+            .get(level)
+            .ok_or_else(|| malformed(WHAT, "no such mip level"))?;
+        let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
+        rgba8_size(w, h)?;
+        if normal && self.format == PixelFormat::Bc5 {
+            return Ok(rgba::decode_blocks(
+                self.format,
+                mip,
+                w,
+                h,
+                |[r, g, _, a]| [r, g, bc5_normal_z(r, g), a],
+            ));
+        }
+        rgba::decode(self.format, mip, w, h)
     }
 
     /// Whether a GPU samples the texture as it is stored: a block format of the desktop's (BC1
@@ -378,13 +392,16 @@ impl Texture {
     /// The largest level as RGBA8 pixels: plain RGBA8 as it is, BC1, BC3, BC4, BC5 and BC7
     /// decoded; other formats are errors.
     pub fn to_rgba8(&self) -> Result<Vec<u8>> {
-        rgba8_size(self.width, self.height)?;
-        rgba::decode(self.format, &self.mips[0], self.width, self.height)
+        self.rgba8_level(0, false)
     }
 
     /// A PNG file of the largest level (see [`to_rgba8`](Self::to_rgba8)).
     pub fn to_png(&self) -> Result<Vec<u8>> {
-        rgba::png(self.width, self.height, &self.to_rgba8()?)
+        self.encode_png(&self.to_rgba8()?)
+    }
+
+    pub(crate) fn encode_png(&self, pixels: &[u8]) -> Result<Vec<u8>> {
+        rgba::png(self.width, self.height, pixels)
     }
 
     /// A PNG file of the first frame of a sprite sheet cut exactly to its

@@ -1,6 +1,6 @@
 //! Typed Source 2 texture headers and native mip images.
 
-use super::convert::Content;
+use super::convert::{Content, bc5_normal_z};
 use super::format::{PixelFormat, Stored, VTexFormat};
 use super::ktx2::Encoding;
 use super::rgba::{copy_blocks, decode_blocks, linear_to_srgb, srgb_to_linear, unorm8};
@@ -290,9 +290,7 @@ impl<'a> TextureMip<'a> {
             let convert = |pixel: [u8; 4]| {
                 let [r, g, mut b, a] = self.texture.content.unpack(pixel);
                 if options.reconstruct_normal_z && format == PixelFormat::Bc5 {
-                    let axis = |v| 2.0 * (f32::from(v) / 255.0) - 1.0;
-                    let (x, y) = (axis(r), axis(g));
-                    b = unorm8(0.5 + 0.5 * (1.0 - x * x - y * y).max(0.0).sqrt());
+                    b = bc5_normal_z(r, g);
                 }
                 [
                     lookup[r as usize],
