@@ -4,6 +4,8 @@ use crate::error::{Result, malformed};
 use crate::kv3::{self, Value};
 use crate::ntro;
 
+mod manifest;
+
 fn parse_kv3_block(bytes: &[u8], budget: &mut Budget) -> Option<Result<kv3::Document>> {
     if kv3::is_kv3(bytes) {
         Some(kv3::decode_in(bytes, budget))
@@ -53,6 +55,10 @@ impl<'a> Resource<'a> {
     /// Reads the header and block table of a compiled file; a body end beyond EOF, a table
     /// crossing the declared body end, or a block extending into the trailing stream is an error.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        Self::parse_in(bytes, &mut Budget::named("resource block table"))
+    }
+
+    pub(crate) fn parse_in(bytes: &'a [u8], budget: &mut Budget) -> Result<Self> {
         let mut c = Cursor::new(bytes, "resource header");
         let file_size = c.u32()?;
         let header_version = c.u16()?;
@@ -90,6 +96,7 @@ impl<'a> Resource<'a> {
                     ),
                 )
             })?;
+        budget.slots::<Block>(count)?;
         let blocks = parse_blocks(body, table_at, count)?;
         Ok(Self {
             bytes,
@@ -171,8 +178,8 @@ impl<'a> Resource<'a> {
         }))
     }
 
-    /// The `DATA` block as a tree: binary or text KV3, or the struct an `NTRO` block describes
-    /// in older resources. `None` when `DATA` is plain binary (textures, sounds) or absent.
+    /// The `DATA` block as a tree: binary or text KV3, an `NTRO`-described struct, or a
+    /// version-one resource manifest. `None` when a tree encoding is unavailable.
     pub fn data(&self) -> Option<Result<Value>> {
         self.data_in(&mut Budget::named("DATA"))
     }
@@ -184,17 +191,20 @@ impl<'a> Resource<'a> {
         if let Some(data) = parse_kv3_block(bytes, budget) {
             return Some(data.map(|doc| doc.root));
         }
-        let ntro = self.blocks.iter().find(|b| &b.kind == b"NTRO")?;
-        Some(self.external_refs_in(budget).and_then(|refs| {
-            let names = refs.into_iter().map(|r| (r.id, r.name)).collect();
-            ntro::read(
-                self.body(),
-                ntro.offset as usize,
-                data.offset as usize,
-                &names,
-                budget,
-            )
-        }))
+        if let Some(ntro) = self.blocks.iter().find(|b| &b.kind == b"NTRO") {
+            return Some(self.external_refs_in(budget).and_then(|refs| {
+                budget.slots::<(u64, String)>(refs.len().saturating_mul(2))?;
+                let names = refs.into_iter().map(|r| (r.id, r.name)).collect();
+                ntro::read(
+                    self.body(),
+                    ntro.offset as usize,
+                    data.offset as usize,
+                    &names,
+                    budget,
+                )
+            }));
+        }
+        manifest::read_if_recognized(self, bytes, budget)
     }
 
     /// The files this resource references (`RERL`), empty when it has none.
