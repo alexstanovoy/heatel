@@ -430,7 +430,16 @@ impl From<u64> for Value {
 
 impl From<f32> for Value {
     fn from(value: f32) -> Self {
-        Self::Float(f64::from(value))
+        let widened = if value.is_nan() {
+            // A cast may discard the NaN sign and payload, including during constant folding.
+            let bits = u64::from(value.to_bits());
+            let sign = (bits & 0x8000_0000) << 32;
+            let payload = (bits & 0x007f_ffff) << 29;
+            f64::from_bits(sign | 0x7ff8_0000_0000_0000 | payload)
+        } else {
+            f64::from(value)
+        };
+        Self::Float(widened)
     }
 }
 
@@ -473,6 +482,18 @@ impl From<Object> for Value {
 #[cfg(test)]
 mod tests {
     use super::{Object, Value};
+
+    #[test]
+    fn widening_float_nan_keeps_its_sign_and_payload() {
+        let nan = f32::from_bits(0xff80_0123);
+        let literal = Value::from(nan).as_f64().unwrap().to_bits();
+        let runtime = Value::from(std::hint::black_box(nan))
+            .as_f64()
+            .unwrap()
+            .to_bits();
+        assert_eq!(literal, 0xfff8_0024_6000_0000);
+        assert_eq!(runtime, literal);
+    }
 
     #[test]
     fn public_constructors_build_values_and_objects_directly() {

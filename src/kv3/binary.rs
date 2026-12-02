@@ -440,7 +440,7 @@ impl<'a> Decoder<'a, '_> {
             node::UINT16 => Value::UInt(u64::from(self.lanes(aux).b2.u16()?)),
             node::INT32 => Value::Int(i64::from(self.lanes(aux).b4.i32()?)),
             node::UINT32 => Value::UInt(u64::from(self.lanes(aux).b4.u32()?)),
-            node::FLOAT => Value::Float(f64::from(f32::from_bits(self.lanes(aux).b4.u32()?))),
+            node::FLOAT => Value::from(f32::from_bits(self.lanes(aux).b4.u32()?)),
             node::INT64 => Value::Int(self.lanes(aux).b8.u64()? as i64),
             node::UINT64 => Value::UInt(self.lanes(aux).b8.u64()?),
             node::DOUBLE => Value::Float(f64::from_bits(self.lanes(aux).b8.u64()?)),

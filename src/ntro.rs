@@ -410,7 +410,7 @@ impl<'a> Reader<'a> {
             budget.bytes(n * size_of::<Value>())?;
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
-                items.push(Value::Float(f64::from(f32::from_bits(c.u32()?))));
+                items.push(Value::from(f32::from_bits(c.u32()?)));
             }
             Ok(Value::Array(items))
         };
@@ -429,7 +429,7 @@ impl<'a> Reader<'a> {
             UINT16 => Value::UInt(u64::from(c.u16()?)),
             INT | INT32 => Value::Int(i64::from(c.i32()?)),
             UINT | UINT32 => Value::UInt(u64::from(c.u32()?)),
-            FLOAT_8 | FLOAT => Value::Float(f64::from(f32::from_bits(c.u32()?))),
+            FLOAT_8 | FLOAT => Value::from(f32::from_bits(c.u32()?)),
             DOUBLE | FLOAT64 => Value::Float(f64::from_bits(c.u64()?)),
             INT64 => Value::Int(c.u64()? as i64),
             UINT64 => Value::UInt(c.u64()?),
