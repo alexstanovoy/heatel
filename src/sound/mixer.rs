@@ -131,40 +131,37 @@ pub fn read_sound_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer>
         .iter()
         .map(group)
         .collect::<Result<Vec<_>>>()?;
-    let mixes = match root.get("SoundMixers").and_then(Value::as_object) {
-        Some(mixes) => {
-            if mixes.len() > MAX_MIXES {
-                return Err(malformed("soundmixers", "more mixes than any file has"));
-            }
-            mixes
-                .iter()
-                .map(|(name, levels)| {
-                    Ok(Mix {
-                        name: name.to_owned(),
-                        levels: levels_of(levels)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?
-        }
-        None => Vec::new(),
-    };
-    let layers = match root.get("MixLayers").and_then(Value::as_object) {
-        Some(layers) => {
-            if layers.len() > MAX_LAYERS {
-                return Err(malformed("soundmixers", "more layers than any file has"));
-            }
-            layers
-                .iter()
-                .map(|(name, layer)| layer_of(name, layer))
-                .collect::<Result<Vec<_>>>()?
-        }
-        None => Vec::new(),
-    };
+    let mixes = map_section(root, "SoundMixers", MAX_MIXES, "mixes", |name, levels| {
+        Ok(Mix {
+            name: name.to_owned(),
+            levels: levels_of(levels)?,
+        })
+    })?;
+    let layers = map_section(root, "MixLayers", MAX_LAYERS, "layers", layer_of)?;
     Ok(SoundMixer {
         groups,
         mixes,
         layers,
     })
+}
+
+fn map_section<T>(
+    root: &Value,
+    key: &str,
+    most: usize,
+    label: &str,
+    read: impl Fn(&str, &Value) -> Result<T>,
+) -> Result<Vec<T>> {
+    let Some(section) = root.get(key).and_then(Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    if section.len() > most {
+        return Err(malformed(
+            "soundmixers",
+            format!("more {label} than any file has"),
+        ));
+    }
+    section.iter().map(|(name, v)| read(name, v)).collect()
 }
 
 fn list<'a>(value: &'a Value, key: &str, most: usize) -> Result<&'a [Value]> {
@@ -181,17 +178,21 @@ fn list<'a>(value: &'a Value, key: &str, most: usize) -> Result<&'a [Value]> {
     Ok(list)
 }
 
+fn narrow_f32(value: Option<f64>, key: &str) -> Result<f32> {
+    match value {
+        Some(n) if n.is_finite() && (n as f32).is_finite() => Ok(n as f32),
+        Some(n) if n.is_finite() => Err(malformed(
+            "soundmixers",
+            format!("{key} does not fit a number"),
+        )),
+        _ => Err(malformed("soundmixers", format!("{key} is not a number"))),
+    }
+}
+
 fn number(value: &Value, key: &str, default: f32) -> Result<f32> {
     match value.get(key) {
         None => Ok(default),
-        Some(v) => match v.as_f64() {
-            Some(n) if n.is_finite() && (n as f32).is_finite() => Ok(n as f32),
-            Some(n) if n.is_finite() => Err(malformed(
-                "soundmixers",
-                format!("{key} does not fit a number"),
-            )),
-            _ => Err(malformed("soundmixers", format!("{key} is not a number"))),
-        },
+        Some(v) => narrow_f32(v.as_f64(), key),
     }
 }
 
@@ -426,29 +427,32 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                                 ducker_threshold: parse_legacy_f32(cols[10], "ducker_threshold")?,
                             });
                         }
-                        (2, Section::SoundMixers) => {
-                            let Some(mix) = mixes.last_mut() else {
-                                return Err(malformed("soundmixers", "level outside mix"));
+                        (2, Section::SoundMixers | Section::MixLayers) => {
+                            let levels = match section {
+                                Section::SoundMixers => {
+                                    &mut mixes
+                                        .last_mut()
+                                        .ok_or_else(|| {
+                                            malformed("soundmixers", "level outside mix")
+                                        })?
+                                        .levels
+                                }
+                                _ => {
+                                    &mut layers
+                                        .last_mut()
+                                        .ok_or_else(|| {
+                                            malformed("soundmixers", "level outside layer")
+                                        })?
+                                        .levels
+                                }
                             };
-                            if mix.levels.len() >= MAX_GROUPS {
+                            if levels.len() >= MAX_GROUPS {
                                 return Err(malformed(
                                     "soundmixers",
                                     "more levels than any file has",
                                 ));
                             }
-                            mix.levels.push(parse_legacy_level(cols, budget)?);
-                        }
-                        (2, Section::MixLayers) => {
-                            let Some(layer) = layers.last_mut() else {
-                                return Err(malformed("soundmixers", "level outside layer"));
-                            };
-                            if layer.levels.len() >= MAX_GROUPS {
-                                return Err(malformed(
-                                    "soundmixers",
-                                    "more levels than any file has",
-                                ));
-                            }
-                            layer.levels.push(parse_legacy_level(cols, budget)?);
+                            levels.push(parse_legacy_level(cols, budget)?);
                         }
                         (1, Section::LayerTriggers) => {
                             if cols.len() < 6 {
@@ -517,21 +521,7 @@ fn parse_legacy_level(cols: &[&str], budget: &mut Budget) -> Result<GroupLevel> 
 }
 
 fn parse_legacy_f32(text: &str, key: &str) -> Result<f32> {
-    let value: f64 = legacy_value(text)
-        .trim()
-        .parse()
-        .map_err(|_| malformed("soundmixers", format!("{key} is not a number")))?;
-    if !value.is_finite() {
-        return Err(malformed("soundmixers", format!("{key} is not a number")));
-    }
-    let narrowed = value as f32;
-    if !narrowed.is_finite() {
-        return Err(malformed(
-            "soundmixers",
-            format!("{key} does not fit a number"),
-        ));
-    }
-    Ok(narrowed)
+    narrow_f32(legacy_value(text).trim().parse::<f64>().ok(), key)
 }
 
 fn legacy_value(token: &str) -> &str {

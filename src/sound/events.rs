@@ -209,6 +209,12 @@ pub(super) fn parse_volume(value: &Value) -> Option<EventVolume> {
     Some(volume)
 }
 
+fn number_f64(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
     let kept_name = budget.copy(name)?;
     let files = files(v.get("vsnd_files"), budget)?;
@@ -222,11 +228,7 @@ fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
     // word, so it is refused, naming the event and the field.
     let mut refused = None;
     let mut number = |key: &str| {
-        let field = v.get(key)?;
-        let n = field
-            .as_f64()
-            .or_else(|| field.as_str()?.trim().parse().ok())?;
-        let narrowed = n as f32;
+        let narrowed = number_f64(v.get(key)?)? as f32;
         if !narrowed.is_finite() {
             refused.get_or_insert_with(|| {
                 malformed(
@@ -314,12 +316,7 @@ pub(super) fn limiter_event_name<'a>(get: impl Fn(&str) -> Option<&'a Value>) ->
 /// The limits a getter finds under their keys, but the limiter's event name, which the caller
 /// copies; a stack states its numbers as strings.
 fn limits<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> SoundLimits {
-    let number = |key: &str| {
-        get(key).and_then(|v| match v.unflagged() {
-            Value::String(text) => text.trim().parse::<f64>().ok(),
-            other => other.as_f64(),
-        })
-    };
+    let number = |key: &str| get(key).and_then(number_f64);
     let float = |key: &str| number(key).map(|n| finite(n as f32));
     let flag = |key: &str| number(key).map(|n| n != 0.0);
     SoundLimits {
@@ -362,7 +359,7 @@ pub fn read_sound_stacks(resource: &Resource, budget: &mut Budget) -> Result<Vec
         limits.limiter_event_name = limiter_event_name(value)
             .map(|name| shared(name, budget))
             .transpose()?;
-        let defaults = stack_defaults(name, |key| variables.get(key).and_then(|v| v.get("value")))?;
+        let defaults = stack_defaults(name, value)?;
         out.push(SoundStack {
             name: budget.copy(name)?,
             limits,
@@ -388,10 +385,7 @@ fn stack_defaults<'a>(
     get: impl Fn(&str) -> Option<&'a Value>,
 ) -> Result<SoundDefaults> {
     let float = |key: &str| -> Result<Option<f32>> {
-        let Some(n) = get(key).and_then(|v| match v.unflagged() {
-            Value::String(text) => text.trim().parse::<f64>().ok(),
-            other => other.as_f64(),
-        }) else {
+        let Some(n) = get(key).and_then(number_f64) else {
             return Ok(None);
         };
         let narrowed = n as f32;

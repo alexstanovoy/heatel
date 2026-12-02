@@ -407,22 +407,19 @@ fn parse_raw_scape(name: String, items: &[(String, Kv)]) -> RawScape {
             }
             Kv::Block(b) => {
                 let body = b.items();
-                if kind.eq_ignore_ascii_case("playlooping") {
-                    if let Some(entry) = parse_looping(body, &mut work) {
-                        parsed.push(RawItem::Entry(entry));
-                    }
+                let item = if kind.eq_ignore_ascii_case("playlooping") {
+                    parse_looping(body, &mut work).map(RawItem::Entry)
                 } else if kind.eq_ignore_ascii_case("playrandom") {
-                    if let Some(entry) = parse_random(body, &mut work) {
-                        parsed.push(RawItem::Entry(entry));
-                    }
+                    parse_random(body, &mut work).map(RawItem::Entry)
                 } else if kind.eq_ignore_ascii_case("playevent") {
-                    if let Some(entry) = parse_event(body, &mut work) {
-                        parsed.push(RawItem::Entry(entry));
-                    }
-                } else if kind.eq_ignore_ascii_case("playsoundscape")
-                    && let Some(nested) = parse_nested(body, &mut work)
-                {
-                    parsed.push(nested);
+                    parse_event(body, &mut work).map(RawItem::Entry)
+                } else if kind.eq_ignore_ascii_case("playsoundscape") {
+                    parse_nested(body, &mut work)
+                } else {
+                    None
+                };
+                if let Some(item) = item {
+                    parsed.push(item);
                 }
             }
             _ => {}
@@ -435,26 +432,39 @@ fn parse_raw_scape(name: String, items: &[(String, Kv)]) -> RawScape {
     }
 }
 
-fn parse_looping(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEntry> {
-    let (mut volume, mut pitch, mut origin, mut soundlevel, mut wave) =
-        (None, None, None, None, None);
+fn scan_fields<'a, const N: usize>(
+    body: &'a [(String, Kv)],
+    keys: [&str; N],
+    work: &mut usize,
+    mut on_block: impl FnMut(&str, &'a [(String, Kv)], &mut usize),
+) -> [Option<&'a str>; N] {
+    let mut out = [None; N];
     for (k, node) in body {
         if !charge(work) {
             break;
         }
-        let Kv::Text(t) = node else { continue };
-        if volume.is_none() && k.eq_ignore_ascii_case("volume") {
-            volume = Some(t.as_str());
-        } else if pitch.is_none() && k.eq_ignore_ascii_case("pitch") {
-            pitch = Some(t.as_str());
-        } else if origin.is_none() && k.eq_ignore_ascii_case("origin") {
-            origin = Some(t.as_str());
-        } else if soundlevel.is_none() && k.eq_ignore_ascii_case("soundlevel") {
-            soundlevel = Some(t.as_str());
-        } else if wave.is_none() && k.eq_ignore_ascii_case("wave") {
-            wave = Some(t.as_str());
+        match node {
+            Kv::Text(t) => {
+                for (slot, key) in out.iter_mut().zip(keys) {
+                    if slot.is_none() && k.eq_ignore_ascii_case(key) {
+                        *slot = Some(t.as_str());
+                        break;
+                    }
+                }
+            }
+            Kv::Block(b) => on_block(k, b.items(), work),
         }
     }
+    out
+}
+
+fn parse_looping(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEntry> {
+    let [volume, pitch, origin, soundlevel, wave] = scan_fields(
+        body,
+        ["volume", "pitch", "origin", "soundlevel", "wave"],
+        work,
+        |_, _, _| {},
+    );
     Some(SoundscapeEntry::Loop {
         volume: volume.map_or(Some((1.0, 1.0)), range)?.0,
         pitch: pitch.map_or(Some((100.0, 100.0)), range)?.0,
@@ -465,29 +475,14 @@ fn parse_looping(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEn
 }
 
 fn parse_random(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEntry> {
-    let (mut volume, mut pitch, mut time, mut origin, mut soundlevel) =
-        (None, None, None, None, None);
     let mut waves = Vec::new();
-    for (k, node) in body {
-        if !charge(work) {
-            break;
-        }
-        match node {
-            Kv::Text(t) => {
-                if volume.is_none() && k.eq_ignore_ascii_case("volume") {
-                    volume = Some(t.as_str());
-                } else if pitch.is_none() && k.eq_ignore_ascii_case("pitch") {
-                    pitch = Some(t.as_str());
-                } else if time.is_none() && k.eq_ignore_ascii_case("time") {
-                    time = Some(t.as_str());
-                } else if origin.is_none() && k.eq_ignore_ascii_case("origin") {
-                    origin = Some(t.as_str());
-                } else if soundlevel.is_none() && k.eq_ignore_ascii_case("soundlevel") {
-                    soundlevel = Some(t.as_str());
-                }
-            }
-            Kv::Block(b) if k.eq_ignore_ascii_case("rndwave") && waves.len() < MAX_WAVES => {
-                for (wk, wnode) in b.items() {
+    let [volume, pitch, time, origin, soundlevel] = scan_fields(
+        body,
+        ["volume", "pitch", "time", "origin", "soundlevel"],
+        work,
+        |k, items, work| {
+            if k.eq_ignore_ascii_case("rndwave") && waves.len() < MAX_WAVES {
+                for (wk, wnode) in items {
                     if !charge(work) {
                         break;
                     }
@@ -502,9 +497,8 @@ fn parse_random(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEnt
                     }
                 }
             }
-            _ => {}
-        }
-    }
+        },
+    );
     if waves.is_empty() {
         return None;
     }
@@ -519,22 +513,12 @@ fn parse_random(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEnt
 }
 
 fn parse_event(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEntry> {
-    let (mut event, mut traveler, mut volume, mut origin) = (None, None, None, None);
-    for (k, node) in body {
-        if !charge(work) {
-            break;
-        }
-        let Kv::Text(t) = node else { continue };
-        if event.is_none() && k.eq_ignore_ascii_case("event") {
-            event = Some(t.as_str());
-        } else if traveler.is_none() && k.eq_ignore_ascii_case("traveler") {
-            traveler = Some(t.as_str());
-        } else if volume.is_none() && k.eq_ignore_ascii_case("volume") {
-            volume = Some(t.as_str());
-        } else if origin.is_none() && k.eq_ignore_ascii_case("origin") {
-            origin = Some(t.as_str());
-        }
-    }
+    let [event, traveler, volume, origin] = scan_fields(
+        body,
+        ["event", "traveler", "volume", "origin"],
+        work,
+        |_, _, _| {},
+    );
     let event = event.filter(|name| !name.is_empty() && name.len() <= MAX_PATH)?;
     let traveler = traveler
         .filter(|name| !name.is_empty() && name.len() <= MAX_PATH)
@@ -548,72 +532,26 @@ fn parse_event(body: &[(String, Kv)], work: &mut usize) -> Option<SoundscapeEntr
 }
 
 fn parse_nested(body: &[(String, Kv)], work: &mut usize) -> Option<RawItem> {
-    let (mut name, mut volume) = (None, None);
-    for (k, node) in body {
-        if !charge(work) {
-            break;
-        }
-        let Kv::Text(t) = node else { continue };
-        if name.is_none() && k.eq_ignore_ascii_case("name") {
-            name = Some(t.as_str());
-        } else if volume.is_none() && k.eq_ignore_ascii_case("volume") {
-            volume = Some(t.as_str());
-        }
-    }
-    let name = name?.to_ascii_lowercase();
-    let volume = volume.and_then(range).map_or(1.0, |r| r.0);
-    Some(RawItem::Nested { name, volume })
+    let [name, volume] = scan_fields(body, ["name", "volume"], work, |_, _, _| {});
+    Some(RawItem::Nested {
+        name: name?.to_ascii_lowercase(),
+        volume: volume.and_then(range).map_or(1.0, |r| r.0),
+    })
 }
 
 fn scale_entry(entry: &SoundscapeEntry, mult: f64) -> Option<SoundscapeEntry> {
-    match entry {
-        SoundscapeEntry::Loop {
-            volume,
-            pitch,
-            origin,
-            sound_level,
-            wave,
-        } => {
-            let scaled = *volume * mult;
-            scaled.is_finite().then(|| SoundscapeEntry::Loop {
-                volume: scaled,
-                pitch: *pitch,
-                origin: *origin,
-                sound_level: *sound_level,
-                wave: wave.clone(),
-            })
+    let mut out = entry.clone();
+    match &mut out {
+        SoundscapeEntry::Loop { volume, .. } | SoundscapeEntry::Event { volume, .. } => {
+            *volume *= mult;
+            volume.is_finite().then_some(out)
         }
         SoundscapeEntry::Random {
-            volume: (low, high),
-            pitch,
-            time,
-            origin,
-            sound_level,
-            waves,
+            volume: (lo, hi), ..
         } => {
-            let (lo, hi) = (*low * mult, *high * mult);
-            (lo.is_finite() && hi.is_finite()).then(|| SoundscapeEntry::Random {
-                volume: (lo, hi),
-                pitch: *pitch,
-                time: *time,
-                origin: *origin,
-                sound_level: *sound_level,
-                waves: waves.clone(),
-            })
-        }
-        SoundscapeEntry::Event {
-            event,
-            traveler,
-            volume,
-            origin,
-        } => {
-            let scaled = *volume * mult;
-            scaled.is_finite().then(|| SoundscapeEntry::Event {
-                event: event.clone(),
-                traveler: traveler.clone(),
-                volume: scaled,
-                origin: *origin,
-            })
+            *lo *= mult;
+            *hi *= mult;
+            (lo.is_finite() && hi.is_finite()).then_some(out)
         }
     }
 }

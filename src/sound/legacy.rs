@@ -84,10 +84,8 @@ fn read_stack_table(data: &[u8], budget: &mut Budget) -> Result<Value> {
 }
 
 fn stack_string<'a>(data: &'a [u8], c: &mut Cursor, budget: &mut Budget) -> Result<&'a str> {
-    let field = c.pos();
-    let start = field
-        .checked_add_signed(c.i32()? as isize)
-        .and_then(|start| data.get(start..))
+    let start = data
+        .get(c.rel_offset32()?..)
         .ok_or_else(|| malformed("vsndstck", "string outside stack table"))?;
     // Shared pointers may name the same long script repeatedly. Bound and charge each scan.
     let limit = start.len().min(1 + (16 << 20)).min(budget.left());

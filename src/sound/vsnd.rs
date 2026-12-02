@@ -356,7 +356,7 @@ impl<'a> Info<'a> {
         let packed = c.u32()?;
         let loop_start = u32::try_from(c.i32()?).ok();
         let samples = u64::from(c.u32()?);
-        let duration = f32::from_bits(c.u32()?);
+        let duration = c.f32()?;
         c.take(4)?; // Sentence pointer.
         let header_at = c.offset32()?;
         let header_len = c.len32()?;

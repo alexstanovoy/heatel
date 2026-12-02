@@ -162,19 +162,16 @@ impl Lipsync {
         let sentence = at
             .checked_add(delta as usize)
             .ok_or_else(|| malformed(WHAT, "sentence offset"))?;
-        let mut c = Cursor::new(data, WHAT);
-        c.take(sentence)?;
+        let mut c = Cursor::at(data, sentence, WHAT)?;
         c.u32()?;
         let phonemes = table(data, &mut c, 12, MAX_PHONEMES, |r| {
             Ok(Phoneme {
-                start: f32::from_bits(r.u32()?),
-                end: f32::from_bits(r.u32()?),
+                start: r.f32()?,
+                end: r.f32()?,
                 code: r.u32()?,
             })
         })?;
-        let emphasis = table(data, &mut c, 8, MAX_KEYS, |r| {
-            Ok((f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)))
-        })?;
+        let emphasis = table(data, &mut c, 8, MAX_KEYS, |r| Ok((r.f32()?, r.f32()?)))?;
         Self {
             phonemes,
             emphasis,
