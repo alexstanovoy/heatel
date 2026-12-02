@@ -3,6 +3,7 @@
 
 mod events;
 mod graph;
+mod legacy;
 mod lipsync;
 mod mixer;
 mod mp3;
@@ -22,7 +23,7 @@ pub use operators::{
     SoundCurve, SoundEventLink, SoundFile, SoundFileTrack, SoundOperatorLimits, SoundPlayback,
     SoundSelectionMode, SoundSpatial, SoundTrack,
 };
-pub use vsnd::{Sound, SoundFormat};
+pub use vsnd::{Sound, SoundFormat, VoiceContainer};
 
 #[cfg(test)]
 mod graph_tests;

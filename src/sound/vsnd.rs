@@ -5,7 +5,7 @@ use crate::budget::Budget;
 use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
-use crate::resource::Resource;
+use crate::resource::{ExternalRef, Resource};
 
 const WHAT: &str = "vsnd";
 const MAX_RATE: u32 = 384_000;
@@ -15,19 +15,42 @@ const MAX_CHANNELS: u16 = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SoundFormat {
-    /// Uncompressed 8- or 16-bit samples.
+    /// PCM or Microsoft ADPCM samples in RIFF/WAVE.
     Wav,
     /// An MP3 file.
     Mp3,
+    /// A compiled voice graph which selects or synthesizes its audio.
+    Container,
+}
+
+/// A procedural voice container, including its authored switch branches or VMix settings.
+#[derive(Clone, Debug)]
+pub struct VoiceContainer {
+    /// The complete authored CTRL tree.
+    pub control: Value,
+    /// Resource IDs and paths referenced by the graph, in RERL order.
+    pub references: Vec<ExternalRef>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Codec<'a> {
+    Pcm(u16),
+    Mp3,
+    Adpcm(&'a [u8]),
+}
+
+#[derive(Clone, Debug)]
+enum Payload<'a> {
+    Stream(Codec<'a>),
+    Container(VoiceContainer),
 }
 
 /// A sound of a `vsnd_c`, with the audio data it holds (borrowed from the file).
 #[derive(Clone, Debug)]
 pub struct Sound<'a> {
-    format: SoundFormat,
+    payload: Payload<'a>,
     sample_rate: u32,
     channels: u16,
-    bits: u16,
     samples: u64,
     duration: f32,
     loop_start: Option<u32>,
@@ -37,14 +60,22 @@ pub struct Sound<'a> {
 
 impl<'a> Sound<'a> {
     /// Reads the sound of a `vsnd_c`: older files describe it in a small binary `DATA` block,
-    /// newer ones in a KV3 `CTRL` block; the audio follows the resource either way. Only PCM and
-    /// MP3 sounds are supported; others are errors. The `CTRL` block is decoded within
-    /// `budget`.
+    /// newer ones in a KV3 `CTRL` block. PCM, ADPCM and MP3 streams follow the resource.
+    /// Procedural sounds retain their control graph and its dependencies.
     pub fn parse(bytes: &'a [u8], budget: &mut Budget) -> Result<Self> {
-        let resource = Resource::parse(bytes)?;
+        let resource = Resource::parse_in(bytes, budget)?;
         let audio = resource.trailing();
         let info = match resource.kv3_in(b"CTRL", budget) {
-            Some(ctrl) => Info::from_ctrl(&ctrl?.root)?,
+            Some(ctrl) => {
+                let root = ctrl?.root;
+                if matches!(
+                    root.str_field("_class"),
+                    Some("CVoiceContainerSwitch" | "CVoiceContainerVMixSnd")
+                ) {
+                    return Self::from_graph(bytes, &resource, root, budget);
+                }
+                Info::from_ctrl(&root)?
+            }
             None => Info::from_data(
                 resource
                     .block(b"DATA")
@@ -58,33 +89,87 @@ impl<'a> Sound<'a> {
                 format!("{} audio bytes of {}", audio.len(), info.size),
             )
         })?;
-        let (format, sample_rate, channels, bits) = match info.pcm_bits {
-            Some(bits) => {
+        let (sample_rate, channels) = match info.codec {
+            Codec::Pcm(bits) => {
                 let block = usize::from(info.channels) * usize::from(bits / 8);
-                if info.channels == 0 || info.channels > MAX_CHANNELS || data.len() % block != 0 {
+                if info.channels == 0
+                    || info.channels > MAX_CHANNELS
+                    || !data.len().is_multiple_of(block)
+                {
                     return Err(malformed(WHAT, "PCM channels or size"));
                 }
-                (SoundFormat::Wav, info.rate, info.channels, bits)
+                wav::charge(16, data.len(), false, info.loop_start, budget)?;
+                (info.rate, info.channels)
             }
-            None => {
-                let (rate, channels) = mp3::first_frame(data)?;
-                (SoundFormat::Mp3, rate, channels, 0)
+            Codec::Adpcm(header) => {
+                wav::validate_adpcm(header, info.rate, info.channels, data.len(), info.samples)?;
+                wav::charge(header.len(), data.len(), true, info.loop_start, budget)?;
+                (info.rate, info.channels)
             }
+            Codec::Mp3 => mp3::first_frame(data)?,
         };
         if sample_rate == 0 || sample_rate > MAX_RATE {
             return Err(malformed(WHAT, format!("sample rate {sample_rate}")));
         }
         Ok(Self {
-            format,
+            payload: Payload::Stream(info.codec),
             sample_rate,
             channels,
-            bits,
             samples: info.samples,
             duration: info.duration,
             loop_start: info.loop_start,
             loop_end: info.loop_end,
             data,
         })
+    }
+
+    fn from_graph(
+        bytes: &'a [u8],
+        resource: &Resource,
+        root: Value,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        if !resource.trailing().is_empty()
+            || root.get("m_vSound").is_some_and(|meta| {
+                meta.usize_field("m_nStreamingSize") != Some(0)
+                    || meta.usize_field("m_nSampleCount") != Some(0)
+            })
+        {
+            return Err(malformed(WHAT, "procedural graph with inline samples"));
+        }
+        if root.str_field("_class") == Some("CVoiceContainerSwitch") {
+            let branches = root
+                .get("m_soundsToPlay")
+                .and_then(Value::as_array)
+                .ok_or_else(|| malformed(WHAT, "missing switch branches"))?;
+            if branches.len() > 65_536 || branches.iter().any(|b| b.as_object().is_none()) {
+                return Err(malformed(WHAT, "invalid switch branches"));
+            }
+        } else if root.get("m_graphDesc").and_then(Value::as_object).is_none() {
+            return Err(malformed(WHAT, "missing VMix graph description"));
+        }
+        let references = resource.external_refs_in(budget)?;
+        Ok(Self {
+            payload: Payload::Container(VoiceContainer {
+                control: root,
+                references,
+            }),
+            sample_rate: 0,
+            channels: 0,
+            samples: 0,
+            duration: 0.0,
+            loop_start: None,
+            loop_end: None,
+            data: bytes,
+        })
+    }
+
+    /// The procedural graph when this sound selects or generates its samples.
+    pub fn container(&self) -> Option<&VoiceContainer> {
+        match &self.payload {
+            Payload::Container(graph) => Some(graph),
+            _ => None,
+        }
     }
 
     /// Whether the sound repeats until it is stopped: it has a loop start.
@@ -104,14 +189,19 @@ impl<'a> Sound<'a> {
 
     /// The kind of audio file it holds.
     pub fn format(&self) -> SoundFormat {
-        self.format
+        match self.payload {
+            Payload::Stream(Codec::Pcm(_) | Codec::Adpcm(_)) => SoundFormat::Wav,
+            Payload::Stream(Codec::Mp3) => SoundFormat::Mp3,
+            Payload::Container(_) => SoundFormat::Container,
+        }
     }
 
-    /// `"wav"` or `"mp3"`: the extension of [`file`](Self::file).
+    /// The file extension, including `vsnd_c` for a compiled graph.
     pub fn extension(&self) -> &'static str {
-        match self.format {
+        match self.format() {
             SoundFormat::Wav => "wav",
             SoundFormat::Mp3 => "mp3",
+            SoundFormat::Container => "vsnd_c",
         }
     }
 
@@ -125,9 +215,13 @@ impl<'a> Sound<'a> {
         self.channels
     }
 
-    /// Bits per sample of PCM sounds, 0 for MP3.
+    /// Encoded bits per sample of PCM and ADPCM sounds. MP3 and graphs report zero.
     pub fn bits_per_sample(&self) -> u16 {
-        self.bits
+        match self.payload {
+            Payload::Stream(Codec::Pcm(bits)) => bits,
+            Payload::Stream(Codec::Adpcm(_)) => 4,
+            _ => 0,
+        }
     }
 
     /// Samples per channel, as the file declares.
@@ -140,26 +234,44 @@ impl<'a> Sound<'a> {
         self.duration
     }
 
-    /// The audio file: an MP3 stream as stored, or PCM samples in a WAV with their loop metadata.
+    /// The extracted WAV or MP3. A procedural graph returns its original compiled resource.
     pub fn file(&self) -> Cow<'a, [u8]> {
-        match self.format {
-            SoundFormat::Mp3 => Cow::Borrowed(self.data),
-            SoundFormat::Wav => Cow::Owned(wav::pcm(
-                self.sample_rate,
-                self.channels,
-                self.bits,
+        let frames = match self.payload {
+            Payload::Stream(Codec::Pcm(bits)) => {
+                (self.data.len() / usize::from(self.channels * bits / 8)) as u64
+            }
+            _ => self.samples,
+        };
+        let loops = self
+            .loop_start
+            .zip(
+                self.loop_end
+                    .or_else(|| u32::try_from(frames.checked_sub(1)?).ok()),
+            )
+            .filter(|&(start, end)| start <= end && u64::from(end) < frames);
+        match self.payload {
+            Payload::Stream(Codec::Mp3) | Payload::Container(_) => Cow::Borrowed(self.data),
+            Payload::Stream(Codec::Pcm(bits)) => Cow::Owned(wav::write(
+                &wav::pcm_format(self.sample_rate, self.channels, bits),
                 self.data,
-                self.loop_start,
-                self.loop_end,
+                None,
+                self.sample_rate,
+                loops,
+            )),
+            Payload::Stream(Codec::Adpcm(header)) => Cow::Owned(wav::write(
+                header,
+                self.data,
+                Some(self.samples as u32),
+                self.sample_rate,
+                loops,
             )),
         }
     }
 }
 
 /// What a `vsnd_c` says about its sound.
-struct Info {
-    /// Bits per sample when the audio is PCM; none for MP3.
-    pcm_bits: Option<u16>,
+struct Info<'a> {
+    codec: Codec<'a>,
     rate: u32,
     channels: u16,
     samples: u64,
@@ -170,7 +282,7 @@ struct Info {
     size: usize,
 }
 
-impl Info {
+impl<'a> Info<'a> {
     /// The newer layout: `CTRL.m_vSound`.
     fn from_ctrl(root: &Value) -> Result<Self> {
         let sound = root
@@ -182,10 +294,10 @@ impl Info {
                 .and_then(Value::as_u64)
                 .ok_or_else(|| malformed(WHAT, format!("no {key}")))
         };
-        let pcm_bits = match sound.str_field("m_nFormat") {
-            Some("PCM16") => Some(16),
-            Some("PCM8") => Some(8),
-            Some("MP3") => None,
+        let codec = match sound.str_field("m_nFormat") {
+            Some("PCM16") => Codec::Pcm(16),
+            Some("PCM8") => Codec::Pcm(8),
+            Some("MP3") => Codec::Mp3,
             other => return Err(malformed(WHAT, format!("unsupported format {other:?}"))),
         };
         let loop_point = |key| {
@@ -196,7 +308,7 @@ impl Info {
                 .and_then(|sample| u32::try_from(sample).ok())
         };
         Ok(Self {
-            pcm_bits,
+            codec,
             rate: u32::try_from(number("m_nRate")?).map_err(|_| malformed(WHAT, "rate"))?,
             channels: u16::try_from(number("m_nChannels")?)
                 .map_err(|_| malformed(WHAT, "channels"))?,
@@ -220,13 +332,22 @@ impl Info {
     /// the channels (one byte each); version 1 with a bit-packed word: file type (2 bits; 1 is
     /// PCM, 2 is MP3), bits per sample (5), channels (2), sample size (3), format (2), rate (17).
     /// MP3 files tell their rate and channels in the stream.
-    fn from_data(data: &[u8], version: u16) -> Result<Self> {
+    fn from_data(data: &'a [u8], version: u16) -> Result<Self> {
         let mut c = Cursor::new(data, WHAT);
         let packed = c.u32()?;
         let loop_start = u32::try_from(c.i32()?).ok();
         let samples = u64::from(c.u32()?);
         let duration = f32::from_bits(c.u32()?);
-        c.take(12)?;
+        c.take(4)?; // Sentence pointer.
+        let header_at = c.offset32()?;
+        let header_len = c.len32()?;
+        let adpcm = || {
+            let header = data
+                .get(header_at..)
+                .and_then(|b| b.get(..header_len))
+                .ok_or_else(|| malformed(WHAT, "ADPCM header outside DATA"))?;
+            Ok::<_, crate::Error>(Codec::Adpcm(header))
+        };
         let size = c.len32()?;
         let loop_end = if version >= 4 {
             data.get(44..)
@@ -236,27 +357,29 @@ impl Info {
             None
         };
         let field = |low: u32, width: u32| (packed >> low) & ((1 << width) - 1);
-        let (pcm_bits, rate, channels) = if version >= 4 {
-            let bits = match field(16, 8) {
-                0 => Some(16),
-                1 => Some(8),
-                2 => None,
+        let (codec, rate, channels) = if version >= 4 {
+            let codec = match field(16, 8) {
+                0 => Codec::Pcm(16),
+                1 => Codec::Pcm(8),
+                2 => Codec::Mp3,
+                3 => adpcm()?,
                 other => return Err(malformed(WHAT, format!("audio format {other}"))),
             };
-            (bits, field(0, 16), field(24, 8) as u16)
+            (codec, field(0, 16), field(24, 8) as u16)
         } else {
-            let bits = match field(0, 2) {
-                1 => Some(field(2, 5) as u16),
-                2 => None,
+            let codec = match field(0, 2) {
+                1 if field(12, 2) == 2 => adpcm()?,
+                1 => Codec::Pcm(field(2, 5) as u16),
+                2 => Codec::Mp3,
                 other => return Err(malformed(WHAT, format!("audio file type {other}"))),
             };
-            (bits, field(14, 17), field(7, 2) as u16)
+            (codec, field(14, 17), field(7, 2) as u16)
         };
-        if pcm_bits.is_some_and(|bits| bits != 8 && bits != 16) {
+        if matches!(codec, Codec::Pcm(bits) if bits != 8 && bits != 16) {
             return Err(malformed(WHAT, "PCM that is not 8 or 16 bits"));
         }
         Ok(Self {
-            pcm_bits,
+            codec,
             rate,
             channels,
             samples,
@@ -265,5 +388,46 @@ impl Info {
             loop_end,
             size,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph(branches: &str) -> Vec<u8> {
+        let ctrl = format!(
+            "<!-- kv3 -->\n{{ _class = \"CVoiceContainerSwitch\" m_soundsToPlay = {branches} }}"
+        );
+        let mut data = (28 + ctrl.len() as u32).to_le_bytes().to_vec();
+        data.extend_from_slice(&[12, 0, 5, 0]);
+        data.extend([8u32, 1].into_iter().flat_map(u32::to_le_bytes));
+        data.extend_from_slice(b"CTRL");
+        data.extend(
+            [8u32, ctrl.len() as u32]
+                .into_iter()
+                .flat_map(u32::to_le_bytes),
+        );
+        data.extend_from_slice(ctrl.as_bytes());
+        data
+    }
+
+    #[test]
+    fn switch_retains_ordered_branches_and_refuses_bad_streams() {
+        let mut data = graph(r#"[{ m_sound = "a.vsnd" }, { m_sound = "b.vsnd" }]"#);
+        let sound = Sound::parse(&data, &mut Budget::default()).unwrap();
+        assert_eq!(sound.format(), SoundFormat::Container);
+        assert_eq!(sound.file().as_ref(), data);
+        let graph_data = sound.container().unwrap();
+        assert_eq!(
+            graph_data.control.array("m_soundsToPlay")[1].str_field("m_sound"),
+            Some("b.vsnd")
+        );
+        assert!(Sound::parse(&data, &mut Budget::new(8)).is_err());
+        data.push(1);
+        assert!(Sound::parse(&data, &mut Budget::default()).is_err());
+        for bad in ["{}", "[1]", "[{"] {
+            assert!(Sound::parse(&graph(bad), &mut Budget::default()).is_err());
+        }
     }
 }

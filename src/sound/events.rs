@@ -10,7 +10,7 @@ use crate::kv3::Value;
 use crate::resource::Resource;
 
 /// Most events one file holds (the largest of the install has a few thousand).
-const MAX_EVENTS: usize = 1 << 16;
+pub(super) const MAX_EVENTS: usize = 1 << 16;
 /// Most sound files one event picks among.
 const MAX_FILES: usize = 1 << 12;
 /// How many layers an event has besides itself (`soundevent_layer2`, `soundevent_layer3`).
@@ -131,13 +131,10 @@ pub struct SoundLayer {
 }
 
 /// The events of a `vsndevts_c` resource, in file order; a member that is not an event is left
-/// out. Its KV3 `DATA` is decoded within `budget`, and the events' own texts and lists are
+/// out. Its KV3 or NTRO definitions are decoded within `budget`, and the events' own texts and lists are
 /// charged to it before they are copied.
 pub fn read_sound_events(resource: &Resource, budget: &mut Budget) -> Result<Vec<SoundEvent>> {
-    let document = resource
-        .kv3_in(b"DATA", budget)
-        .ok_or_else(|| malformed("vsndevts", "no KV3 DATA block"))??;
-    events_of(&document.root, budget)
+    events_of(&super::legacy::event_data(resource, budget)?, budget)
 }
 
 fn events_of(data: &Value, budget: &mut Budget) -> Result<Vec<SoundEvent>> {
@@ -222,7 +219,10 @@ fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
     // word, so it is refused, naming the event and the field.
     let mut refused = None;
     let mut number = |key: &str| {
-        let n = v.get(key)?.as_f64()?;
+        let field = v.get(key)?;
+        let n = field
+            .as_f64()
+            .or_else(|| field.as_str()?.trim().parse().ok())?;
         let narrowed = n as f32;
         if !narrowed.is_finite() {
             refused.get_or_insert_with(|| {
@@ -337,14 +337,11 @@ fn limits<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> SoundLimits {
 
 /// The event types of a `vsndstck_c` resource, in file order, with the defaults their public
 /// variables (`operator_variables` of the operator named `public`) give; a member without
-/// them is left out. Its KV3 `DATA` is decoded within `budget`, and the types' own texts are
+/// them is left out. Its KV3 or legacy text definitions are decoded within `budget`, and the types' own texts are
 /// charged to it before they are copied.
 pub fn read_sound_stacks(resource: &Resource, budget: &mut Budget) -> Result<Vec<SoundStack>> {
-    let document = resource
-        .kv3_in(b"DATA", budget)
-        .ok_or_else(|| malformed("vsndstck", "no KV3 DATA block"))??;
-    let root = document
-        .root
+    let data = super::legacy::stack_data(resource, budget)?;
+    let root = data
         .as_object()
         .ok_or_else(|| malformed("vsndstck", "not an object"))?;
     if root.len() > MAX_EVENTS {
@@ -373,11 +370,12 @@ pub fn read_sound_stacks(resource: &Resource, budget: &mut Budget) -> Result<Vec
 }
 
 pub(super) fn public_operator_variables(stack: &Value) -> Option<&Value> {
-    stack
+    let public = stack
         .array("operators")
         .iter()
-        .find(|op| op.str_field("name") == Some("public"))?
-        .get("operator_variables")
+        .find(|op| op.str_field("name") == Some("public"))
+        .or_else(|| stack.get("public"))?;
+    public.get("operator_variables")
 }
 
 /// The defaults a stack states under their keys; a stack states its numbers as strings. A number

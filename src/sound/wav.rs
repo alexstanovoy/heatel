@@ -1,56 +1,125 @@
+use crate::{
+    Budget,
+    bytes::Cursor,
+    error::{Result, malformed},
+};
+
+/// Bound the owned extraction even when a caller supplies a larger budget.
+const MAX_WAV_BYTES: usize = 256 << 20;
 /// The 8-byte chunk envelope, 36-byte sampler header and one 24-byte sample loop.
 const SMPL_BYTES: usize = 8 + 36 + 24;
 
-pub(super) fn pcm(
-    rate: u32,
-    channels: u16,
-    bits: u16,
-    data: &[u8],
-    loop_start: Option<u32>,
-    loop_end: Option<u32>,
-) -> Vec<u8> {
-    // Limit the RIFF size and the allocation, then truncate at a whole PCM frame.
-    let mut limit = (u32::MAX as usize - 36).min(isize::MAX as usize - 44);
-    if loop_start.is_some() {
-        limit -= SMPL_BYTES + 1;
-    }
-    let block = usize::from(channels * bits / 8);
-    let len = data.len().min(limit);
-    let len = len - len % block;
-    let loop_points = loop_start.and_then(|start| {
-        let last = (len as u32 / block as u32).checked_sub(1)?;
-        let end = loop_end.unwrap_or(last);
-        (start <= end && end <= last).then_some((start, end))
-    });
-    let extra = loop_points.map_or(0, |_| len % 2 + SMPL_BYTES);
-    let mut out = Vec::with_capacity(44 + len + extra);
-    out.extend_from_slice(&header(rate, channels, bits, len as u32, extra as u32));
-    out.extend_from_slice(&data[..len]);
-    if let Some((start, end)) = loop_points {
-        // RIFF word-aligns the next chunk without including the pad byte in data's size.
-        out.resize(44 + len + len % 2, 0);
-        out.extend_from_slice(&sampler(rate, start, end));
-    }
+/// Reserve the maximum extraction cost before accepting an owned RIFF export.
+pub(super) fn charge(
+    fmt: usize,
+    data: usize,
+    fact: bool,
+    loops: Option<u32>,
+    budget: &mut Budget,
+) -> Result<()> {
+    let overhead = 28 + usize::from(fact) * 12 + usize::from(loops.is_some()) * SMPL_BYTES;
+    let total = fmt
+        .checked_add(data)
+        .and_then(|n| n.checked_add(overhead + (fmt % 2) + (data % 2)))
+        .filter(|&n| n <= MAX_WAV_BYTES)
+        .ok_or_else(|| malformed("vsnd", "RIFF exceeds extraction limit"))?;
+    budget.charge(total)
+}
+
+pub(super) fn pcm_format(rate: u32, channels: u16, bits: u16) -> [u8; 16] {
+    let block = channels * bits / 8;
+    let mut out = [0; 16];
+    out[..2].copy_from_slice(&1u16.to_le_bytes());
+    out[2..4].copy_from_slice(&channels.to_le_bytes());
+    out[4..8].copy_from_slice(&rate.to_le_bytes());
+    out[8..12].copy_from_slice(&(rate * u32::from(block)).to_le_bytes());
+    out[12..14].copy_from_slice(&block.to_le_bytes());
+    out[14..].copy_from_slice(&bits.to_le_bytes());
     out
 }
 
-/// The 44 bytes that precede PCM samples in a canonical WAV file.
-fn header(rate: u32, channels: u16, bits: u16, data_len: u32, extra: u32) -> [u8; 44] {
-    let block = channels * bits / 8;
-    let mut out = [0u8; 44];
-    let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
-    put(0, b"RIFF");
-    put(4, &(36 + data_len + extra).to_le_bytes());
-    put(8, b"WAVEfmt ");
-    put(16, &16u32.to_le_bytes());
-    put(20, &1u16.to_le_bytes()); // PCM
-    put(22, &channels.to_le_bytes());
-    put(24, &rate.to_le_bytes());
-    put(28, &(rate * u32::from(block)).to_le_bytes());
-    put(32, &block.to_le_bytes());
-    put(34, &bits.to_le_bytes());
-    put(36, b"data");
-    put(40, &data_len.to_le_bytes());
+pub(super) fn validate_adpcm(
+    header: &[u8],
+    rate: u32,
+    channels: u16,
+    size: usize,
+    frames: u64,
+) -> Result<()> {
+    let mut c = Cursor::new(header, "VSND ADPCM");
+    if c.u16()? != 2 || !(1..=2).contains(&channels) || c.u16()? != channels || c.u32()? != rate {
+        return Err(malformed("vsnd", "ADPCM format, channels or rate"));
+    }
+    c.u32()?; // Average bytes per second.
+    let block = usize::from(c.u16()?);
+    let bits = c.u16()?;
+    let extra = usize::from(c.u16()?);
+    if bits != 4 || extra != c.remaining() {
+        return Err(malformed("vsnd", "ADPCM WAVEFORMATEX size or bit depth"));
+    }
+    let per_block = usize::from(c.u16()?);
+    let coefficients = usize::from(c.u16()?);
+    if !(1..=256).contains(&coefficients) || c.remaining() != coefficients * 4 {
+        return Err(malformed("vsnd", "ADPCM coefficient table"));
+    }
+    let channels = usize::from(channels);
+    let block_samples = |length: usize| {
+        length
+            .checked_sub(channels * 7)
+            .map(|n| 2 + n * 2 / channels)
+    };
+    if block_samples(block) != Some(per_block) {
+        return Err(malformed(
+            "vsnd",
+            "ADPCM block alignment or samples per block",
+        ));
+    }
+    let tail = size % block;
+    let tail_frames = if tail == 0 {
+        0
+    } else {
+        block_samples(tail).ok_or_else(|| malformed("vsnd", "truncated ADPCM block"))?
+    };
+    if frames > (size / block) as u64 * per_block as u64 + tail_frames as u64 {
+        return Err(malformed("vsnd", "ADPCM sample count exceeds audio"));
+    }
+    Ok(())
+}
+
+pub(super) fn write(
+    format: &[u8],
+    data: &[u8],
+    fact: Option<u32>,
+    rate: u32,
+    loops: Option<(u32, u32)>,
+) -> Vec<u8> {
+    let fmt_pad = format.len() % 2;
+    // Legacy PCM exports omit padding after their final data chunk.
+    let data_pad = usize::from(loops.is_some() || fact.is_some()) * (data.len() % 2);
+    let size = 28
+        + format.len()
+        + fmt_pad
+        + data.len()
+        + data_pad
+        + usize::from(fact.is_some()) * 12
+        + usize::from(loops.is_some()) * SMPL_BYTES;
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((size - 8) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&(format.len() as u32).to_le_bytes());
+    out.extend_from_slice(format);
+    out.resize(out.len() + fmt_pad, 0);
+    if let Some(frames) = fact {
+        out.extend_from_slice(b"fact\x04\0\0\0");
+        out.extend_from_slice(&frames.to_le_bytes());
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    out.resize(out.len() + data_pad, 0);
+    if let Some((start, end)) = loops {
+        out.extend_from_slice(&sampler(rate, start, end));
+    }
     out
 }
 
@@ -67,4 +136,34 @@ fn sampler(rate: u32, start: u32, end: u32) -> [u8; SMPL_BYTES] {
     put(56, end);
     out[..4].copy_from_slice(b"smpl");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adpcm_validates_block_sizes_and_coefficients_before_wav_export() {
+        // Mono block with one predictor coefficient pair, two initial samples and two nibbles.
+        let mut header = vec![2, 0, 1, 0];
+        header.extend_from_slice(&8000u32.to_le_bytes());
+        header.extend_from_slice(&16000u32.to_le_bytes());
+        header.extend(
+            [8u16, 4, 8, 4, 1, 256, 0]
+                .into_iter()
+                .flat_map(u16::to_le_bytes),
+        );
+        validate_adpcm(&header, 8000, 1, 8, 4).unwrap();
+        let wave = write(&header, &[0; 8], Some(4), 8000, None);
+        assert!(wave.windows(12).any(|s| s == b"fact\x04\0\0\0\x04\0\0\0"));
+        for end in 0..header.len() {
+            assert!(validate_adpcm(&header[..end], 8000, 1, 8, 4).is_err());
+        }
+        assert!(validate_adpcm(&header, 8000, 1, 6, 4).is_err());
+        assert!(validate_adpcm(&header, 8000, 1, 8, 5).is_err());
+        assert!(validate_adpcm(&header, 8000, 2, 8, 4).is_err());
+        header[20] = 0;
+        assert!(validate_adpcm(&header, 8000, 1, 8, 4).is_err());
+        assert!(charge(header.len(), usize::MAX, true, None, &mut Budget::default()).is_err());
+    }
 }

@@ -21,12 +21,12 @@ pub struct SoundEventGraph {
 impl SoundEventGraph {
     /// Reads and adds a compiled `vsndevts_c` resource to this graph.
     pub fn read_events(&mut self, resource: &Resource, budget: &mut Budget) -> Result<()> {
-        self.add_events(read_data(resource, "vsndevts", budget)?, budget)
+        self.add_events(super::legacy::event_data(resource, budget)?, budget)
     }
 
     /// Reads and adds a compiled `vsndstck_c` resource to this graph.
     pub fn read_stacks(&mut self, resource: &Resource, budget: &mut Budget) -> Result<()> {
-        self.add_stacks(read_data(resource, "vsndstck", budget)?, budget)
+        self.add_stacks(super::legacy::stack_data(resource, budget)?, budget)
     }
 
     /// Adds a decoded event dictionary. Later definitions of the same name win.
@@ -124,13 +124,6 @@ impl SoundEventGraph {
         }
         None
     }
-}
-
-fn read_data(resource: &Resource, format: &'static str, budget: &mut Budget) -> Result<Value> {
-    let document = resource
-        .kv3_in(b"DATA", budget)
-        .ok_or_else(|| malformed(format, "no KV3 DATA block"))??;
-    Ok(document.root)
 }
 
 type Definition<'a> = (&'a str, &'a Value);
