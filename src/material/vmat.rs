@@ -84,12 +84,15 @@ impl Material {
             path: path.to_owned(),
             name: file.trim_end_matches(".vmat").to_owned(),
             shader: shader.unwrap_or_default().to_owned(),
-            ints: dictionary(params(data, "m_intParams", "m_nValue"), Value::as_i64),
+            ints: dictionary(
+                param_entries(data, "m_intParams", "m_nValue"),
+                Value::as_i64,
+            ),
             floats: dictionary(
-                params(data, "m_floatParams", "m_flValue"),
+                param_entries(data, "m_floatParams", "m_flValue"),
                 Value::as_f32_unfiltered,
             ),
-            vectors: dictionary(params(data, "m_vectorParams", "m_value"), |v| {
+            vectors: dictionary(param_entries(data, "m_vectorParams", "m_value"), |v| {
                 let items = v.as_array()?;
                 Some(std::array::from_fn(|i| {
                     items
@@ -98,7 +101,7 @@ impl Material {
                         .unwrap_or(0.0)
                 }))
             }),
-            textures: dictionary(params(data, "m_textureParams", "m_pValue"), |v| {
+            textures: dictionary(param_entries(data, "m_textureParams", "m_pValue"), |v| {
                 v.as_str().map(str::to_owned)
             }),
             extras: extras(path, data),
@@ -155,8 +158,8 @@ fn find<'a, T>(list: &'a [(String, T)], key: &str) -> Option<&'a T> {
 }
 
 /// `(name, value)` pairs, each name once: at its first place, with its last value.
-fn dictionary<T>(
-    pairs: Vec<(String, &Value)>,
+fn dictionary<'a, T>(
+    pairs: impl Iterator<Item = (&'a str, &'a Value)>,
     convert: impl Fn(&Value) -> Option<T>,
 ) -> Vec<(String, T)> {
     let mut out: Vec<(String, T)> = Vec::new();
@@ -164,19 +167,12 @@ fn dictionary<T>(
         let Some(value) = convert(value) else {
             continue;
         };
-        match out.iter_mut().find(|(k, _)| *k == key) {
+        match out.iter_mut().find(|(k, _)| k == key) {
             Some(slot) => slot.1 = value,
-            None => out.push((key, value)),
+            None => out.push((key.to_owned(), value)),
         }
     }
     out
-}
-
-/// `(name, value)` pairs of one of the material's parameter lists, in file order.
-fn params<'a>(data: &'a Value, list: &str, value: &str) -> Vec<(String, &'a Value)> {
-    param_entries(data, list, value)
-        .map(|(key, value)| (key.to_owned(), value))
-        .collect()
 }
 
 pub(super) fn param_entries<'a>(
@@ -192,8 +188,8 @@ pub(super) fn param_entries<'a>(
 fn extras(path: &str, data: &Value) -> Json {
     let list = |name: &str, value: &str, convert: fn(&Value) -> Json| -> Json {
         let mut map = Map::new();
-        for (key, v) in params(data, name, value) {
-            map.insert(key, convert(v));
+        for (key, v) in param_entries(data, name, value) {
+            map.insert(key.to_owned(), convert(v));
         }
         Json::Object(map)
     };

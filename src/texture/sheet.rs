@@ -173,14 +173,14 @@ fn sequence(
     left: &mut Remaining,
     budget: &mut Budget,
 ) -> Result<VTexSequence> {
-    let mut seq = cursor(data, at)?;
+    let mut seq = Cursor::at(data, at, WHAT)?;
     let id = seq.u32()?;
     let flags = seq.array::<4>()?;
-    let frames_at = relative(at + 8, seq.i32()?)?;
+    let frames_at = seq.rel_offset32()?;
     let count = seq.u32()? as usize;
-    let total_time = float(&mut seq)?;
+    let total_time = seq.finite_f32()?;
     let name = budget.copy(super::offset_string(data, at + 20, seq.i32()?, WHAT)?)?;
-    let params_at = relative(at + 24, seq.i32()?)?;
+    let params_at = seq.rel_offset32()?;
     let param_count = seq.u32()? as usize;
     if param_count > MAX_PARAMETERS {
         return Err(malformed(
@@ -197,10 +197,10 @@ fn sequence(
     let mut float_parameters = Vec::with_capacity(param_count);
     for index in 0..param_count {
         let field = params_at + index * 8;
-        let mut param = cursor(data, field)?;
+        let mut param = Cursor::at(data, field, WHAT)?;
         float_parameters.push((
             budget.copy(super::offset_string(data, field, param.i32()?, WHAT)?)?,
-            float(&mut param)?,
+            param.finite_f32()?,
         ));
     }
     left.frames = left
@@ -246,11 +246,11 @@ fn frame(
     images_left: &mut usize,
     budget: &mut Budget,
 ) -> Result<VTexFrame> {
-    let mut frame = cursor(data, at)?;
-    let display_time = float(&mut frame)?;
-    let images_at = relative(at + 4, frame.i32()?)?;
+    let mut frame = Cursor::at(data, at, WHAT)?;
+    let display_time = frame.finite_f32()?;
+    let images_at = frame.rel_offset32()?;
     let count = frame.u32()? as usize;
-    let mut image = cursor(data, images_at)?;
+    let mut image = Cursor::at(data, images_at, WHAT)?;
     if count == 0 || count > image.remaining() / 32 {
         return Err(malformed(WHAT, format!("{count} images in a frame")));
     }
@@ -262,7 +262,7 @@ fn frame(
     for _ in 0..count {
         let mut rects = [[0.0; 4]; 2];
         for value in rects.iter_mut().flatten() {
-            *value = float(&mut image)?;
+            *value = image.finite_f32()?;
         }
         images.push(FrameImage {
             cropped: rects[0],
@@ -273,26 +273,4 @@ fn frame(
         display_time,
         images,
     })
-}
-
-fn float(cursor: &mut Cursor<'_>) -> Result<f32> {
-    let value = f32::from_bits(cursor.u32()?);
-    if !value.is_finite() {
-        return Err(malformed(WHAT, "a value is not a number"));
-    }
-    Ok(value)
-}
-
-/// A reader of `data` from `pos`.
-fn cursor(data: &[u8], pos: usize) -> Result<Cursor<'_>> {
-    data.get(pos..)
-        .map(|rest| Cursor::new(rest, WHAT))
-        .ok_or_else(|| malformed(WHAT, format!("offset {pos} runs past the end")))
-}
-
-/// The position `delta` bytes from the field at `field`.
-fn relative(field: usize, delta: i32) -> Result<usize> {
-    field
-        .checked_add_signed(delta as isize)
-        .ok_or_else(|| malformed(WHAT, "offset overflows"))
 }

@@ -315,21 +315,6 @@ fn tie_orm(
         })
     };
 
-    if let &[(path, channels)] = entries.as_slice() {
-        let [occlusion, roughness, metallic] = channels;
-        let image = bind_image(path, channels);
-        if occlusion.is_some() {
-            out.occlusion_texture = Some(image);
-        }
-        if roughness.is_some() || metallic.is_some() {
-            out.metallic_roughness_texture = Some(image);
-        }
-        if metallic.is_some() {
-            out.metallic = 1.0;
-        }
-        return Ok(());
-    }
-
     let occ_idx = entries.iter().position(|(_, ch)| ch[0].is_some());
     let mr_idx = entries
         .iter()

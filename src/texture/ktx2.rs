@@ -2,6 +2,7 @@
 //! uncompressed in the container (no supercompression).
 
 use super::format::PixelFormat;
+use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
 
 const WHAT: &str = "ktx2";
@@ -190,21 +191,29 @@ fn descriptor(
     primaries: u32,
 ) -> Vec<u8> {
     let size = 24 + 16 * layout.samples.len() as u32;
-    let mut out = Vec::new();
-    let mut word = |v: u32| out.extend_from_slice(&v.to_le_bytes());
-    word(4 + size);
-    word(0); // vendor Khronos, type basic
-    word(2 | size << 16); // descriptor version 2 (KTX2's), block size
     let transfer = if srgb { 2 } else { 1 };
-    word(layout.model | primaries << 8 | transfer << 16);
-    word((bw - 1) | (bh - 1) << 8);
-    word(bytes as u32);
-    word(0);
+    let mut out = Vec::with_capacity(4 + size as usize);
+    let mut push = |words: &[u32]| {
+        for v in words {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    push(&[
+        4 + size,
+        0,              // vendor Khronos, type basic
+        2 | size << 16, // descriptor version 2 (KTX2's), block size
+        layout.model | primaries << 8 | transfer << 16,
+        (bw - 1) | (bh - 1) << 8,
+        bytes as u32,
+        0,
+    ]);
     for s in &layout.samples {
-        word(s.offset | (s.bits - 1) << 16 | (s.channel | s.qualifiers << 4) << 24);
-        word(0); // sample position
-        word(s.lower);
-        word(s.upper);
+        push(&[
+            s.offset | (s.bits - 1) << 16 | (s.channel | s.qualifiers << 4) << 24,
+            0, // sample position
+            s.lower,
+            s.upper,
+        ]);
     }
     out
 }
@@ -286,22 +295,24 @@ fn write_levels(
     }
     let mut out = Vec::with_capacity(at);
     out.extend_from_slice(&IDENTIFIER);
-    let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-    word(&mut out, vk_format);
-    word(&mut out, type_size);
-    word(&mut out, width);
-    word(&mut out, height);
-    word(&mut out, 0); // depth
-    word(&mut out, 0); // layers
-    word(&mut out, 1); // faces
-    word(&mut out, levels as u32);
-    word(&mut out, 0); // no supercompression
-    word(&mut out, dfd_at as u32);
-    word(&mut out, dfd.len() as u32);
-    word(&mut out, 0); // no key/value data
-    word(&mut out, 0);
-    out.extend_from_slice(&0u64.to_le_bytes()); // no global data
-    out.extend_from_slice(&0u64.to_le_bytes());
+    for v in [
+        vk_format,
+        type_size,
+        width,
+        height,
+        0, // depth
+        0, // layers
+        1, // faces
+        levels as u32,
+        0, // no supercompression
+        dfd_at as u32,
+        dfd.len() as u32,
+        0, // no key/value data
+        0,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&[0; 16]); // no global data
     debug_assert_eq!(out.len(), HEADER);
     for (offset, mip) in offsets.iter().zip(mips) {
         for v in [*offset, mip.len(), mip.len()] {
@@ -321,23 +332,15 @@ fn write_levels(
 /// one channel, BC5 to its two, with plain R8, RG8 and RGBA8 retained), sRGB where the file is. Any
 /// other file is an error.
 pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
-    let word = |at: usize| {
-        bytes
-            .get(at..at + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .ok_or_else(|| malformed(WHAT, "cut short"))
-    };
-    let long = |at: usize| {
-        bytes
-            .get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
-            .and_then(|v| usize::try_from(v).ok())
-            .ok_or_else(|| malformed(WHAT, "cut short"))
-    };
     if !bytes.starts_with(&IDENTIFIER) {
         return Err(malformed(WHAT, "not a KTX2 file"));
     }
-    let (vk, width, height, levels) = (word(12)?, word(20)?, word(24)?, word(40)? as usize);
+    let mut head = Cursor::at(bytes, 12, WHAT)?;
+    let vk = head.u32()?;
+    head.u32()?; // typeSize
+    let (width, height) = (head.u32()?, head.u32()?);
+    head.take(12)?; // depth, layers, faces
+    let levels = head.u32()? as usize;
     let (format, srgb) = format_of(vk).ok_or_else(|| malformed(WHAT, format!("format {vk}")))?;
     let plain = match format {
         PixelFormat::Bc4 | PixelFormat::R8 => PixelFormat::R8,
@@ -356,10 +359,12 @@ pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
     if decoded > MAX_DECODED {
         return Err(malformed(WHAT, format!("decodes to {decoded} bytes")));
     }
+    let mut table = Cursor::at(bytes, HEADER, WHAT)?;
     let mut mips = Vec::with_capacity(levels.max(1));
     for level in 0..levels.max(1) {
-        let at = HEADER + 24 * level;
-        let (offset, length) = (long(at)?, long(at + 8)?);
+        let offset = usize::try_from(table.u64()?).map_err(|_| malformed(WHAT, "cut short"))?;
+        let length = usize::try_from(table.u64()?).map_err(|_| malformed(WHAT, "cut short"))?;
+        table.u64()?; // uncompressedByteLength
         let data = offset
             .checked_add(length)
             .and_then(|end| bytes.get(offset..end))

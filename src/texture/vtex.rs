@@ -829,7 +829,7 @@ fn radiance_coefficients(
     let mut c = Cursor::new(data, WHAT);
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
-        let value = f32::from_bits(c.u32()?);
+        let value = c.f32()?;
         if !value.is_finite() {
             if strict {
                 return Err(malformed(WHAT, "non-finite cubemap radiance coefficient"));

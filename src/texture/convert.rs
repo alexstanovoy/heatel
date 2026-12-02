@@ -146,8 +146,7 @@ impl Processors {
             }
             return Ok(());
         }
-        let mut c = Cursor::new(data, "vtex edit info");
-        c.take(24)?; // Fourth REDI table: special dependencies.
+        let mut c = Cursor::at(data, 24, "vtex edit info")?; // Fourth REDI table: special dependencies.
         let start = c.offset32()?;
         let count = c.u32()? as usize;
         if count == 0 {
@@ -157,8 +156,7 @@ impl Processors {
             return Err(malformed("vtex", "invalid special dependency table"));
         }
         budget.charge(count * 16)?;
-        let mut c = Cursor::new(data, "vtex edit info");
-        c.take(start)?;
+        let mut c = Cursor::at(data, start, "vtex edit info")?;
         for _ in 0..count {
             let name = super::offset_string(data, c.pos(), c.i32()?, "vtex edit info")?;
             let compiler = super::offset_string(data, c.pos(), c.i32()?, "vtex edit info")?;

@@ -146,10 +146,10 @@ impl WaterLook {
             finite_float(material, key, default, "water look", label)
         };
         let v3 = |key: &str, default: [f32; 3], label: &str| {
-            finite_vec3(material, key, default, "water look", label)
+            finite_vec(material, key, default, "water look", label)
         };
         let v2 = |key: &str, default: [f32; 2], label: &str| {
-            finite_vec2(material, key, default, "water look", label)
+            finite_vec(material, key, default, "water look", label)
         };
         Ok(Some(Self {
             normal_uv_scale: f("g_flNormalUvScale", 500.0, "normal uv scale")?,
@@ -254,25 +254,14 @@ impl GroundLayerLook {
             rotation: 0.0,
         }; 4];
         for (i, slot) in layers.iter_mut().enumerate() {
-            let tint_a = finite_vec3(
-                material,
-                &format!("g_vColorTint{i}"),
-                [1.0; 3],
-                "ground layer",
-                &format!("layer {i} primary tint"),
-            )?;
-            let tint_b = finite_vec3(
-                material,
-                &format!("g_vColorTintB{i}"),
-                [1.0; 3],
-                "ground layer",
-                &format!("layer {i} secondary tint"),
-            )?;
-            let scale = finite_float(
-                material,
+            let v3 =
+                |key: &str, label: &str| finite_vec(material, key, [1.0; 3], "ground layer", label);
+            let f = |key: &str, default: f32, label: &str| {
+                finite_float(material, key, default, "ground layer", label)
+            };
+            let scale = f(
                 &format!("g_flTexCoordScale{i}"),
                 1.0,
-                "ground layer",
                 &format!("layer {i} scale"),
             )?;
             if scale <= 0.0 {
@@ -281,18 +270,21 @@ impl GroundLayerLook {
                     format!("layer {i} scale must be positive"),
                 ));
             }
-            let rotation = finite_float(
-                material,
-                &format!("g_flTexCoordRotate{i}"),
-                0.0,
-                "ground layer",
-                &format!("layer {i} rotation"),
-            )?;
             *slot = Self {
-                tint_a,
-                tint_b,
+                tint_a: v3(
+                    &format!("g_vColorTint{i}"),
+                    &format!("layer {i} primary tint"),
+                )?,
+                tint_b: v3(
+                    &format!("g_vColorTintB{i}"),
+                    &format!("layer {i} secondary tint"),
+                )?,
                 scale,
-                rotation,
+                rotation: f(
+                    &format!("g_flTexCoordRotate{i}"),
+                    0.0,
+                    &format!("layer {i} rotation"),
+                )?,
             };
         }
         Ok(Some(layers))
@@ -325,7 +317,7 @@ impl FigureLook {
             finite_float(material, key, default, "figure look", label)
         };
         let v3 = |key: &str, default: [f32; 3], label: &str| {
-            finite_vec3(material, key, default, "figure look", label)
+            finite_vec(material, key, default, "figure look", label)
         };
         Ok(Some(Self {
             rim_scale: f("g_flRimLightScale", 1.0, "rim scale")?,
@@ -422,31 +414,15 @@ fn finite_float(
     }
 }
 
-fn finite_vec2(
+fn finite_vec<const N: usize>(
     material: &Material,
     key: &str,
-    default: [f32; 2],
+    default: [f32; N],
     what: &'static str,
     label: &str,
-) -> Result<[f32; 2]> {
+) -> Result<[f32; N]> {
     match material.vector(key) {
-        Some(v) if v[0].is_finite() && v[1].is_finite() => Ok([v[0], v[1]]),
-        Some(_) => Err(malformed(what, format!("non-finite {label}"))),
-        None => Ok(default),
-    }
-}
-
-fn finite_vec3(
-    material: &Material,
-    key: &str,
-    default: [f32; 3],
-    what: &'static str,
-    label: &str,
-) -> Result<[f32; 3]> {
-    match material.vector(key) {
-        Some(v) if v[0].is_finite() && v[1].is_finite() && v[2].is_finite() => {
-            Ok([v[0], v[1], v[2]])
-        }
+        Some(v) if v[..N].iter().all(|c| c.is_finite()) => Ok(std::array::from_fn(|i| v[i])),
         Some(_) => Err(malformed(what, format!("non-finite {label}"))),
         None => Ok(default),
     }
