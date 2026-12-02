@@ -74,12 +74,19 @@ pub(crate) struct OrderedTokens<'a> {
     at: usize,
 }
 
+pub(crate) enum OrderedToken<'a> {
+    Text(&'a str),
+    Open,
+    Close,
+    Conditional(&'a str),
+}
+
 impl<'a> OrderedTokens<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
         Self { text, at: 0 }
     }
 
-    pub(crate) fn next_token(&mut self, expecting_key: bool) -> Result<Option<Token<'a>>> {
+    pub(crate) fn next_token(&mut self, expecting_key: bool) -> Result<Option<OrderedToken<'a>>> {
         let bytes = self.text.as_bytes();
         while self.at < bytes.len() {
             let i = self.at;
@@ -96,11 +103,11 @@ impl<'a> OrderedTokens<'a> {
                 },
                 b'{' => {
                     self.at += 1;
-                    return Ok(Some(Token::Open));
+                    return Ok(Some(OrderedToken::Open));
                 }
                 b'}' => {
                     self.at += 1;
-                    return Ok(Some(Token::Close));
+                    return Ok(Some(OrderedToken::Close));
                 }
                 b'"' => {
                     let end = if expecting_key {
@@ -110,7 +117,7 @@ impl<'a> OrderedTokens<'a> {
                     }
                     .map_err(|_| malformed("keyvalues", "unterminated string"))?;
                     self.at = end + 1;
-                    return Ok(Some(Token::Text(&self.text[i + 1..end])));
+                    return Ok(Some(OrderedToken::Text(&self.text[i + 1..end])));
                 }
                 _ => {
                     let start = i;
@@ -123,7 +130,16 @@ impl<'a> OrderedTokens<'a> {
                             _ => self.at += 1,
                         }
                     }
-                    return Ok(Some(Token::Text(&self.text[start..self.at])));
+                    let word = &self.text[start..self.at];
+                    let conditional = word
+                        .strip_prefix('[')
+                        .and_then(|word| word.strip_suffix(']'))
+                        .is_some_and(|word| word.starts_with('$') || word.starts_with("!$"));
+                    return Ok(Some(if conditional {
+                        OrderedToken::Conditional(word)
+                    } else {
+                        OrderedToken::Text(word)
+                    }));
                 }
             }
         }

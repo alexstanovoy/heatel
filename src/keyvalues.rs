@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
-use crate::kv1::{OrderedTokens, quoted_end};
+use crate::kv1::{OrderedToken, OrderedTokens, quoted_end};
 pub use crate::kv1::{Token, Tokens};
 
 /// Deepest nesting of a script's blocks.
@@ -58,6 +58,7 @@ pub enum Kv {
 pub struct Block {
     items: Vec<(String, Kv)>,
     first: HashMap<String, usize>,
+    conditions: Vec<(usize, String)>,
 }
 
 impl Block {
@@ -78,6 +79,21 @@ impl Block {
     fn push(&mut self, key: String, value: Kv) {
         self.first.entry(key.clone()).or_insert(self.items.len());
         self.items.push((key, value));
+    }
+
+    fn add_condition(&mut self, text: &str, budget: &mut Budget) -> Result<()> {
+        let index = self
+            .items
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| malformed("keyvalues", "a conditional without an associated key"))?;
+        if self.conditions.len() == self.conditions.capacity() {
+            let growth = self.conditions.len().max(4);
+            budget.slots::<(usize, String)>(growth)?;
+            self.conditions.reserve_exact(growth);
+        }
+        self.conditions.push((index, budget.copy(text)?));
+        Ok(())
     }
 }
 
@@ -105,6 +121,19 @@ impl Kv {
             Self::Text(_) => None,
         }
     }
+
+    /// The authored conditions on the item at `index` in [`Self::block`] order.
+    pub fn conditions(&self, index: usize) -> impl Iterator<Item = &str> {
+        let conditions = match self {
+            Self::Block(block) => block.conditions.as_slice(),
+            Self::Text(_) => &[],
+        };
+        let start = conditions.partition_point(|&(item, _)| item < index);
+        conditions[start..]
+            .iter()
+            .take_while(move |&(item, _)| *item == index)
+            .map(|(_, condition)| condition.as_str())
+    }
 }
 
 /// The tokens of `text`, read as they are asked for.
@@ -117,7 +146,8 @@ pub fn tokens(text: &str) -> Tokens<'_> {
 /// Unlike [`parse_kv`], this retains unquoted keys and block names (such as Valve's
 /// `soundscapes_manifest` root), preserves every repeated sibling sub-block (`playlooping`,
 /// `playrandom`, `rndwave`) and repeated string key in file order without merging, keeps
-/// anonymous `{ ... }` blocks under an empty key `""`, and rejects unbalanced braces,
+/// anonymous `{ ... }` blocks under an empty key `""`, retains platform conditions for the
+/// caller to evaluate, and rejects unbalanced braces,
 /// unterminated strings, files larger than 64 MiB, nesting deeper than 64, or more than
 /// [`MAX_ORDERED_NODES`] tokens.
 pub fn parse_ordered(text: &str) -> Result<Kv> {
@@ -133,8 +163,9 @@ pub fn parse_ordered_in(text: &str, budget: &mut Budget) -> Result<Kv> {
     if text.len() > MAX_ORDERED_FILE {
         return Err(malformed("keyvalues", format!("{} bytes", text.len())));
     }
-    let mut stack: Vec<(String, Block)> = vec![(String::new(), Block::default())];
+    let mut stack = vec![(String::new(), Block::default(), None)];
     let mut key: Option<String> = None;
+    let mut condition = None;
     let mut lexer = OrderedTokens::new(text);
     let mut count = 0usize;
     while let Some(token) = lexer.next_token(key.is_none())? {
@@ -146,24 +177,37 @@ pub fn parse_ordered_in(text: &str, budget: &mut Budget) -> Result<Kv> {
             ));
         }
         match token {
-            Token::Open => {
+            OrderedToken::Open => {
                 if stack.len() > MAX_DEPTH {
                     return Err(malformed("keyvalues", "blocks nested too deep"));
                 }
                 let block_key = key.take().unwrap_or_default();
-                stack.push((block_key, Block::default()));
+                stack.push((block_key, Block::default(), condition.take()));
             }
-            Token::Close => {
+            OrderedToken::Close => {
                 if stack.len() < 2 {
                     return Err(malformed("keyvalues", "unexpected closing brace"));
                 }
                 key = None;
-                let (block_key, block) = stack.pop().expect("more than the root");
+                condition = None;
+                let (block_key, block, prefix) = stack.pop().expect("more than the root");
                 let parent = &mut stack.last_mut().expect("the root stays").1;
                 budget.charge(push_cost(parent, block_key.len()))?;
                 parent.push(block_key, Kv::Block(block));
+                if let Some(text) = prefix {
+                    parent.add_condition(text, budget)?;
+                }
             }
-            Token::Text(s) => match key.take() {
+            OrderedToken::Conditional(text) if key.is_some() => {
+                if condition.replace(text).is_some() {
+                    return Err(malformed("keyvalues", "multiple conditions before a value"));
+                }
+            }
+            OrderedToken::Conditional(text) => {
+                let top = &mut stack.last_mut().expect("the root stays").1;
+                top.add_condition(text, budget)?;
+            }
+            OrderedToken::Text(s) => match key.take() {
                 None => {
                     budget.charge(s.len() + 16)?;
                     key = Some(s.to_owned());
@@ -172,6 +216,9 @@ pub fn parse_ordered_in(text: &str, budget: &mut Budget) -> Result<Kv> {
                     let top = &mut stack.last_mut().expect("the root stays").1;
                     budget.charge(push_cost(top, k.len()) + s.len() + 16)?;
                     top.push(k, Kv::Text(s.to_owned()));
+                    if let Some(text) = condition.take() {
+                        top.add_condition(text, budget)?;
+                    }
                 }
             },
         }
@@ -180,7 +227,7 @@ pub fn parse_ordered_in(text: &str, budget: &mut Budget) -> Result<Kv> {
         return Err(malformed("keyvalues", "unclosed block"));
     }
     Ok(Kv::Block(
-        stack.pop().map(|(_, block)| block).unwrap_or_default(),
+        stack.pop().map(|(_, block, _)| block).unwrap_or_default(),
     ))
 }
 
