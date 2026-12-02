@@ -279,24 +279,102 @@ fn pack_of(remap: &Remap, path: &str) -> Result<Option<Pack>> {
     }
 }
 
-/// Binds the glTF ORM channels that come from a single Source texture.
+/// Binds the glTF occlusion and metallic/roughness slots. When both come from the same Source
+/// texture they share one packed ORM image; when occlusion and metallic/roughness come from
+/// separate textures they bind their own glTF slots independently.
 fn tie_orm(
     out: &mut GltfMaterial,
     orm: &[(&str, Vec<Remap>)],
     images: &mut Images,
     texture_uri: &dyn Fn(&str) -> String,
 ) -> Result<()> {
-    let [(path, list)] = orm else {
-        let paths: Vec<_> = orm.iter().map(|(p, _)| *p).collect();
-        return Err(malformed(
-            "material",
-            format!("occlusion/roughness/metallic packing of {paths:?}"),
-        ));
+    let entries: Vec<(&str, [Option<u8>; 3])> = orm
+        .iter()
+        .map(|(path, list)| Ok((*path, orm_channels(path, list)?)))
+        .collect::<Result<_>>()?;
+
+    let mut bind_image = |path: &str, channels: [Option<u8>; 3]| {
+        let pack = if channels == [None, None, Some(2)] {
+            Pack::Orm
+        } else {
+            Pack::OrmChannels(channels)
+        };
+        images.get(format!("orm:{path}:{channels:?}"), || {
+            let uri = texture_uri(path);
+            let uri = if pack == Pack::Orm {
+                orm_uri(&uri)
+            } else {
+                orm_channels_uri(&uri, channels)
+            };
+            ExportedTexture {
+                vtex: path.to_owned(),
+                uri,
+                pack: Some(pack),
+                role: Role::Data,
+            }
+        })
     };
+
+    if let &[(path, channels)] = entries.as_slice() {
+        let [occlusion, roughness, metallic] = channels;
+        let image = bind_image(path, channels);
+        if occlusion.is_some() {
+            out.occlusion_texture = Some(image);
+        }
+        if roughness.is_some() || metallic.is_some() {
+            out.metallic_roughness_texture = Some(image);
+        }
+        if metallic.is_some() {
+            out.metallic = 1.0;
+        }
+        return Ok(());
+    }
+
+    let occ_idx = entries.iter().position(|(_, ch)| ch[0].is_some());
+    let mr_idx = entries
+        .iter()
+        .position(|(_, ch)| ch[1].is_some() && ch[2].is_some())
+        .or_else(|| {
+            entries
+                .iter()
+                .position(|(_, ch)| ch[1].is_some() || ch[2].is_some())
+        });
+
+    if let Some(i) = occ_idx
+        && mr_idx == Some(i)
+    {
+        let (path, channels) = entries[i];
+        let image = bind_image(path, channels);
+        out.occlusion_texture = Some(image);
+        out.metallic_roughness_texture = Some(image);
+        if channels[2].is_some() {
+            out.metallic = 1.0;
+        }
+        return Ok(());
+    }
+
+    if let Some(i) = occ_idx {
+        let (path, channels) = entries[i];
+        out.occlusion_texture = Some(bind_image(path, [channels[0], None, None]));
+    }
+    if let Some(i) = mr_idx {
+        let (path, channels) = entries[i];
+        out.metallic_roughness_texture = Some(bind_image(path, [None, channels[1], channels[2]]));
+        if channels[2].is_some() {
+            out.metallic = 1.0;
+        }
+    }
+    Ok(())
+}
+
+fn orm_channels(path: &str, list: &[Remap]) -> Result<[Option<u8>; 3]> {
     let mut channels = [None; 3];
     for remap in list {
         match (remap.slot, remap.from.0, remap.to.0) {
             (_, [from], [to @ 0..=2]) => channels[usize::from(*to)] = Some(*from),
+            (_, [0, 1, 2] | [0, 1, 2, 3], [to @ 0..=2]) => {
+                channels[usize::from(*to)] = Some(0);
+            }
             (Slot::Occlusion, [0, 1, 2, 3], [0, 1, 2, 3]) => channels[0] = Some(0),
             (Slot::MetallicRoughness, [0, 1, 2, 3], [0, 1, 2, 3]) => {
                 channels[1..].copy_from_slice(&[Some(1), Some(2)]);
@@ -309,36 +387,7 @@ fn tie_orm(
             }
         }
     }
-    let [occlusion, roughness, metallic] = channels;
-    let pack = if channels == [None, None, Some(2)] {
-        Pack::Orm
-    } else {
-        Pack::OrmChannels(channels)
-    };
-    let image = images.get(format!("orm:{path}:{channels:?}"), || {
-        let uri = texture_uri(path);
-        let uri = if pack == Pack::Orm {
-            orm_uri(&uri)
-        } else {
-            orm_channels_uri(&uri, channels)
-        };
-        ExportedTexture {
-            vtex: (*path).to_owned(),
-            uri,
-            pack: Some(pack),
-            role: Role::Data,
-        }
-    });
-    if occlusion.is_some() {
-        out.occlusion_texture = Some(image);
-    }
-    if roughness.is_some() || metallic.is_some() {
-        out.metallic_roughness_texture = Some(image);
-    }
-    if metallic.is_some() {
-        out.metallic = 1.0;
-    }
-    Ok(())
+    Ok(channels)
 }
 
 impl GltfMaterial {
@@ -562,5 +611,85 @@ mod tint_tests {
         );
         ground.floats.push(("g_flTexCoordScale0".into(), 0.0));
         assert!(ground.ground_layers().is_err());
+    }
+
+    #[test]
+    fn unlisted_shader_grayscale_ambient_occlusion_binds_occlusion_channel() {
+        let mut material =
+            Material::from_vmat("fx.vmat", &Value::Object(Object::default())).unwrap();
+        material.shader = "csgo_simple.vfx".into();
+        material
+            .textures
+            .push(("g_tAmbientOcclusion".into(), "fx_ao.vtex".into()));
+        let mut images = Images::default();
+        let gltf = convert(&material, [1.0; 4], &mut images, &str::to_owned).unwrap();
+        let idx = gltf.occlusion_texture.expect("occlusion texture");
+        assert!(gltf.metallic_roughness_texture.is_none());
+        assert_eq!(images.list[idx].vtex, "fx_ao.vtex");
+        assert_eq!(
+            images.list[idx].pack,
+            Some(Pack::OrmChannels([Some(0), None, None]))
+        );
+    }
+
+    #[test]
+    fn separate_ao_and_metalness_textures_bind_independent_gltf_slots() {
+        let mut material =
+            Material::from_vmat("diver.vmat", &Value::Object(Object::default())).unwrap();
+        material.shader = "csgo_character.vfx".into();
+        material.textures.extend([
+            ("g_tAmbientOcclusion".into(), "diver_ao.vtex".into()),
+            ("g_tMetalness".into(), "diver_metal.vtex".into()),
+        ]);
+        let mut images = Images::default();
+        let gltf = convert(&material, [1.0; 4], &mut images, &str::to_owned).unwrap();
+        let ao = gltf.occlusion_texture.expect("occlusion texture");
+        let mr = gltf
+            .metallic_roughness_texture
+            .expect("metallic roughness texture");
+        assert_ne!(ao, mr);
+        assert_eq!(images.list[ao].vtex, "diver_ao.vtex");
+        assert_eq!(images.list[mr].vtex, "diver_metal.vtex");
+        assert_eq!(gltf.metallic, 1.0);
+    }
+
+    #[test]
+    fn deadlock_pbr_normal_roughness_and_ao_bind_normal_roughness_and_occlusion() {
+        let mut material =
+            Material::from_vmat("glove.vmat", &Value::Object(Object::default())).unwrap();
+        material.shader = "pbr.vfx".into();
+        material.textures.extend([
+            ("g_tAmbientOcclusion".into(), "glove_ao.vtex".into()),
+            ("g_tNormalRoughness".into(), "glove_nr.vtex".into()),
+        ]);
+        let mut images = Images::default();
+        let gltf = convert(&material, [1.0; 4], &mut images, &str::to_owned).unwrap();
+        assert!(gltf.normal_texture.is_some());
+        let ao = gltf.occlusion_texture.expect("occlusion texture");
+        let mr = gltf.metallic_roughness_texture.expect("roughness texture");
+        assert_eq!(images.list[ao].vtex, "glove_ao.vtex");
+        assert_eq!(images.list[mr].vtex, "glove_nr.vtex");
+        assert_eq!(
+            images.list[mr].pack,
+            Some(Pack::OrmChannels([None, Some(3), None]))
+        );
+        assert_eq!(gltf.metallic, 0.0);
+    }
+
+    #[test]
+    fn multi_source_roughness_and_metalness_selects_primary_texture_without_aborting() {
+        let mut material =
+            Material::from_vmat("complex.vmat", &Value::Object(Object::default())).unwrap();
+        material.shader = "vr_complex.vfx".into();
+        material.textures.extend([
+            ("g_tAmbientOcclusion".into(), "ao.vtex".into()),
+            ("g_tNormal".into(), "normal.vtex".into()),
+            ("g_tMetalness".into(), "metal.vtex".into()),
+        ]);
+        let mut images = Images::default();
+        let gltf = convert(&material, [1.0; 4], &mut images, &str::to_owned).unwrap();
+        assert!(gltf.occlusion_texture.is_some());
+        assert!(gltf.metallic_roughness_texture.is_some());
+        assert!(gltf.normal_texture.is_some());
     }
 }

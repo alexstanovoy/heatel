@@ -288,6 +288,23 @@ const SHADERS: &[(&str, &[(&str, Inputs)])] = &[
             ("g_tAmbientOcclusion", &[(R, "TextureAmbientOcclusion")]),
         ],
     ),
+    (
+        "pbr",
+        &[
+            ("g_tColor", &[(RGB, "TextureColor"), (A, "")]),
+            (
+                "g_tNormal",
+                &[(RGB, "TextureNormal"), (A, "TextureRoughness")],
+            ),
+            (
+                "g_tNormalRoughness",
+                &[(RGB, "TextureNormal"), (A, "TextureRoughness")],
+            ),
+            ("g_tAmbientOcclusion", &[(R, "TextureAmbientOcclusion")]),
+            ("g_tMetalness", &[(R, "TextureMetalness")]),
+            ("g_tSelfIllumMask", &[(R, "TextureSelfIllumMask")]),
+        ],
+    ),
     ("sky", &[("g_tSkyTexture", &[(RGBA, "SkyTexture")])]),
 ];
 
@@ -390,7 +407,7 @@ fn feature_input(shader: &str, key: &str, material: &Material) -> Option<&'stati
         ("vr_simple", "g_tColor") if material.int("F_AMBIENT_OCCLUSION_TEXTURE") != 0 => {
             Some("TextureAmbientOcclusion")
         }
-        ("vr_complex", "g_tColor")
+        ("vr_complex" | "pbr", "g_tColor")
             if material.int("F_TRANSLUCENT") != 0 || material.int("F_ALPHA_TEST") != 0 =>
         {
             Some("TextureTranslucency")
