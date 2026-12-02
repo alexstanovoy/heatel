@@ -35,7 +35,7 @@ const MAX_VISITED_LUMPS: usize = MAX_ENTITY_LUMPS * 4;
 /// Longest entity lump path accepted by [`active_entity_lumps`].
 const MAX_LUMP_PATH: usize = 256;
 /// Most bytes the scene's retained state (or any single file read) may take.
-pub(super) const MAX_SCENE_BYTES: usize = 256 << 20;
+pub(super) const MAX_SCENE_BYTES: usize = 512 << 20;
 /// Most cumulative bytes read and decoded across an entire world export.
 pub(super) const MAX_WORLD_READ_BYTES: u64 = 8 << 30;
 

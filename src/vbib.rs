@@ -31,6 +31,7 @@ pub(crate) const R16G16_FLOAT: u32 = 34;
 pub(crate) const R16G16_UNORM: u32 = 35;
 pub(crate) const R16G16_SNORM: u32 = 37;
 pub(crate) const R16G16_SINT: u32 = 38;
+pub(crate) const R32_FLOAT: u32 = 41;
 pub(crate) const R32_UINT: u32 = 42;
 
 /// Components per vertex of an attribute stored as `format`, for the formats
@@ -40,6 +41,7 @@ pub(crate) fn components(format: u32) -> Option<usize> {
         R32G32B32A32_FLOAT | R16G16B16A16_FLOAT | R8G8B8A8_UNORM => Some(4),
         R32G32B32_FLOAT => Some(3),
         R32G32_FLOAT | R16G16_FLOAT | R16G16_UNORM | R16G16_SNORM => Some(2),
+        R32_FLOAT => Some(1),
         _ => None,
     }
 }
@@ -393,6 +395,7 @@ impl Buffer {
                 ]
             }),
             R8G8B8A8_UNORM => (4, |b| std::array::from_fn(|i| f32::from(b[i]) / 255.0)),
+            R32_FLOAT => (4, |b| [f32_at(b, 0), 0.0, 0.0, 0.0]),
             other => {
                 return Err(malformed(
                     "mesh buffer",
@@ -689,5 +692,29 @@ mod tests {
         );
         let parsed = field_from_kv3(&Value::Object(field), &mut Budget::new(1024)).unwrap();
         assert_eq!(parsed.semantic, "POSITION");
+    }
+
+    #[test]
+    fn r32_float_scalar_attribute_decodes_one_component() {
+        let field = Field {
+            semantic: "TEXCOORD".into(),
+            index: 2,
+            format: 41,
+            offset: 0,
+        };
+        let mut data = Vec::new();
+        data.extend_from_slice(&0.25f32.to_le_bytes());
+        data.extend_from_slice(&(-1.5f32).to_le_bytes());
+        let buffer = Buffer {
+            count: 2,
+            stride: 4,
+            fields: vec![field.clone()],
+            data,
+        };
+        assert_eq!(components(41), Some(1));
+        assert_eq!(
+            buffer.floats(&field).unwrap(),
+            vec![[0.25, 0.0, 0.0, 0.0], [-1.5, 0.0, 0.0, 0.0]]
+        );
     }
 }

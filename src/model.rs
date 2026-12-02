@@ -2,6 +2,7 @@
 
 mod rig;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub(crate) use rig::bone_indices;
@@ -9,18 +10,18 @@ pub use rig::{AttachmentInfluence, ModelRig, WeightedAttachment, default_wearabl
 
 use crate::budget::Budget;
 use crate::coords::{SCALE, bone_to_gltf, finite, rotate, unit_rotation, valid_bone_scale};
-use crate::error::{Result, malformed};
+use crate::error::{Error, Result, malformed};
 use crate::face::{MorphSet, Target};
 use crate::kv3::{self, Value};
 use crate::resource::Resource;
 use crate::source::Source;
 use crate::vbib::{self, Buffer};
-use crate::vertices::{InverseBind, Vertices, convert};
+use crate::vertices::{InverseBind, Vertices, convert, convert_streams};
 use crate::vpk::Vpk;
 
 /// Cumulative decode budget for model data, including source buffers, converted vertices and
-/// draw indices. Large Dota environment models need space for several such streams.
-const MAX_MODEL_BYTES: usize = 384 << 20;
+/// draw indices. Large multi-game environment models need space for several such streams.
+const MAX_MODEL_BYTES: usize = 512 << 20;
 /// Each draw owns a copy of its index range, even when many draws reference the same range.
 const MAX_DRAW_INDEX_BYTES: usize = 128 << 20;
 
@@ -187,7 +188,7 @@ impl Model {
         data: &Value,
         ctrl: &Value,
         names: Option<&[&str]>,
-        load_mesh: Option<&mut LoadMesh<'_>>,
+        mut load_mesh: Option<&mut LoadMesh<'_>>,
         budget: &mut Budget,
     ) -> Result<Self> {
         let mut draw_budget = Budget::with_limit("model draw indices", MAX_DRAW_INDEX_BYTES);
@@ -239,13 +240,18 @@ impl Model {
                 continue;
             }
             budget.slots::<Mesh>(1)?;
-            let (mesh, mesh_data) = read_embedded(
+            let (mut mesh, mesh_data) = read_embedded(
                 resource,
                 embedded,
                 remap.of(index),
                 budget,
                 &mut draw_budget,
             )?;
+            if mesh.morph.is_none()
+                && let Some(loader) = load_mesh.as_deref_mut()
+            {
+                mesh.morph = read_external_morph(&mesh_data, loader, budget)?;
+            }
             add_attachments(&mesh_data, &bones, &mut attachments, budget)?;
             meshes.push(mesh);
         }
@@ -589,14 +595,55 @@ fn read_embedded(
     let atlas = embedded
         .str_field("morph_texture")
         .filter(|atlas| !atlas.is_empty());
-    if let (Some(set), Some(atlas)) = (block(&["m_nMorphBlock", "morph_block"]), atlas) {
-        mesh.morph = Some(MorphSet::read_in(
-            &kv3::decode_in(resource.bytes(set)?, budget)?.root,
-            atlas,
-            budget,
-        )?);
+    if let Some(set) = block(&["m_nMorphBlock", "morph_block"]) {
+        let mrph = kv3::decode_in(resource.bytes(set)?, budget)?.root;
+        let atlas = atlas.or_else(|| {
+            mrph.str_field("m_pTextureAtlas")
+                .filter(|atlas| !atlas.is_empty())
+        });
+        if let Some(atlas) = atlas {
+            mesh.morph = Some(MorphSet::read_in(&mrph, atlas, budget)?);
+        }
     }
     Ok((mesh, data))
+}
+
+fn read_external_morph(
+    mesh_data: &Value,
+    load_mesh: &mut LoadMesh<'_>,
+    budget: &mut Budget,
+) -> Result<Option<MorphSet>> {
+    let Some(path) = mesh_data
+        .str_field("m_morphSet")
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(None);
+    };
+    let compiled;
+    let path = if path.ends_with("_c") {
+        path
+    } else {
+        budget.string_of(path.len().saturating_add(2))?;
+        compiled = format!("{path}_c");
+        &compiled
+    };
+    let bytes = match load_mesh(path, budget) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) | Err(Error::NotFound(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let resource = Resource::parse_in(&bytes, budget)?;
+    let Some(morph_data) = resource.data_in(budget) else {
+        return Ok(None);
+    };
+    let morph_data = morph_data?;
+    let Some(atlas) = morph_data
+        .str_field("m_pTextureAtlas")
+        .filter(|atlas| !atlas.is_empty())
+    else {
+        return Ok(None);
+    };
+    MorphSet::read_in(&morph_data, atlas, budget).map(Some)
 }
 
 fn embedded_name(embedded: &Value) -> &str {
@@ -659,7 +706,10 @@ fn read_referenced(
     }
     budget.slots::<Mesh>(1)?;
     let name = budget.copy(name)?;
-    let mesh = read_standalone(&resource, &data, name, joints, budget, draw_budget)?;
+    let mut mesh = read_standalone(&resource, &data, name, joints, budget, draw_budget)?;
+    if mesh.morph.is_none() {
+        mesh.morph = read_external_morph(&data, load_mesh, budget)?;
+    }
     Ok(Some((mesh, data)))
 }
 
@@ -673,11 +723,69 @@ fn build_mesh(
 ) -> Result<Mesh> {
     let skeleton = data.get("m_skeleton").unwrap_or(&Value::Null);
     let weight_count = skeleton.usize_field("m_nBoneWeightCount").unwrap_or(0);
-    budget.slots::<Vertices>(vertex_buffers.len())?;
-    let mut vertices = vertex_buffers
+    let active_joints = joints.filter(|_| weight_count > 0);
+    let calls: Vec<&Value> = data
+        .array("m_sceneObjects")
         .iter()
-        .map(|b| convert(b, joints.filter(|_| weight_count > 0), weight_count, budget))
-        .collect::<Result<Vec<_>>>()?;
+        .flat_map(|object| object.array("m_drawCalls").iter())
+        .collect();
+    let call_bindings: Vec<Vec<(usize, usize)>> = calls
+        .iter()
+        .map(|call| bound_vertex_buffers(call))
+        .collect();
+    let simple = call_bindings
+        .iter()
+        .all(|bindings| matches!(bindings.as_slice(), &[(_, 0)]))
+        && vertex_buffers
+            .iter()
+            .all(|buffer| buffer.count == 0 || buffer.field("POSITION", 0).is_some());
+
+    let (mut vertices, call_vertices): (Vec<Vertices>, Vec<usize>) = if simple {
+        budget.slots::<Vertices>(vertex_buffers.len())?;
+        let vertices = vertex_buffers
+            .iter()
+            .map(|b| convert(b, active_joints, weight_count, budget))
+            .collect::<Result<Vec<_>>>()?;
+        let indices = call_bindings.iter().map(|b| b[0].0).collect();
+        (vertices, indices)
+    } else if calls.is_empty() {
+        let positioned: Vec<&Buffer> = vertex_buffers
+            .iter()
+            .filter(|b| b.count == 0 || b.field("POSITION", 0).is_some())
+            .collect();
+        budget.slots::<Vertices>(positioned.len())?;
+        let vertices = positioned
+            .into_iter()
+            .map(|b| convert(b, active_joints, weight_count, budget))
+            .collect::<Result<Vec<_>>>()?;
+        (vertices, Vec::new())
+    } else {
+        let mut unique: Vec<&[(usize, usize)]> = Vec::new();
+        let mut mapped = Vec::with_capacity(call_bindings.len());
+        for bindings in &call_bindings {
+            let slot = match unique
+                .iter()
+                .position(|existing| *existing == bindings.as_slice())
+            {
+                Some(index) => index,
+                None => {
+                    let index = unique.len();
+                    unique.push(bindings.as_slice());
+                    index
+                }
+            };
+            mapped.push(slot);
+        }
+        budget.slots::<Vertices>(unique.len())?;
+        let mut vertices = Vec::with_capacity(unique.len());
+        for bindings in unique {
+            let resolved = resolve_bound_buffers(bindings, &vertex_buffers, budget)?;
+            let refs: Vec<&Buffer> = resolved.iter().map(Cow::as_ref).collect();
+            vertices.push(convert_streams(&refs, active_joints, weight_count, budget)?);
+        }
+        (vertices, mapped)
+    };
+
     if let Some(joints) = joints
         && vertices.iter().any(|buffer| buffer.skin.is_some())
         && let Some(binds) = mesh_inverse_binds(skeleton, joints, budget)?
@@ -694,17 +802,16 @@ fn build_mesh(
             b.indices()
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut primitives = Vec::new();
-    for object in data.array("m_sceneObjects") {
-        for call in object.array("m_drawCalls") {
-            primitives.push(draw_call(
-                call,
-                &index_lists,
-                &vertex_buffers,
-                budget,
-                draw_budget,
-            )?);
-        }
+    let mut primitives = Vec::with_capacity(calls.len());
+    for (call, vertex_slot) in calls.into_iter().zip(call_vertices) {
+        primitives.push(draw_call(
+            call,
+            vertex_slot,
+            &index_lists,
+            &vertices,
+            budget,
+            draw_budget,
+        )?);
     }
     Ok(Mesh {
         name,
@@ -713,6 +820,69 @@ fn build_mesh(
         morph: None,
         targets: Vec::new(),
     })
+}
+
+fn bound_vertex_buffers(call: &Value) -> Vec<(usize, usize)> {
+    let slot = call.get("m_vertexBuffers");
+    if let Some(array) = slot.and_then(Value::as_array)
+        && !array.is_empty()
+    {
+        return array
+            .iter()
+            .map(|entry| {
+                (
+                    entry.usize_field("m_hBuffer").unwrap_or(0),
+                    entry.usize_field("m_nBindOffsetBytes").unwrap_or(0),
+                )
+            })
+            .collect();
+    }
+    let handle = slot.and_then(|s| s.usize_field("m_hBuffer")).unwrap_or(0);
+    let offset = slot
+        .and_then(|s| s.usize_field("m_nBindOffsetBytes"))
+        .unwrap_or(0);
+    vec![(handle, offset)]
+}
+
+fn resolve_bound_buffers<'a>(
+    bindings: &[(usize, usize)],
+    vertex_buffers: &'a [Buffer],
+    budget: &mut Budget,
+) -> Result<Vec<Cow<'a, Buffer>>> {
+    let mut resolved = Vec::with_capacity(bindings.len());
+    for &(handle, bind_offset) in bindings {
+        let buffer = vertex_buffers
+            .get(handle)
+            .ok_or_else(|| malformed("draw call", format!("no vertex buffer {handle}")))?;
+        if bind_offset == 0 {
+            resolved.push(Cow::Borrowed(buffer));
+            continue;
+        }
+        if buffer.stride == 0 || !bind_offset.is_multiple_of(buffer.stride) {
+            return Err(malformed(
+                "draw call",
+                format!("vertex buffer {handle} misaligned bind offset {bind_offset}"),
+            ));
+        }
+        let first = bind_offset / buffer.stride;
+        if first > buffer.count {
+            return Err(malformed(
+                "draw call",
+                format!("vertex buffer {handle} bind offset past end"),
+            ));
+        }
+        let slice = buffer
+            .data
+            .get(bind_offset..)
+            .ok_or_else(|| malformed("draw call", format!("vertex buffer {handle} offset")))?;
+        resolved.push(Cow::Owned(Buffer {
+            count: buffer.count - first,
+            stride: buffer.stride,
+            fields: buffer.fields.clone(),
+            data: budget.bytes_of(slice)?,
+        }));
+    }
+    Ok(resolved)
 }
 
 fn mesh_inverse_binds(
@@ -803,8 +973,9 @@ fn buffers(
 /// vertex buffer, material and tint.
 fn draw_call(
     call: &Value,
+    vertices: usize,
     index_lists: &[Vec<u32>],
-    vertex_buffers: &[Buffer],
+    vertex_sets: &[Vertices],
     budget: &mut Budget,
     draw_budget: &mut Budget,
 ) -> Result<Primitive> {
@@ -830,11 +1001,10 @@ fn draw_call(
         field("m_nIndexCount")?,
         field("m_nBaseVertex")?,
     );
-    let vertices = handle("m_vertexBuffers");
-    let vertex_count = vertex_buffers
+    let vertex_count = vertex_sets
         .get(vertices)
         .ok_or_else(|| malformed("draw call", format!("no vertex buffer {vertices}")))?
-        .count;
+        .len();
     let all = index_lists
         .get(handle("m_indexBuffer"))
         .ok_or_else(|| malformed("draw call", "no index buffer"))?;
@@ -1022,5 +1192,348 @@ mod attachment_tests {
         ] {
             assert_eq!(bad.attachment_position("socket"), None);
         }
+    }
+
+    #[test]
+    fn split_vertex_streams_merge_draw_bound_buffers_into_one_vertex_set() {
+        use crate::kv3::Object;
+        use crate::vbib::{
+            Buffer, Field, R8G8B8A8_UINT, R8G8B8A8_UNORM, R32G32_FLOAT, R32G32B32_FLOAT,
+        };
+
+        let obj = |entries: Vec<(&str, Value)>| {
+            let mut map = Object::new();
+            for (k, v) in entries {
+                map.push(k.into(), v);
+            }
+            Value::Object(map)
+        };
+        let mut pos_data = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]] {
+            for c in p {
+                pos_data.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let vb0 = Buffer {
+            count: 3,
+            stride: 12,
+            fields: vec![Field {
+                semantic: "POSITION".into(),
+                index: 0,
+                format: R32G32B32_FLOAT,
+                offset: 0,
+            }],
+            data: pos_data,
+        };
+        let mut attr_data = Vec::new();
+        for i in 0..3u8 {
+            // NORMAL (12B) + TEXCOORD0 (8B) + BLENDINDICES (4B) + BLENDWEIGHT (4B) = 28B
+            for c in [0.0f32, 0.0, 1.0] {
+                attr_data.extend_from_slice(&c.to_le_bytes());
+            }
+            for c in [f32::from(i) * 0.5, 0.25f32] {
+                attr_data.extend_from_slice(&c.to_le_bytes());
+            }
+            attr_data.extend_from_slice(&[0, 0, 0, 0]);
+            attr_data.extend_from_slice(&[255, 0, 0, 0]);
+        }
+        let vb1 = Buffer {
+            count: 3,
+            stride: 28,
+            fields: vec![
+                Field {
+                    semantic: "NORMAL".into(),
+                    index: 0,
+                    format: R32G32B32_FLOAT,
+                    offset: 0,
+                },
+                Field {
+                    semantic: "TEXCOORD".into(),
+                    index: 0,
+                    format: R32G32_FLOAT,
+                    offset: 12,
+                },
+                Field {
+                    semantic: "BLENDINDICES".into(),
+                    index: 0,
+                    format: R8G8B8A8_UINT,
+                    offset: 20,
+                },
+                Field {
+                    semantic: "BLENDWEIGHT".into(),
+                    index: 0,
+                    format: R8G8B8A8_UNORM,
+                    offset: 24,
+                },
+            ],
+            data: attr_data,
+        };
+        let ib = Buffer {
+            count: 3,
+            stride: 2,
+            fields: Vec::new(),
+            data: [0u16, 1, 2]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        let data = obj(vec![
+            (
+                "m_skeleton",
+                obj(vec![("m_nBoneWeightCount", Value::Int(1))]),
+            ),
+            (
+                "m_sceneObjects",
+                Value::Array(vec![obj(vec![(
+                    "m_drawCalls",
+                    Value::Array(vec![obj(vec![
+                        (
+                            "m_vertexBuffers",
+                            Value::Array(vec![
+                                obj(vec![
+                                    ("m_hBuffer", Value::Int(0)),
+                                    ("m_nBindOffsetBytes", Value::Int(0)),
+                                ]),
+                                obj(vec![
+                                    ("m_hBuffer", Value::Int(1)),
+                                    ("m_nBindOffsetBytes", Value::Int(0)),
+                                ]),
+                            ]),
+                        ),
+                        ("m_indexBuffer", obj(vec![("m_hBuffer", Value::Int(0))])),
+                        ("m_nStartIndex", Value::Int(0)),
+                        ("m_nIndexCount", Value::Int(3)),
+                        ("m_nBaseVertex", Value::Int(0)),
+                        ("m_material", Value::String("test.vmat".into())),
+                    ])]),
+                )])]),
+            ),
+        ]);
+        let mesh = build_mesh(
+            &data,
+            "split".into(),
+            (vec![vb0, vb1], vec![ib]),
+            Some(&[Some(0)]),
+            &mut Budget::default(),
+            &mut Budget::default(),
+        )
+        .unwrap();
+        assert_eq!(mesh.vertices.len(), 1);
+        let v = &mesh.vertices[0];
+        assert_eq!(v.positions.len(), 3);
+        assert_eq!(v.normals.as_ref().map(Vec::len), Some(3));
+        assert_eq!(v.uvs.len(), 1);
+        assert_eq!(v.uvs[0].len(), 3);
+        assert!(v.skin.is_some());
+        assert_eq!(mesh.primitives[0].vertices, 0);
+    }
+
+    #[test]
+    fn unbound_positionless_auxiliary_stream_is_not_kept_as_empty_vertex_buffer() {
+        use crate::kv3::Object;
+        use crate::vbib::{Buffer, Field, R32G32_FLOAT, R32G32B32_FLOAT};
+
+        let obj = |entries: Vec<(&str, Value)>| {
+            let mut map = Object::new();
+            for (k, v) in entries {
+                map.push(k.into(), v);
+            }
+            Value::Object(map)
+        };
+        let vb0 = Buffer {
+            count: 3,
+            stride: 12,
+            fields: vec![Field {
+                semantic: "POSITION".into(),
+                index: 0,
+                format: R32G32B32_FLOAT,
+                offset: 0,
+            }],
+            data: vec![0u8; 36],
+        };
+        let vb1 = Buffer {
+            count: 3,
+            stride: 8,
+            fields: vec![Field {
+                semantic: "TEXCOORD".into(),
+                index: 3,
+                format: R32G32_FLOAT,
+                offset: 0,
+            }],
+            data: vec![0u8; 24],
+        };
+        let ib = Buffer {
+            count: 3,
+            stride: 2,
+            fields: Vec::new(),
+            data: [0u16, 1, 2]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        let data = obj(vec![(
+            "m_sceneObjects",
+            Value::Array(vec![obj(vec![(
+                "m_drawCalls",
+                Value::Array(vec![obj(vec![
+                    (
+                        "m_vertexBuffers",
+                        Value::Array(vec![obj(vec![
+                            ("m_hBuffer", Value::Int(0)),
+                            ("m_nBindOffsetBytes", Value::Int(0)),
+                        ])]),
+                    ),
+                    ("m_indexBuffer", obj(vec![("m_hBuffer", Value::Int(0))])),
+                    ("m_nStartIndex", Value::Int(0)),
+                    ("m_nIndexCount", Value::Int(3)),
+                    ("m_nBaseVertex", Value::Int(0)),
+                ])]),
+            )])]),
+        )]);
+        let mesh = build_mesh(
+            &data,
+            "aux".into(),
+            (vec![vb0, vb1], vec![ib]),
+            None,
+            &mut Budget::default(),
+            &mut Budget::default(),
+        )
+        .unwrap();
+        assert_eq!(mesh.vertices.len(), 1);
+        assert_eq!(mesh.vertices[0].positions.len(), 3);
+    }
+
+    #[test]
+    fn multi_vb_mesh_slices_morph_targets_per_vertex_buffer_in_glb() {
+        use crate::face::{Flex, MorphSet, Target};
+        use crate::gltf::{GltfOptions, write_glb};
+        use std::collections::HashMap;
+
+        let vb = |n: usize| Vertices {
+            positions: vec![[0.0, 0.0, 0.0]; n],
+            normals: Some(vec![[0.0, 1.0, 0.0]; n]),
+            ..Vertices::default()
+        };
+        let morph = MorphSet::read(
+            &crate::kv3::parse_text(
+                br#"<!-- kv3 -->{
+                    m_nWidth = 4
+                    m_nHeight = 2
+                    m_bundleTypes = ["MORPH_BUNDLE_TYPE_POSITION_SPEED"]
+                    m_morphDatas = []
+                    m_FlexDesc = [{ m_szFacs = "grin" }]
+                    m_FlexControllers = []
+                    m_FlexRules = []
+                }"#,
+            )
+            .unwrap()
+            .root,
+            "test_vmorf.vtex",
+        )
+        .unwrap();
+        let mesh = Mesh {
+            name: "imp".into(),
+            vertices: vec![vb(3), vb(3)],
+            primitives: vec![
+                Primitive {
+                    vertices: 0,
+                    indices: vec![0, 1, 2],
+                    material: String::new(),
+                    tint: None,
+                },
+                Primitive {
+                    vertices: 1,
+                    indices: vec![0, 1, 2],
+                    material: String::new(),
+                    tint: None,
+                },
+            ],
+            morph: Some(morph),
+            targets: vec![Target {
+                desc: 0,
+                positions: vec![
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0],
+                    [0.1, 0.0, 0.0],
+                    [0.2, 0.0, 0.0],
+                    [0.3, 0.0, 0.0],
+                ],
+                normals: vec![[0.0, 0.0, 0.0]; 6],
+            }],
+        };
+        let model = Model {
+            bones: Vec::new(),
+            meshes: vec![mesh],
+            material_groups: Vec::new(),
+            attachments: Vec::new(),
+        };
+        let materials = HashMap::new();
+        let uri = |p: &str| p.to_owned();
+        let opts = GltfOptions {
+            name: "imp",
+            meshes: None,
+            skeleton: false,
+            materials: &materials,
+            texture_uri: &uri,
+            clips: &[],
+            generator: "test",
+        };
+        let (glb, _) = write_glb(&model, &opts).unwrap();
+        assert!(glb.starts_with(b"glTF"));
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let prims = doc["meshes"][0]["primitives"].as_array().unwrap();
+        assert_eq!(prims.len(), 2);
+        assert_eq!(prims[0]["targets"].as_array().unwrap().len(), 1);
+        assert_eq!(prims[1]["targets"].as_array().unwrap().len(), 1);
+        let acc0 = prims[0]["targets"][0]["POSITION"].as_u64().unwrap() as usize;
+        let acc1 = prims[1]["targets"][0]["POSITION"].as_u64().unwrap() as usize;
+        assert_ne!(acc0, acc1);
+        assert_eq!(doc["accessors"][acc0]["count"], 3);
+        assert_eq!(doc["accessors"][acc1]["count"], 3);
+        let _ = Flex::default();
+    }
+
+    #[test]
+    fn standalone_mesh_resolves_external_vmorf_and_texture_atlas() {
+        let vmorf_data = br#"<!-- kv3 -->{
+            m_nWidth = 4
+            m_nHeight = 4
+            m_bundleTypes = ["MORPH_BUNDLE_TYPE_POSITION_SPEED"]
+            m_morphDatas = []
+            m_pTextureAtlas = "models/test/imp_vmorf.vtex"
+            m_FlexDesc = [{ m_szFacs = "smile" }]
+            m_FlexControllers = []
+            m_FlexRules = []
+        }"#;
+        let mut vmorf_res = Vec::new();
+        let header_size = 16u32 + 12;
+        let total = header_size + vmorf_data.len() as u32;
+        vmorf_res.extend_from_slice(&total.to_le_bytes());
+        vmorf_res.extend_from_slice(&12u16.to_le_bytes());
+        vmorf_res.extend_from_slice(&0u16.to_le_bytes());
+        vmorf_res.extend_from_slice(&8u32.to_le_bytes());
+        vmorf_res.extend_from_slice(&1u32.to_le_bytes());
+        vmorf_res.extend_from_slice(b"DATA");
+        vmorf_res.extend_from_slice(&8u32.to_le_bytes());
+        vmorf_res.extend_from_slice(&(vmorf_data.len() as u32).to_le_bytes());
+        vmorf_res.extend_from_slice(vmorf_data);
+
+        let mesh_data =
+            crate::kv3::parse_text(br#"<!-- kv3 -->{ m_morphSet = "models/test/imp.vmorf" }"#)
+                .unwrap()
+                .root;
+        let mut requested = Vec::new();
+        let mut loader = |path: &str, _budget: &mut Budget| {
+            requested.push(path.to_owned());
+            Ok(Some(vmorf_res.clone()))
+        };
+        let morph = read_external_morph(&mesh_data, &mut loader, &mut Budget::default())
+            .unwrap()
+            .expect("external morph set");
+        assert_eq!(requested, vec!["models/test/imp.vmorf_c"]);
+        assert_eq!(morph.atlas, "models/test/imp_vmorf.vtex");
+        assert_eq!(morph.flex.descs, vec!["smile"]);
     }
 }

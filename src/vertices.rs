@@ -87,13 +87,43 @@ pub(crate) fn convert(
     weight_count: usize,
     budget: &mut Budget,
 ) -> Result<Vertices> {
+    convert_streams(&[buffer], joints, weight_count, budget)
+}
+
+/// One or more co-bound vertex streams merged into one glTF vertex buffer.
+pub(crate) fn convert_streams(
+    buffers: &[&Buffer],
+    joints: Option<&[Option<u16>]>,
+    weight_count: usize,
+    budget: &mut Budget,
+) -> Result<Vertices> {
+    let Some(first) = buffers.first() else {
+        return Ok(Vertices::default());
+    };
+    let count = first.count;
+    for buffer in &buffers[1..] {
+        if buffer.count != count {
+            return Err(malformed(
+                "mesh buffer",
+                format!(
+                    "bound vertex streams have unequal lengths ({} vs {})",
+                    count, buffer.count
+                ),
+            ));
+        }
+    }
     let mut out = Vertices::default();
-    let mut fields: Vec<&Field> = buffer.fields.iter().collect();
-    fields.sort_by_key(|f| (f.index, f.offset));
+    let mut fields: Vec<(usize, &Field)> = buffers
+        .iter()
+        .enumerate()
+        .flat_map(|(stream, buffer)| buffer.fields.iter().map(move |field| (stream, field)))
+        .collect();
+    fields.sort_by_key(|&(stream, f)| (f.index, stream, f.offset));
     let mut counters: HashMap<String, u32> = HashMap::new();
     // Read as four floats a vertex, kept as up to four.
-    let per_attribute = buffer.count.saturating_mul(2 * size_of::<[f32; 4]>());
-    for field in fields {
+    let per_attribute = count.saturating_mul(2 * size_of::<[f32; 4]>());
+    for (stream, field) in fields {
+        let buffer = buffers[stream];
         budget.bytes(per_attribute)?;
         if matches!(
             field.semantic.as_str(),
@@ -141,18 +171,33 @@ pub(crate) fn convert(
             }),
         }
     }
-    if let (Some(table), Some(indices)) = (joints, buffer.field("BLENDINDICES", 0)) {
+    let indices_field = buffers.iter().find_map(|buffer| {
+        buffer
+            .field("BLENDINDICES", 0)
+            .map(|field| (*buffer, field))
+    });
+    if let (Some(table), Some((indices_buf, indices))) = (joints, indices_field) {
+        let weights_field = buffers
+            .iter()
+            .find_map(|buffer| blend_weights(buffer).map(|field| (*buffer, field)));
         if matches!(
             indices.format,
             vbib::R16G16B16A16_UINT | vbib::R32G32B32A32_SINT
         ) {
-            budget.slots::<([u16; 8], [f32; 8])>(buffer.count)?;
-            let (primary, secondary) = wide_skin(buffer, table, indices, weight_count)?;
+            budget.slots::<([u16; 8], [f32; 8])>(count)?;
+            let (primary, secondary) =
+                wide_skin(indices_buf, weights_field, table, indices, weight_count)?;
             out.skin = Some(primary);
             out.skin_secondary = Some(secondary);
         } else {
             budget.bytes(per_attribute.saturating_mul(2))?;
-            out.skin = Some(skin(buffer, table, indices, weight_count)?);
+            out.skin = Some(skin(
+                indices_buf,
+                weights_field,
+                table,
+                indices,
+                weight_count,
+            )?);
         }
     }
     Ok(out)
@@ -215,12 +260,13 @@ fn blend_weights(buffer: &Buffer) -> Option<&Field> {
 
 fn skin(
     buffer: &Buffer,
+    weights_source: Option<(&Buffer, &Field)>,
     table: &[Option<u16>],
     indices: &Field,
     weight_count: usize,
 ) -> Result<Skin> {
-    let weights = match blend_weights(buffer) {
-        Some(field) => buffer.floats(field)?,
+    let weights = match weights_source {
+        Some((weights_buf, field)) => weights_buf.floats(field)?,
         None => vec![equal_weights(weight_count); buffer.count],
     };
     let (joints, weights) = buffer
@@ -234,13 +280,14 @@ fn skin(
 
 fn wide_skin(
     buffer: &Buffer,
+    weights_source: Option<(&Buffer, &Field)>,
     table: &[Option<u16>],
     field: &Field,
     weight_count: usize,
 ) -> Result<(Skin, Skin)> {
     let joints = buffer.wide_joints(field)?;
-    let weights = blend_weights(buffer)
-        .map(|field| buffer.wide_weights(field))
+    let weights = weights_source
+        .map(|(weights_buf, field)| weights_buf.wide_weights(field))
         .transpose()?;
     let equal = equal_weights::<8>(weight_count);
     let mut primary = Skin {

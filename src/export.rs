@@ -108,8 +108,8 @@ impl<'a> ModelOptions<'a> {
     }
 }
 
-/// Fills in the morph targets of the kept meshes that have a morph set, out of its atlas. A
-/// mesh of several vertex buffers keeps none: its morph grid is laid over one buffer's vertices.
+/// Fills in the morph targets of the kept meshes that have a morph set, out of its atlas.
+/// Multi-buffer meshes lay their vertex buffers out sequentially in the morph grid.
 fn morph_targets(
     src: &(impl Source + ?Sized),
     packages: &[&Vpk],
@@ -122,10 +122,15 @@ fn morph_targets(
         .iter_mut()
         .filter(|m| meshes.is_none_or(|keep| keep.contains(&m.name.as_str())));
     for mesh in kept {
-        let (Some(set), [vertices]) = (&mesh.morph, mesh.vertices.as_slice()) else {
+        let Some(set) = &mesh.morph else {
             continue;
         };
-        if mesh.draws().next().is_none() {
+        let total_vertices: usize = mesh
+            .vertices
+            .iter()
+            .map(crate::vertices::Vertices::len)
+            .sum();
+        if total_vertices == 0 || mesh.draws().next().is_none() {
             continue;
         }
         let atlas = Texture::parse_in(
@@ -139,7 +144,7 @@ fn morph_targets(
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| malformed("morph set", "atlas size overflow"))?;
         budget.charge(rgba_len)?;
-        mesh.targets = set.targets_in(&atlas.to_rgba8()?, size, vertices.len(), budget)?;
+        mesh.targets = set.targets_in(&atlas.to_rgba8()?, size, total_vertices, budget)?;
     }
     Ok(())
 }

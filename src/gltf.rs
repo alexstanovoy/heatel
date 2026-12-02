@@ -430,7 +430,18 @@ impl Builder {
             return Ok(self.nodes.len() - 1);
         }
         let mut accessors = vec![None; mesh.vertices.len()];
-        let targets = self.targets(mesh);
+        let mut vb_targets: Vec<Option<Vec<Json>>> = vec![None; mesh.vertices.len()];
+        let mut offsets = Vec::with_capacity(mesh.vertices.len());
+        let mut cursor = 0usize;
+        for vertices in &mesh.vertices {
+            offsets.push(cursor);
+            cursor += vertices.len();
+        }
+        let single_targets = if mesh.vertices.len() == 1 {
+            Some(self.targets_range(mesh, 0, 0..cursor))
+        } else {
+            None
+        };
         let mut primitives = Vec::new();
         for p in draws {
             let attributes = accessors[p.vertices]
@@ -440,13 +451,21 @@ impl Builder {
             if let Some(material) = self.material(&p.material, p.tint, options)? {
                 primitive["material"] = json!(material);
             }
-            if !targets.is_empty() {
+            if !mesh.targets.is_empty() {
+                let targets = match &single_targets {
+                    Some(targets) => targets,
+                    None => vb_targets[p.vertices].get_or_insert_with(|| {
+                        let start = offsets[p.vertices];
+                        let end = start + mesh.vertices[p.vertices].len();
+                        self.targets_range(mesh, p.vertices, start..end)
+                    }),
+                };
                 primitive["targets"] = json!(targets);
             }
             primitives.push(primitive);
         }
         let mut gltf_mesh = json!({ "name": name, "primitives": primitives });
-        if let (false, Some(set)) = (targets.is_empty(), &mesh.morph) {
+        if let (false, Some(set)) = (mesh.targets.is_empty(), &mesh.morph) {
             gltf_mesh["extras"] = face_extras(mesh, &set.flex);
         }
         if let Some((min, max)) = mesh_bounds(mesh) {
@@ -461,19 +480,26 @@ impl Builder {
         Ok(self.nodes.len() - 1)
     }
 
-    /// The morph targets of a mesh's (one) vertex buffer: per target its position deltas and,
-    /// when the buffer has normals, its normal deltas.
-    fn targets(&mut self, mesh: &Mesh) -> Vec<Json> {
-        let normals = mesh.vertices.first().is_some_and(|v| v.normals.is_some());
+    /// The morph targets for one vertex buffer's slice `[range]` of `mesh.targets`: per target
+    /// its position deltas and, when that buffer has normals, its normal deltas.
+    fn targets_range(
+        &mut self,
+        mesh: &Mesh,
+        vb: usize,
+        range: std::ops::Range<usize>,
+    ) -> Vec<Json> {
+        let normals = mesh.vertices.get(vb).is_some_and(|v| v.normals.is_some());
         let mut out = Vec::with_capacity(mesh.targets.len());
         for target in &mesh.targets {
-            let position = self.floats_for(&target.positions, "VEC3", None);
-            if let Some((min, max)) = bounds(&target.positions) {
+            let positions = &target.positions[range.clone()];
+            let position = self.floats_for(positions, "VEC3", None);
+            if let Some((min, max)) = bounds(positions) {
                 self.buf.set_bounds(position, min, max);
             }
             let mut attributes = json!({ "POSITION": position });
             if normals {
-                attributes["NORMAL"] = json!(self.floats_for(&target.normals, "VEC3", None));
+                attributes["NORMAL"] =
+                    json!(self.floats_for(&target.normals[range.clone()], "VEC3", None));
             }
             out.push(attributes);
         }
@@ -802,20 +828,20 @@ fn check_mesh_binds(mesh: &Mesh, bones: usize) -> Result<bool> {
     Ok(binds.is_some())
 }
 
-/// The bytes a mesh's morph targets take, when each covers its (one) vertex buffer with finite
-/// deltas.
+/// The bytes a mesh's morph targets take, when each covers all vertex buffers sequentially with
+/// finite deltas.
 fn check_targets(mesh: &Mesh) -> Result<usize> {
-    let n = mesh.vertices.first().map_or(0, Vertices::len);
+    let total: usize = mesh.vertices.iter().map(Vertices::len).sum();
+    let buffers = mesh.vertices.len().max(1);
     let mut size = 0usize;
     for target in &mesh.targets {
-        let fits =
-            mesh.vertices.len() == 1 && target.positions.len() == n && target.normals.len() == n;
+        let fits = total > 0 && target.positions.len() == total && target.normals.len() == total;
         if !fits || !finite(&target.positions) || !finite(&target.normals) {
             return Err(bad(format!("{}: a morph target", mesh.name)));
         }
         size = size
-            .saturating_add(n.saturating_mul(24))
-            .saturating_add(4 * JSON_ITEM);
+            .saturating_add(total.saturating_mul(24))
+            .saturating_add(buffers.saturating_mul(4 * JSON_ITEM));
     }
     if !mesh.targets.is_empty() {
         let draws = mesh.draws().count();
