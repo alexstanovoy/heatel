@@ -2,6 +2,18 @@ use super::{
     EmbeddedImage, Encoding, Rgba8Options, Texture, TextureMeta, VTex, VTexFormat, embedded_image,
 };
 
+#[test]
+fn float_texture_transfer_keeps_the_authored_nan_bits() {
+    let bits = 0xff80_0123u32;
+    let input = fixture([1, 1, 1], VTexFormat::R32f, 0, &[&bits.to_le_bytes()], &[]);
+    let texture = VTex::parse(&input).unwrap();
+    let mip = texture.mip(0).unwrap();
+    let pixels = mip
+        .decode_linear_rgba32f(0, 0, Some(Encoding::Srgb))
+        .unwrap();
+    assert_eq!(pixels[0][0].to_bits(), bits);
+}
+
 fn fixture(
     [width, height, depth]: [u16; 3],
     format: VTexFormat,

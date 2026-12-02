@@ -293,6 +293,14 @@ impl<'a> TextureMip<'a> {
             return Err(malformed(WHAT, "linear float image is over the size cap"));
         }
         let transfer = self.transfer(source_encoding, Some(Encoding::Linear))?;
+        // Preserve authored NaN bits even when the color channels need a transfer function.
+        let transfer = |value: f32| {
+            if value.is_nan() {
+                value
+            } else {
+                transfer(value)
+            }
+        };
         let format = self.texture.format;
         if let Some(decode) = float_blocks(format) {
             let mut pixels = vec![[0.0; 4]; w as usize * h as usize];
