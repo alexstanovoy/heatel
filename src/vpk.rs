@@ -246,8 +246,9 @@ impl Vpk {
         self.integrity.check_directory_checksum(&self.dir_path)
     }
 
-    /// Checks the MD5 records for a numbered archive using bounded scratch space. Regular package
-    /// reads use member CRCs, which allow a single range request per numbered member.
+    /// Checks the MD5 and BLAKE3 chunk hash records for a numbered archive using bounded scratch
+    /// space. Regular package reads use member CRCs, which allow a single range request per
+    /// numbered member.
     pub fn verify_numbered_md5_in(
         &self,
         src: &(impl Source + ?Sized),
@@ -261,6 +262,17 @@ impl Vpk {
         let size = src.size(&path)?;
         self.integrity
             .verify_archive(src, &path, archive, 0..size, budget)
+    }
+
+    /// Checks the chunk hash records (MD5 or BLAKE3) for a numbered archive using bounded scratch
+    /// space. Alias for [`Self::verify_numbered_md5_in`].
+    pub fn verify_numbered_chunks_in(
+        &self,
+        src: &(impl Source + ?Sized),
+        archive: u16,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        self.verify_numbered_md5_in(src, archive, budget)
     }
 
     /// The file and offset holding the entry's archive bytes.

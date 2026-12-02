@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::digest::{Md5, Sha256};
+use super::digest::{Blake3, Md5, Sha256};
 use super::{IN_DIR_FILE, SIGNATURE, rsa};
 use crate::budget::Budget;
 use crate::bytes::Cursor;
@@ -46,7 +46,7 @@ impl Sections {
 pub(super) struct Integrity {
     /// Unsigned archives without a chunk table permit CRC-based extraction of numbered members.
     directory_checksum_error: Option<&'static str>,
-    chunks: Vec<ChunkMd5>,
+    chunks: Vec<ChunkHash>,
 }
 
 impl Integrity {
@@ -82,7 +82,7 @@ impl Integrity {
                     budget,
                 )?;
             }
-            integrity.chunks = read_md5_chunks(&table, budget)?;
+            integrity.chunks = read_chunk_hashes(&table, budget)?;
         }
         verify_signature(src, path, sections, checksums, budget)?;
         integrity.verify_archive(src, path, IN_DIR_FILE, sections.inline.clone(), budget)?;
@@ -127,26 +127,44 @@ impl Integrity {
                 ));
             }
             previous_end = end;
-            let mut digest = Md5::new();
-            stream(src, path, start..end, budget, |bytes| digest.update(bytes))?;
-            if digest.finish() != chunk.digest {
-                return Err(bad_digest(path, "archive chunk MD5"));
+            match chunk.algorithm {
+                ChunkAlgorithm::Md5 => {
+                    let mut digest = Md5::new();
+                    stream(src, path, start..end, budget, |bytes| digest.update(bytes))?;
+                    if digest.finish() != chunk.digest {
+                        return Err(bad_digest(path, "archive chunk MD5"));
+                    }
+                }
+                ChunkAlgorithm::Blake3 => {
+                    let mut digest = Blake3::new();
+                    stream(src, path, start..end, budget, |bytes| digest.update(bytes))?;
+                    if digest.finish()[..16] != chunk.digest {
+                        return Err(bad_digest(path, "archive chunk BLAKE3"));
+                    }
+                }
             }
         }
         Ok(())
     }
 }
 
-struct ChunkMd5 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ChunkAlgorithm {
+    Md5,
+    Blake3,
+}
+
+struct ChunkHash {
     archive: u16,
+    algorithm: ChunkAlgorithm,
     offset: u32,
     len: u32,
     digest: [u8; 16],
 }
 
-fn read_md5_chunks(table: &[u8], budget: &mut Budget) -> Result<Vec<ChunkMd5>> {
+fn read_chunk_hashes(table: &[u8], budget: &mut Budget) -> Result<Vec<ChunkHash>> {
     let count = table.len() / CHUNK_RECORD_BYTES;
-    budget.slots::<ChunkMd5>(count)?;
+    budget.slots::<ChunkHash>(count)?;
     let mut chunks = Vec::with_capacity(count);
     let mut table = Cursor::new(table, "VPK archive hashes");
     for _ in 0..count {
@@ -155,10 +173,10 @@ fn read_md5_chunks(table: &[u8], budget: &mut Budget) -> Result<Vec<ChunkMd5>> {
         let offset = table.u32()?;
         let len = table.u32()?;
         let digest = table.array()?;
-        let archive = match (archive, algorithm) {
-            (0, 0x8000) => IN_DIR_FILE, // Older encoding of the inline archive index.
-            (_, 0) => archive,
-            (_, 1) => continue, // BLAKE3. The directory-wide MD5 also covers all inline data.
+        let (archive, algorithm) = match (archive, algorithm) {
+            (0, 0x8000) => (IN_DIR_FILE, ChunkAlgorithm::Md5), // Older encoding of the inline archive index.
+            (_, 0) => (archive, ChunkAlgorithm::Md5),
+            (_, 1) => (archive, ChunkAlgorithm::Blake3),
             _ => {
                 return Err(malformed(
                     "VPK",
@@ -166,15 +184,24 @@ fn read_md5_chunks(table: &[u8], budget: &mut Budget) -> Result<Vec<ChunkMd5>> {
                 ));
             }
         };
-        chunks.push(ChunkMd5 {
+        chunks.push(ChunkHash {
             archive,
+            algorithm,
             offset,
             len,
             digest,
         });
     }
     // Conflicting digests for one range must select the same failure across sorts.
-    chunks.sort_unstable_by_key(|chunk| (chunk.archive, chunk.offset, chunk.len, chunk.digest));
+    chunks.sort_unstable_by_key(|chunk| {
+        (
+            chunk.archive,
+            chunk.offset,
+            chunk.len,
+            chunk.algorithm,
+            chunk.digest,
+        )
+    });
     Ok(chunks)
 }
 
@@ -359,7 +386,58 @@ mod tests {
             table.extend_from_slice(&1u32.to_le_bytes());
             table.extend_from_slice(&digest);
         }
-        let chunks = read_md5_chunks(&table, &mut Budget::default()).unwrap();
+        let chunks = read_chunk_hashes(&table, &mut Budget::default()).unwrap();
         assert_eq!([chunks[0].digest, chunks[1].digest], [[1; 16], [2; 16]]);
+    }
+
+    #[test]
+    fn blake3_archive_chunk_rows_verify_and_reject_tampered_payloads() {
+        struct Mem(Vec<u8>);
+        impl Source for Mem {
+            fn size(&self, _path: &str) -> Result<u64> {
+                Ok(self.0.len() as u64)
+            }
+            fn read_at(&self, _path: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+                let start = offset as usize;
+                Ok(self.0[start..start + len].to_vec())
+            }
+        }
+
+        let payload: Vec<u8> = (0..3000usize).map(|i| (i % 251) as u8).collect();
+        let digest = Blake3::hash(&payload);
+        let mut table = Vec::new();
+        table.extend_from_slice(&0u16.to_le_bytes()); // archive 0
+        table.extend_from_slice(&1u16.to_le_bytes()); // algorithm 1 (BLAKE3)
+        table.extend_from_slice(&0u32.to_le_bytes()); // offset 0
+        table.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        table.extend_from_slice(&digest[..16]);
+
+        let integrity = Integrity {
+            directory_checksum_error: None,
+            chunks: read_chunk_hashes(&table, &mut Budget::default()).unwrap(),
+        };
+        assert_eq!(integrity.chunks.len(), 1);
+        assert_eq!(integrity.chunks[0].algorithm, ChunkAlgorithm::Blake3);
+
+        let budget = Budget::default();
+        integrity
+            .verify_archive(
+                &Mem(payload.clone()),
+                "pak01_000.vpk",
+                0,
+                0..payload.len() as u64,
+                &budget,
+            )
+            .unwrap();
+
+        let mut tampered = payload;
+        tampered[2048] ^= 0x01;
+        let err = integrity
+            .verify_archive(&Mem(tampered), "pak01_000.vpk", 0, 0..3000, &budget)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("archive chunk BLAKE3"),
+            "unexpected error: {err}"
+        );
     }
 }

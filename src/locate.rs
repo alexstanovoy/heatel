@@ -9,10 +9,85 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::keyvalues::{Kv, parse_kv_in, text};
+use crate::error::{Error, Result, malformed};
+use crate::keyvalues::{Kv, parse_kv_in, parse_ordered_in, text};
 
 /// The folder Steam installs Dota 2 in, under a library's `steamapps/common`.
 pub const DOTA_FOLDER: &str = "dota 2 beta";
+
+/// The folder Steam installs Deadlock in, under a library's `steamapps/common`.
+pub const DEADLOCK_FOLDER: &str = "Deadlock";
+
+/// The folder Steam installs Artifact 2.0 in, under a library's `steamapps/common`.
+pub const ARTIFACT_FOLDER: &str = "Artifact 2.0";
+
+/// The folder Steam installs Counter-Strike 2 in, under a library's `steamapps/common`.
+pub const CS2_FOLDER: &str = "Counter-Strike Global Offensive";
+
+/// Steam install folder name and `game/<mod>` subdirectory of a Source 2 title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GameSpec<'a> {
+    /// Folder name under a Steam library's `steamapps/common` (for example `"Deadlock"`).
+    pub steam_folder: &'a str,
+    /// Subdirectory under `game/` holding `gameinfo.gi` and `pak01_dir.vpk` (for example `"citadel"`).
+    pub game_dir: &'a str,
+}
+
+/// Dota 2 install specification (`dota 2 beta` / `game/dota`).
+pub const DOTA_GAME: GameSpec<'static> = GameSpec {
+    steam_folder: DOTA_FOLDER,
+    game_dir: "dota",
+};
+
+/// Deadlock install specification (`Deadlock` / `game/citadel`).
+pub const DEADLOCK_GAME: GameSpec<'static> = GameSpec {
+    steam_folder: DEADLOCK_FOLDER,
+    game_dir: "citadel",
+};
+
+/// Artifact 2.0 install specification (`Artifact 2.0` / `game/dcg`).
+pub const ARTIFACT_GAME: GameSpec<'static> = GameSpec {
+    steam_folder: ARTIFACT_FOLDER,
+    game_dir: "dcg",
+};
+
+/// Counter-Strike 2 install specification (`Counter-Strike Global Offensive` / `game/csgo`).
+pub const CS2_GAME: GameSpec<'static> = GameSpec {
+    steam_folder: CS2_FOLDER,
+    game_dir: "csgo",
+};
+
+/// Built-in Source 2 game specifications checked by [`discover_install_in`].
+pub const KNOWN_GAMES: &[GameSpec<'static>] = &[DOTA_GAME, DEADLOCK_GAME, ARTIFACT_GAME, CS2_GAME];
+
+/// A discovered Source 2 install with its primary mod directory name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameInstall {
+    /// The install root folder (for example `.../common/Deadlock`).
+    pub folder: PathBuf,
+    /// Its primary `game/<mod>` folder holding `pak01_dir.vpk`.
+    pub game: PathBuf,
+    /// Name of the primary mod subdirectory under `game/` (for example `"citadel"`).
+    pub game_dir: String,
+}
+
+/// One `SearchPaths` entry parsed from a Source 2 `gameinfo.gi` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPathEntry {
+    /// Entry kind (`Game`, `Game_UILanguage`, `Game_AudioLanguage`, `Game_LowViolence`, `Mod`, …).
+    pub kind: String,
+    /// Relative mount path or pattern (for example `"citadel"`, `"citadel_*LANGUAGE*"`, `"core"`).
+    pub value: String,
+}
+
+/// Controls how optional `gameinfo.gi` `SearchPaths` expand into ordered mount directories.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountOptions<'a> {
+    /// Optional language token replacing `*LANGUAGE*` in `Game_UILanguage` and `Game_AudioLanguage`.
+    pub language: Option<&'a str>,
+    /// Whether to include `Game_LowViolence` override directories ahead of base `Game` mounts.
+    pub low_violence: bool,
+}
 
 /// The package directory of an install, in its `game/dota` folder: the file that says a folder
 /// holds Dota 2.
@@ -226,6 +301,12 @@ fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
 /// listed once. At most [`MAX_LIBRARIES`] different libraries are looked into: a library that
 /// several Steam folders list does not use up the allowance twice.
 pub fn find_installs(roots: &[PathBuf]) -> Vec<Install> {
+    find_game_installs(roots, DOTA_GAME)
+}
+
+/// Every install of `spec` in the libraries of the Steam folders `roots`, in their order,
+/// deduplicated across symlinks and bounded by [`MAX_LIBRARIES`].
+pub fn find_game_installs(roots: &[PathBuf], spec: GameSpec<'_>) -> Vec<Install> {
     let mut libraries_seen: Vec<PathBuf> = Vec::new();
     let mut found: Vec<Install> = Vec::new();
     let mut real_games: Vec<PathBuf> = Vec::new();
@@ -242,8 +323,11 @@ pub fn find_installs(roots: &[PathBuf]) -> Vec<Install> {
             break;
         }
         libraries_seen.push(real_library);
-        let folder = library.join("steamapps").join("common").join(DOTA_FOLDER);
-        let Some(install) = install_at(&folder) else {
+        let folder = library
+            .join("steamapps")
+            .join("common")
+            .join(spec.steam_folder);
+        let Some(install) = install_at(&folder, spec.game_dir) else {
             continue;
         };
         let real = std::fs::canonicalize(&install.game).unwrap_or_else(|_| install.game.clone());
@@ -255,9 +339,9 @@ pub fn find_installs(roots: &[PathBuf]) -> Vec<Install> {
     found
 }
 
-/// The install in `folder` (a `dota 2 beta` folder) when it holds Dota 2's package directory.
-fn install_at(folder: &Path) -> Option<Install> {
-    let game = folder.join("game").join("dota");
+/// The install in `folder` when it holds `game/<game_dir>/pak01_dir.vpk`.
+fn install_at(folder: &Path, game_dir: &str) -> Option<Install> {
+    let game = folder.join("game").join(game_dir);
     is_package(&game.join(PACKAGE)).then(|| Install {
         folder: folder.to_path_buf(),
         game,
@@ -279,6 +363,11 @@ fn is_package(path: &Path) -> bool {
 /// relative folder is taken from the working folder, so that the places above it exist (and
 /// the folder shown to the player is a whole path).
 pub fn install_in(picked: &Path) -> Option<Install> {
+    install_for_game_in(picked, DOTA_GAME)
+}
+
+/// Like [`install_in`], but searches for any Source 2 game described by `spec`.
+pub fn install_for_game_in(picked: &Path, spec: GameSpec<'_>) -> Option<Install> {
     if picked.as_os_str().is_empty() {
         return None;
     }
@@ -294,14 +383,262 @@ pub fn install_in(picked: &Path) -> Option<Install> {
         Some(picked.clone()),
         up(1),
         up(2),
-        Some(picked.join(DOTA_FOLDER)),
-        Some(picked.join("common").join(DOTA_FOLDER)),
-        Some(picked.join("steamapps").join("common").join(DOTA_FOLDER)),
+        Some(picked.join(spec.steam_folder)),
+        Some(picked.join("common").join(spec.steam_folder)),
+        Some(
+            picked
+                .join("steamapps")
+                .join("common")
+                .join(spec.steam_folder),
+        ),
     ];
     candidates
         .into_iter()
         .flatten()
-        .find_map(|folder| install_at(&folder))
+        .find_map(|folder| install_at(&folder, spec.game_dir))
+}
+
+/// Discovers any Source 2 install at or below `picked` (an install root, its `game` folder, or
+/// its `game/<mod>` folder). Checks [`KNOWN_GAMES`] first, then scans `game/*` for subdirectories
+/// containing both `gameinfo.gi` and `pak01_dir.vpk` in deterministic sorted order.
+pub fn discover_install_in(picked: &Path) -> Option<GameInstall> {
+    if picked.as_os_str().is_empty() {
+        return None;
+    }
+    let picked = without_parent_steps(&std::path::absolute(picked).ok()?);
+    // Direct `game/<mod>` folder check first so pointing at e.g. `Deadlock/game/citadel` always
+    // selects that exact mod even inside a Steam library containing other games.
+    if is_package(&picked.join(PACKAGE))
+        && let Some(game_root) = picked.parent()
+        && game_root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("game"))
+        && let Some(folder) = game_root.parent()
+        && let Some(mod_name) = picked.file_name().and_then(|n| n.to_str())
+    {
+        return Some(GameInstall {
+            folder: folder.to_path_buf(),
+            game: picked.clone(),
+            game_dir: mod_name.to_owned(),
+        });
+    }
+    for &spec in KNOWN_GAMES {
+        if let Some(install) = install_for_game_in(&picked, spec) {
+            return Some(GameInstall {
+                folder: install.folder,
+                game: install.game,
+                game_dir: spec.game_dir.to_owned(),
+            });
+        }
+    }
+    // Generic fallback for custom Source 2 titles: check `picked/game/<mod>` or `picked/<mod>`.
+    let candidates: Vec<(PathBuf, PathBuf)> = [
+        Some((picked.clone(), picked.join("game"))),
+        picked
+            .file_name()
+            .filter(|n| n.eq_ignore_ascii_case("game"))
+            .and_then(|_| Some((picked.parent()?.to_path_buf(), picked.clone()))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    for (folder, game_root) in candidates {
+        let Ok(entries) = std::fs::read_dir(&game_root) else {
+            continue;
+        };
+        let mut mods: Vec<(bool, String, PathBuf)> = Vec::new();
+        for entry in entries.flatten().take(256) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("core") || !is_package(&path.join(PACKAGE)) {
+                continue;
+            }
+            let has_gameinfo = path.join("gameinfo.gi").is_file();
+            mods.push((!has_gameinfo, name, path));
+        }
+        mods.sort();
+        if let Some((_, game_dir, game)) = mods.into_iter().next() {
+            return Some(GameInstall {
+                folder,
+                game,
+                game_dir,
+            });
+        }
+    }
+    None
+}
+
+/// Parses the ordered `SearchPaths` block from a Source 2 `gameinfo.gi` file.
+pub fn parse_gameinfo_search_paths(bytes: &[u8]) -> Result<Vec<SearchPathEntry>> {
+    if bytes.len() as u64 > MAX_LIBRARY_FILE {
+        return Err(malformed(
+            "gameinfo",
+            format!("{} bytes exceeds {MAX_LIBRARY_FILE}", bytes.len()),
+        ));
+    }
+    let src = text(bytes)?;
+    let mut budget = crate::Budget::new(4 * MAX_LIBRARY_FILE as usize);
+    let tree = parse_ordered_in(src, &mut budget)?;
+    let Some(gameinfo) = find_block_ci(&tree, "GameInfo") else {
+        return Err(malformed("gameinfo", "missing GameInfo block"));
+    };
+    let Some(fs_block) = find_block_ci(gameinfo, "FileSystem") else {
+        return Err(malformed("gameinfo", "missing FileSystem block"));
+    };
+    let Some(search_paths) = find_block_ci(fs_block, "SearchPaths") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (kind, value) in search_paths.block().unwrap_or(&[]) {
+        if let Some(val) = value.as_str()
+            && !kind.is_empty()
+            && !val.is_empty()
+        {
+            out.push(SearchPathEntry {
+                kind: kind.clone(),
+                value: val.to_owned(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn find_block_ci<'a>(node: &'a Kv, wanted: &str) -> Option<&'a Kv> {
+    node.block()?
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(wanted) && v.block().is_some())
+        .map(|(_, v)| v)
+}
+
+fn is_safe_relative_mount(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with(['/', '\\'])
+        || rel.contains(':')
+        || rel.chars().any(char::is_control)
+    {
+        return false;
+    }
+    rel.split(['/', '\\'])
+        .all(|step| !step.is_empty() && !step.trim_end_matches(['.', ' ']).is_empty())
+}
+
+/// Expands parsed `gameinfo.gi` [`SearchPathEntry`] rows into ordered mount directories under
+/// `game_root` (the `.../game` directory) without touching the filesystem.
+///
+/// Honors `Game_UILanguage` / `Game_AudioLanguage` (when `options.language` is set and valid),
+/// `Game_LowViolence` (when `options.low_violence` is true), and `Game` entries in exact authored
+/// precedence order, skipping unsafe traversal paths and deduplicating identical entries.
+pub fn expand_search_paths(
+    game_root: &Path,
+    entries: &[SearchPathEntry],
+    options: MountOptions<'_>,
+) -> Vec<PathBuf> {
+    let language = options.language.filter(|lang| {
+        !lang.is_empty() && !lang.contains(['/', '\\', ':']) && is_safe_relative_mount(lang)
+    });
+    let mut mounts = Vec::new();
+    for entry in entries {
+        let rel = if entry.kind.eq_ignore_ascii_case("Game") {
+            Some(entry.value.clone())
+        } else if entry.kind.eq_ignore_ascii_case("Game_LowViolence") {
+            options.low_violence.then(|| entry.value.clone())
+        } else if entry.kind.eq_ignore_ascii_case("Game_UILanguage")
+            || entry.kind.eq_ignore_ascii_case("Game_AudioLanguage")
+        {
+            if entry.value.contains("*LANGUAGE*") {
+                language.map(|lang| entry.value.replace("*LANGUAGE*", lang))
+            } else {
+                language.map(|_| entry.value.clone())
+            }
+        } else {
+            None
+        };
+        let Some(rel) = rel else {
+            continue;
+        };
+        if !is_safe_relative_mount(&rel) {
+            continue;
+        }
+        let mut path = game_root.to_path_buf();
+        for part in rel.split(['/', '\\']) {
+            path.push(part);
+        }
+        if !mounts.contains(&path) {
+            mounts.push(path);
+        }
+    }
+    mounts
+}
+
+/// Resolves the existing ordered mount directories for `game_dir` (e.g. `.../game/citadel`) using
+/// its `gameinfo.gi` `SearchPaths`. Falls back to `[game_dir]` plus a sibling `core` directory if
+/// `gameinfo.gi` is absent.
+pub fn resolve_gameinfo_mounts(game_dir: &Path, options: MountOptions<'_>) -> Result<Vec<PathBuf>> {
+    let game_root = game_dir.parent().unwrap_or(game_dir);
+    let gameinfo_path = game_dir.join("gameinfo.gi");
+    if let Some(bytes) = read_bounded(&gameinfo_path, MAX_LIBRARY_FILE) {
+        let entries = parse_gameinfo_search_paths(&bytes)?;
+        let expanded = expand_search_paths(game_root, &entries, options);
+        let existing: Vec<PathBuf> = expanded.into_iter().filter(|p| p.is_dir()).collect();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    let mut fallback = Vec::new();
+    if game_dir.is_dir() {
+        fallback.push(game_dir.to_path_buf());
+    }
+    let core = game_root.join("core");
+    if core != game_dir && core.is_dir() {
+        fallback.push(core);
+    }
+    Ok(fallback)
+}
+
+fn default_steam_roots() -> Vec<PathBuf> {
+    let env = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = env("HOME").or_else(|| env("USERPROFILE"));
+    let registered: Vec<PathBuf> = match Os::current() {
+        Os::Windows => ["ProgramFiles(x86)", "ProgramFiles"]
+            .into_iter()
+            .filter_map(|name| Some(env(name)?.join("Steam")))
+            .collect(),
+        Os::Linux | Os::MacOs => Vec::new(),
+    };
+    steam_roots(Os::current(), home.as_deref(), &registered)
+}
+
+/// Resolves the `game/<mod>` folder for `spec`.
+///
+/// Unlike [`find_game_dir`], an explicit `hint` that does not contain `spec` returns
+/// [`Error::NotFound`] rather than silently falling back to another Steam install.
+pub fn locate_game_dir(spec: GameSpec<'_>, hint: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = hint {
+        return install_for_game_in(path, spec)
+            .map(|install| install.game)
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "{} (expected game/{}/{PACKAGE})",
+                    path.display(),
+                    spec.game_dir
+                ))
+            });
+    }
+    let roots = default_steam_roots();
+    find_game_installs(&roots, spec)
+        .into_iter()
+        .next()
+        .map(|install| install.game)
+        .ok_or_else(|| Error::NotFound(format!("{} install not found", spec.steam_folder)))
 }
 
 /// `path` with each `..` step taken out together with the folder it leaves, which is what the
@@ -330,20 +667,7 @@ pub fn find_game_dir(dota_path: Option<&Path>) -> Option<PathBuf> {
     if let Some(install) = dota_path.and_then(install_in) {
         return Some(install.game);
     }
-    let env = |name: &str| {
-        std::env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    let home = env("HOME").or_else(|| env("USERPROFILE"));
-    let registered: Vec<PathBuf> = match Os::current() {
-        Os::Windows => ["ProgramFiles(x86)", "ProgramFiles"]
-            .into_iter()
-            .filter_map(|name| Some(env(name)?.join("Steam")))
-            .collect(),
-        Os::Linux | Os::MacOs => Vec::new(),
-    };
-    let roots = steam_roots(Os::current(), home.as_deref(), &registered);
+    let roots = default_steam_roots();
     find_installs(&roots)
         .into_iter()
         .next()
@@ -678,5 +1002,130 @@ mod tests {
         fs::write(fake.join(PACKAGE), b"not a package").expect("a file");
         assert_eq!(install_in(&tree.0.join("fake")), None);
         assert_eq!(install_in(&tree.0), None);
+    }
+
+    #[test]
+    fn multi_game_discovery_and_strict_hint_locate_deadlock_artifact_and_cs2() {
+        let tree = Tree::new("multi-game");
+        let library = tree.0.join("SteamLibrary");
+        for spec in [DEADLOCK_GAME, ARTIFACT_GAME, CS2_GAME] {
+            let game = library
+                .join("steamapps/common")
+                .join(spec.steam_folder)
+                .join("game")
+                .join(spec.game_dir);
+            fs::create_dir_all(&game).unwrap();
+            fs::write(
+                game.join(PACKAGE),
+                [&VPK_SIGNATURE[..], &[1, 0, 0, 0]].concat(),
+            )
+            .unwrap();
+        }
+        let root = tree.0.join("Steam");
+        tree.list(&root, &[&library]);
+
+        for spec in [DEADLOCK_GAME, ARTIFACT_GAME, CS2_GAME] {
+            let expected_folder = library.join("steamapps/common").join(spec.steam_folder);
+            let expected_game = expected_folder.join("game").join(spec.game_dir);
+            let found = find_game_installs(std::slice::from_ref(&root), spec);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].game, expected_game);
+            assert_eq!(
+                locate_game_dir(spec, Some(&expected_folder)).unwrap(),
+                expected_game
+            );
+            assert_eq!(
+                locate_game_dir(spec, Some(&expected_game)).unwrap(),
+                expected_game
+            );
+            let discovered = discover_install_in(&expected_folder).unwrap();
+            assert_eq!(discovered.game, expected_game);
+            assert_eq!(discovered.game_dir, spec.game_dir);
+        }
+
+        // Strict hint must report NotFound instead of silently falling back to another game.
+        let deadlock_root = library.join("steamapps/common").join(DEADLOCK_FOLDER);
+        let err = locate_game_dir(DOTA_GAME, Some(&deadlock_root)).unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn gameinfo_search_paths_expand_in_authored_precedence_and_reject_traversal() {
+        let gi = br#"
+"GameInfo"
+{
+    FileSystem
+    {
+        SearchPaths
+        {
+            Game_UILanguage     citadel_*LANGUAGE*
+            Game_LowViolence    citadel_lv
+            Game                citadel
+            Game                ../escape
+            Game                core
+            Mod                 citadel
+            LayeredGameRoot     "../game_otherplatforms/etc" [$MOBILE || $ETC_TEXTURES]
+        }
+    }
+}
+"#;
+        let entries = parse_gameinfo_search_paths(gi).unwrap();
+        assert_eq!(entries.len(), 7);
+        let root = Path::new("/steam/Deadlock/game");
+        assert_eq!(
+            expand_search_paths(root, &entries, MountOptions::default()),
+            vec![root.join("citadel"), root.join("core")]
+        );
+        assert_eq!(
+            expand_search_paths(
+                root,
+                &entries,
+                MountOptions {
+                    language: Some("russian"),
+                    low_violence: true,
+                }
+            ),
+            vec![
+                root.join("citadel_russian"),
+                root.join("citadel_lv"),
+                root.join("citadel"),
+                root.join("core"),
+            ]
+        );
+        // Language containing path traversal is ignored safely.
+        assert_eq!(
+            expand_search_paths(
+                root,
+                &entries,
+                MountOptions {
+                    language: Some("../etc"),
+                    low_violence: false,
+                }
+            ),
+            vec![root.join("citadel"), root.join("core")]
+        );
+
+        let tree = Tree::new("gameinfo-mounts");
+        let game_root = tree.0.join("game");
+        fs::create_dir_all(game_root.join("citadel_russian")).unwrap();
+        fs::create_dir_all(game_root.join("citadel")).unwrap();
+        fs::create_dir_all(game_root.join("core")).unwrap();
+        fs::write(game_root.join("citadel/gameinfo.gi"), gi).unwrap();
+        let mounts = resolve_gameinfo_mounts(
+            &game_root.join("citadel"),
+            MountOptions {
+                language: Some("russian"),
+                low_violence: true, // citadel_lv absent on disk -> skipped
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mounts,
+            vec![
+                game_root.join("citadel_russian"),
+                game_root.join("citadel"),
+                game_root.join("core"),
+            ]
+        );
     }
 }

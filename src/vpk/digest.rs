@@ -1,4 +1,4 @@
-//! Streaming MD5 (RFC 1321) and SHA-256 (FIPS 180-4) for the VPK v2 footer.
+//! Streaming MD5 (RFC 1321), SHA-256 (FIPS 180-4), and BLAKE3 for the VPK v2 footer.
 
 struct Blocks {
     pending: [u8; 64],
@@ -222,6 +222,256 @@ fn sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
     }
 }
 
+const BLAKE3_IV: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+const BLAKE3_CHUNK_LEN: usize = 1024;
+const BLAKE3_BLOCK_LEN: usize = 64;
+const BLAKE3_CHUNK_START: u32 = 1 << 0;
+const BLAKE3_CHUNK_END: u32 = 1 << 1;
+const BLAKE3_PARENT: u32 = 1 << 2;
+const BLAKE3_ROOT: u32 = 1 << 3;
+const BLAKE3_MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+#[inline]
+fn blake3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
+    state[d] = (state[d] ^ state[a]).rotate_right(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(12);
+    state[a] = state[a].wrapping_add(state[b]).wrapping_add(my);
+    state[d] = (state[d] ^ state[a]).rotate_right(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_right(7);
+}
+
+fn blake3_compress(
+    cv: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut state = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        BLAKE3_IV[0],
+        BLAKE3_IV[1],
+        BLAKE3_IV[2],
+        BLAKE3_IV[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    let mut m = *block_words;
+    for round in 0..7 {
+        blake3_g(&mut state, 0, 4, 8, 12, m[0], m[1]);
+        blake3_g(&mut state, 1, 5, 9, 13, m[2], m[3]);
+        blake3_g(&mut state, 2, 6, 10, 14, m[4], m[5]);
+        blake3_g(&mut state, 3, 7, 11, 15, m[6], m[7]);
+        blake3_g(&mut state, 0, 5, 10, 15, m[8], m[9]);
+        blake3_g(&mut state, 1, 6, 11, 12, m[10], m[11]);
+        blake3_g(&mut state, 2, 7, 8, 13, m[12], m[13]);
+        blake3_g(&mut state, 3, 4, 9, 14, m[14], m[15]);
+        if round < 6 {
+            let prev = m;
+            for (slot, &idx) in m.iter_mut().zip(&BLAKE3_MSG_PERMUTATION) {
+                *slot = prev[idx];
+            }
+        }
+    }
+    for i in 0..8 {
+        state[i] ^= state[i + 8];
+        state[i + 8] ^= cv[i];
+    }
+    state
+}
+
+fn blake3_words(block: &[u8; BLAKE3_BLOCK_LEN]) -> [u32; 16] {
+    let (chunks, _) = block.as_chunks::<4>();
+    std::array::from_fn(|i| u32::from_le_bytes(chunks[i]))
+}
+
+fn first_8(words: [u32; 16]) -> [u32; 8] {
+    std::array::from_fn(|i| words[i])
+}
+
+struct Blake3Output {
+    input_cv: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+impl Blake3Output {
+    fn chaining_value(&self) -> [u32; 8] {
+        first_8(blake3_compress(
+            &self.input_cv,
+            &self.block_words,
+            self.counter,
+            self.block_len,
+            self.flags,
+        ))
+    }
+
+    fn root_bytes(&self) -> [u8; 32] {
+        let words = first_8(blake3_compress(
+            &self.input_cv,
+            &self.block_words,
+            0,
+            self.block_len,
+            self.flags | BLAKE3_ROOT,
+        ));
+        words
+            .map(u32::to_le_bytes)
+            .as_flattened()
+            .try_into()
+            .expect("eight BLAKE3 words")
+    }
+}
+
+fn blake3_parent_output(left: [u32; 8], right: [u32; 8]) -> Blake3Output {
+    let block_words = std::array::from_fn(|i| if i < 8 { left[i] } else { right[i - 8] });
+    Blake3Output {
+        input_cv: BLAKE3_IV,
+        block_words,
+        counter: 0,
+        block_len: BLAKE3_BLOCK_LEN as u32,
+        flags: BLAKE3_PARENT,
+    }
+}
+
+struct Blake3ChunkState {
+    cv: [u32; 8],
+    chunk_counter: u64,
+    block: [u8; BLAKE3_BLOCK_LEN],
+    block_len: u8,
+    blocks_compressed: u8,
+}
+
+impl Blake3ChunkState {
+    fn new(chunk_counter: u64) -> Self {
+        Self {
+            cv: BLAKE3_IV,
+            chunk_counter,
+            block: [0; BLAKE3_BLOCK_LEN],
+            block_len: 0,
+            blocks_compressed: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        BLAKE3_BLOCK_LEN * usize::from(self.blocks_compressed) + usize::from(self.block_len)
+    }
+
+    fn start_flag(&self) -> u32 {
+        if self.blocks_compressed == 0 {
+            BLAKE3_CHUNK_START
+        } else {
+            0
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if usize::from(self.block_len) == BLAKE3_BLOCK_LEN {
+                let words = blake3_words(&self.block);
+                self.cv = first_8(blake3_compress(
+                    &self.cv,
+                    &words,
+                    self.chunk_counter,
+                    BLAKE3_BLOCK_LEN as u32,
+                    self.start_flag(),
+                ));
+                self.blocks_compressed += 1;
+                self.block = [0; BLAKE3_BLOCK_LEN];
+                self.block_len = 0;
+            }
+            let used = usize::from(self.block_len);
+            let take = (BLAKE3_BLOCK_LEN - used).min(input.len());
+            self.block[used..used + take].copy_from_slice(&input[..take]);
+            self.block_len += take as u8;
+            input = &input[take..];
+        }
+    }
+
+    fn output(&self) -> Blake3Output {
+        Blake3Output {
+            input_cv: self.cv,
+            block_words: blake3_words(&self.block),
+            counter: self.chunk_counter,
+            block_len: u32::from(self.block_len),
+            flags: self.start_flag() | BLAKE3_CHUNK_END,
+        }
+    }
+}
+
+pub(super) struct Blake3 {
+    chunk: Blake3ChunkState,
+    cv_stack: [[u32; 8]; 54],
+    cv_stack_len: usize,
+}
+
+impl Blake3 {
+    pub(super) fn new() -> Self {
+        Self {
+            chunk: Blake3ChunkState::new(0),
+            cv_stack: [[0; 8]; 54],
+            cv_stack_len: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hash(bytes: &[u8]) -> [u8; 32] {
+        let mut digest = Self::new();
+        digest.update(bytes);
+        digest.finish()
+    }
+
+    fn add_chunk_cv(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
+        while total_chunks & 1 == 0 {
+            self.cv_stack_len -= 1;
+            new_cv =
+                blake3_parent_output(self.cv_stack[self.cv_stack_len], new_cv).chaining_value();
+            total_chunks >>= 1;
+        }
+        self.cv_stack[self.cv_stack_len] = new_cv;
+        self.cv_stack_len += 1;
+    }
+
+    pub(super) fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.chunk.len() == BLAKE3_CHUNK_LEN {
+                let chunk_cv = self.chunk.output().chaining_value();
+                let total_chunks = self.chunk.chunk_counter + 1;
+                self.add_chunk_cv(chunk_cv, total_chunks);
+                self.chunk = Blake3ChunkState::new(total_chunks);
+            }
+            let take = (BLAKE3_CHUNK_LEN - self.chunk.len()).min(input.len());
+            self.chunk.update(&input[..take]);
+            input = &input[take..];
+        }
+    }
+
+    pub(super) fn finish(self) -> [u8; 32] {
+        let mut output = self.chunk.output();
+        let mut remaining = self.cv_stack_len;
+        while remaining > 0 {
+            remaining -= 1;
+            output = blake3_parent_output(self.cv_stack[remaining], output.chaining_value());
+        }
+        output.root_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +538,74 @@ mod tests {
                     stream.update(part);
                 }
                 assert_eq!(hex(stream.finish()), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn blake3_matches_official_vectors_and_streaming_boundaries() {
+        assert_eq!(
+            hex(Blake3::hash(b"abc")),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+        for (len, expected) in [
+            (
+                0usize,
+                "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+            ),
+            (
+                1,
+                "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+            ),
+            (
+                63,
+                "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+            ),
+            (
+                64,
+                "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+            ),
+            (
+                65,
+                "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+            ),
+            (
+                1023,
+                "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+            ),
+            (
+                1024,
+                "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+            ),
+            (
+                1025,
+                "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+            ),
+            (
+                2048,
+                "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+            ),
+            (
+                2049,
+                "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+            ),
+            (
+                3072,
+                "b98cb0ff3623be03326b373de6b9095218513e64f1ee2edd2525c7ad1e5cffd2",
+            ),
+            (
+                10240,
+                "dccc225642830d32489c56d1e65478fb790324dc9ebbcc0de9aaa64944e6fe7e",
+            ),
+        ] {
+            let input: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            assert_eq!(hex(Blake3::hash(&input)), expected, "len={len}");
+            for step in [1, 7, 63, 64, 65, 1023, 1024, 1025] {
+                let mut stream = Blake3::new();
+                for part in input.chunks(step) {
+                    stream.update(part);
+                }
+                assert_eq!(hex(stream.finish()), expected, "len={len} step={step}");
             }
         }
     }
