@@ -4,6 +4,7 @@ use crate::error::{Result, malformed};
 use crate::kv3::{self, Value};
 use crate::ntro;
 
+mod choreo;
 mod manifest;
 
 fn parse_kv3_block(bytes: &[u8], budget: &mut Budget) -> Option<Result<kv3::Document>> {
@@ -179,7 +180,7 @@ impl<'a> Resource<'a> {
     }
 
     /// The `DATA` block as a tree: binary or text KV3, an `NTRO`-described struct, or a
-    /// version-one resource manifest. `None` when a tree encoding is unavailable.
+    /// version-one resource manifest or choreography list. `None` when a tree encoding is unavailable.
     pub fn data(&self) -> Option<Result<Value>> {
         self.data_in(&mut Budget::named("DATA"))
     }
@@ -204,7 +205,46 @@ impl<'a> Resource<'a> {
                 )
             }));
         }
-        manifest::read_if_recognized(self, bytes, budget)
+        // These version-one formats begin with a field-relative table offset.
+        let offset = u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize;
+        if self.version != 1 || !(8..=bytes.len()).contains(&offset) {
+            return None;
+        }
+        match self.binary_data_kind(budget) {
+            Ok(Some(BinaryData::Choreography)) => Some(choreo::read(bytes, budget)),
+            Ok(Some(BinaryData::Manifest)) => Some(manifest::read(bytes, budget)),
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    fn binary_data_kind(&self, budget: &mut Budget) -> Result<Option<BinaryData>> {
+        if let Some(redi) = self.block(b"REDI") {
+            let mut c = Cursor::new(redi, "REDI");
+            c.take(24)?; // The fourth table contains the compiler's special dependencies.
+            let start = c.offset32()?;
+            let count = c.len32()?;
+            if count == 0 {
+                return Ok(None);
+            }
+            if count > redi.len().saturating_sub(start) / 16 {
+                return Err(malformed("REDI", "special dependency table outside block"));
+            }
+            let mut row = Cursor::new(redi, "REDI");
+            row.take(start)?;
+            row.take(4)?;
+            let offset = row.offset32()?;
+            return Ok(redi.get(offset..).and_then(BinaryData::compiler_cstr));
+        }
+        let Some(edit) = self.kv3_in(b"RED2", budget) else {
+            return Ok(None);
+        };
+        Ok(edit?
+            .root
+            .array("m_SpecialDependencies")
+            .first()
+            .and_then(|dep| dep.str_field("m_CompilerIdentifier"))
+            .and_then(|name| BinaryData::compiler(name.as_bytes())))
     }
 
     /// The files this resource references (`RERL`), empty when it has none.
@@ -246,6 +286,28 @@ impl<'a> Resource<'a> {
             refs.push(ExternalRef { id, name });
         }
         Ok(refs)
+    }
+}
+
+enum BinaryData {
+    Manifest,
+    Choreography,
+}
+
+impl BinaryData {
+    fn compiler_cstr(tail: &[u8]) -> Option<Self> {
+        // The longest compiler identifier we recognize, including its terminator.
+        let limit = b"CompileChoreoSceneFileData\0".len().min(tail.len());
+        let end = tail[..limit].iter().position(|&b| b == 0)?;
+        Self::compiler(&tail[..end])
+    }
+
+    fn compiler(name: &[u8]) -> Option<Self> {
+        match name {
+            b"CompileResourceManifest" => Some(Self::Manifest),
+            b"CompileChoreoSceneFileData" => Some(Self::Choreography),
+            _ => None,
+        }
     }
 }
 
