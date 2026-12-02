@@ -318,8 +318,8 @@ fn write_levels(
 }
 
 /// The KTX2 file of plain channels a native-format KTX2 file (`bytes`) decodes to, for a GPU that
-/// samples no block format: every level decoded (BC1, BC3, BC7 and RGBA8 to RGBA8; BC4 to its
-/// one channel, BC5 to its two, which a normal map is read as), sRGB where the file is. Any
+/// samples no block format: every level decoded (BC1, BC3 and BC7 to RGBA8; BC4 to its
+/// one channel, BC5 to its two, with plain R8, RG8 and RGBA8 retained), sRGB where the file is. Any
 /// other file is an error.
 pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
     let word = |at: usize| {
@@ -341,8 +341,8 @@ pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
     let (vk, width, height, levels) = (word(12)?, word(20)?, word(24)?, word(40)? as usize);
     let (format, srgb) = format_of(vk).ok_or_else(|| malformed(WHAT, format!("format {vk}")))?;
     let plain = match format {
-        PixelFormat::Bc4 => PixelFormat::R8,
-        PixelFormat::Bc5 => PixelFormat::Rg8,
+        PixelFormat::Bc4 | PixelFormat::R8 => PixelFormat::R8,
+        PixelFormat::Bc5 | PixelFormat::Rg8 => PixelFormat::Rg8,
         _ => PixelFormat::Rgba8,
     };
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || levels > 32 {
@@ -368,6 +368,10 @@ pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
         let (w, h) = ((width >> level).max(1), (height >> level).max(1));
         if format.level_size(w, h) != Some(length) {
             return Err(malformed(WHAT, format!("level {level} is not {w} x {h}")));
+        }
+        if format == plain {
+            mips.push(data.to_vec());
+            continue;
         }
         let rgba = super::rgba::decode(format, data, w, h)?;
         mips.push(match plain {
@@ -401,6 +405,9 @@ fn format_of(vk: u32) -> Option<(PixelFormat, bool)> {
         141 => (P::Bc5, false),
         145 => (P::Bc7, false),
         146 => (P::Bc7, true),
+        9 => (P::R8, false),
+        15 => (P::R8, true),
+        16 => (P::Rg8, false),
         37 => (P::Rgba8, false),
         43 => (P::Rgba8, true),
         _ => return None,
@@ -410,6 +417,29 @@ fn format_of(vk: u32) -> Option<(PixelFormat, bool)> {
 #[cfg(test)]
 mod tests {
     use super::{Encoding, PixelFormat, write};
+
+    #[test]
+    fn audit_plain_single_and_dual_channel_decoding_is_idempotent() {
+        for (compressed, native, size) in [
+            (PixelFormat::Bc4, PixelFormat::R8, 8),
+            (PixelFormat::Bc5, PixelFormat::Rg8, 16),
+        ] {
+            let mut block = vec![0; size];
+            block[0] = 170;
+            if size == 16 {
+                block[8] = 42;
+            }
+            let file = write(4, 4, compressed, Encoding::Linear, &[block]);
+            let plain = super::to_plain(&file).unwrap();
+            let pixels = if size == 8 {
+                vec![170; 16]
+            } else {
+                [170, 42].repeat(16)
+            };
+            assert_eq!(plain, write(4, 4, native, Encoding::Linear, &[pixels]));
+            assert_eq!(super::to_plain(&plain).unwrap(), plain);
+        }
+    }
 
     #[test]
     fn bc1_mips_use_eight_byte_alignment_and_end_at_the_largest_mip() {
