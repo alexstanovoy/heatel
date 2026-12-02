@@ -220,8 +220,7 @@ impl<'a> Resource<'a> {
 
     fn binary_data_kind(&self, budget: &mut Budget) -> Result<Option<BinaryData>> {
         if let Some(redi) = self.block(b"REDI") {
-            let mut c = Cursor::new(redi, "REDI");
-            c.take(24)?; // The fourth table contains the compiler's special dependencies.
+            let mut c = Cursor::at(redi, 24, "REDI")?; // Fourth table: special dependencies.
             let start = c.offset32()?;
             let count = c.len32()?;
             if count == 0 {
@@ -230,15 +229,13 @@ impl<'a> Resource<'a> {
             if count > redi.len().saturating_sub(start) / 16 {
                 return Err(malformed("REDI", "special dependency table outside block"));
             }
-            let mut row = Cursor::new(redi, "REDI");
-            row.take(start)?;
+            let mut row = Cursor::at(redi, start, "REDI")?;
             for _ in 0..count {
                 budget.charge(16)?;
                 row.take(4)?; // Description string offset.
-                let offset = row
-                    .pos()
-                    .checked_add_signed(row.i32()? as isize)
-                    .and_then(|at| redi.get(at..))
+                let at = row.rel_offset32()?;
+                let offset = redi
+                    .get(at..)
                     .ok_or_else(|| malformed("REDI", "compiler identifier outside block"))?;
                 if let Some(kind) = BinaryData::compiler_cstr(offset) {
                     return Ok(Some(kind));
@@ -271,8 +268,7 @@ impl<'a> Resource<'a> {
         let body = self.body();
         // Offsets count from their own field and may point anywhere in the body, so names may
         // overlap: their copies are charged, or a small file would name gigabytes.
-        let mut c = Cursor::new(body, "RERL");
-        c.take(block.offset as usize)?;
+        let mut c = Cursor::at(body, block.offset as usize, "RERL")?;
         let list_at = c.offset32()?;
         let count = c.u32()? as usize;
         let list_len = count
@@ -283,17 +279,14 @@ impl<'a> Resource<'a> {
             .checked_add(list_len)
             .filter(|&end| end <= body.len())
             .ok_or_else(|| malformed("RERL", format!("{count} references past body end")))?;
-        let mut c = Cursor::new(body, "RERL");
-        c.take(list_at)?;
+        let mut c = Cursor::at(body, list_at, "RERL")?;
         budget.slots::<ExternalRef>(count)?;
         let mut refs = Vec::with_capacity(count);
         for _ in 0..count {
             let id = c.u64()?;
             let name_at = c.offset32()?;
             c.take(4)?;
-            let mut name = Cursor::new(body, "RERL name");
-            name.take(name_at)?;
-            let name = budget.text(name.cstr()?)?;
+            let name = budget.text(Cursor::at(body, name_at, "RERL name")?.cstr()?)?;
             refs.push(ExternalRef { id, name });
         }
         Ok(refs)
@@ -323,8 +316,7 @@ impl BinaryData {
 }
 
 fn parse_blocks(body: &[u8], table_at: usize, count: usize) -> Result<Vec<Block>> {
-    let mut c = Cursor::new(body, "resource block table");
-    c.take(table_at)?;
+    let mut c = Cursor::at(body, table_at, "resource block table")?;
     let mut blocks = Vec::with_capacity(count);
     for _ in 0..count {
         let kind = c.array()?;

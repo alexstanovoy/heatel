@@ -172,6 +172,50 @@ impl Kv {
             .take_while(move |&(item, _)| *item == index)
             .map(|(_, condition)| condition.as_str())
     }
+
+    pub(crate) fn children(&self) -> &[(String, Kv)] {
+        self.block().unwrap_or_default()
+    }
+
+    pub(crate) fn children_of(&self, key: &str) -> &[(String, Kv)] {
+        self.get(key).map_or(&[], Self::children)
+    }
+
+    pub(crate) fn trimmed(&self, key: &str) -> Option<&str> {
+        self.get(key)?.as_str().map(str::trim)
+    }
+
+    pub(crate) fn nonempty(&self, key: &str) -> Option<&str> {
+        self.trimmed(key).filter(|value| !value.is_empty())
+    }
+
+    pub(crate) fn is_truthy(value: &str) -> bool {
+        value == "1" || value.eq_ignore_ascii_case("true")
+    }
+
+    pub(crate) fn flag(&self, key: &str) -> bool {
+        self.trimmed(key).is_some_and(Self::is_truthy)
+    }
+
+    /// Visits every nested block under `self` in depth-first file order.
+    pub(crate) fn walk_blocks<'a>(
+        &'a self,
+        mut visit: impl FnMut(&'a str, &'a Kv) -> Result<()>,
+    ) -> Result<()> {
+        let mut stack: Vec<(&'a str, &'a Kv)> = Vec::new();
+        let push = |stack: &mut Vec<(&'a str, &'a Kv)>, node: &'a Kv| {
+            stack.extend(node.children().iter().rev().map(|(k, v)| (k.as_str(), v)));
+        };
+        push(&mut stack, self);
+        while let Some((name, node)) = stack.pop() {
+            if node.block().is_none() {
+                continue;
+            }
+            visit(name, node)?;
+            push(&mut stack, node);
+        }
+        Ok(())
+    }
 }
 
 /// The tokens of `text`, read as they are asked for.

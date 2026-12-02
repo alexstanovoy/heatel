@@ -98,11 +98,7 @@ impl Reader<'_, '_> {
     }
 
     fn number(&mut self) -> Result<Value> {
-        let value = f32::from_bits(self.c.u32()?);
-        if !value.is_finite() {
-            return Err(malformed(WHAT, "non-finite number"));
-        }
-        Ok(value.into())
+        self.c.finite_f32().map(Value::from)
     }
 
     fn list(&mut self, mut item: impl FnMut(&mut Self) -> Result<Value>) -> Result<Value> {

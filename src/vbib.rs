@@ -278,17 +278,10 @@ pub(crate) fn from_vbib(block: &[u8], budget: &mut Budget) -> Result<(Vec<Buffer
     Ok((vertices, list(index_at, index_count, false)?))
 }
 
-/// A cursor at `at` of `block`.
-fn seek(block: &[u8], at: usize) -> Result<Cursor<'_>> {
-    let mut c = Cursor::new(block, "VBIB");
-    c.take(at)?;
-    Ok(c)
-}
-
 /// One 24-byte buffer header: count, stride and flags, then (offset, count) of its fields and
 /// (offset, size) of its data, each offset counted from its own field.
 fn binary_buffer(block: &[u8], at: usize, vertex: bool, budget: &mut Budget) -> Result<Buffer> {
-    let mut c = seek(block, at)?;
+    let mut c = Cursor::at(block, at, "VBIB")?;
     let count = c.u32()? as usize;
     let size = c.u32()?;
     let fields_at = c.offset32()?;
@@ -302,7 +295,7 @@ fn binary_buffer(block: &[u8], at: usize, vertex: bool, budget: &mut Budget) -> 
     for i in 0..field_count {
         fields.push(binary_field(block, fields_at + i * 56, budget)?);
     }
-    let stored = seek(block, data_at)?.take(stored)?;
+    let stored = Cursor::at(block, data_at, "VBIB")?.take(stored)?;
     let compressed = count.saturating_mul(stride) > stored.len();
     let packing = Packing {
         meshopt: compressed && size & FLAG_NOT_MESHOPT == 0,
@@ -326,7 +319,7 @@ fn binary_buffer(block: &[u8], at: usize, vertex: bool, budget: &mut Budget) -> 
 
 /// A 56-byte field: a 32-byte name, semantic index, format, offset, then slot data.
 fn binary_field(block: &[u8], at: usize, budget: &mut Budget) -> Result<Field> {
-    let mut c = seek(block, at)?;
+    let mut c = Cursor::at(block, at, "VBIB")?;
     let name = c.take(32)?;
     let end = name.iter().position(|&b| b == 0).unwrap_or(32);
     let semantic = uppercase_semantic(&name[..end], budget)?;

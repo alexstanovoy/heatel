@@ -66,16 +66,8 @@ pub fn entries(script: &[u8]) -> Result<Vec<Entry>> {
     let tree = parse_kv_repeats(text(script)?)?;
     let mut out: Vec<Entry> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut stack: Vec<(&str, &Kv)> = Vec::new();
-    push_block(&mut stack, &tree);
-    while let Some((name, block)) = stack.pop() {
-        if block.block().is_none() {
-            continue;
-        }
-        let holds = ["AbilityValues", "ItemCost", "AbilityBehavior"]
-            .iter()
-            .any(|key| block.get(key).is_some());
-        if holds && seen.insert(name) {
+    tree.walk_blocks(|name, block| {
+        if is_entry_block(block) && seen.insert(name) {
             if out.len() >= MAX_ENTRIES {
                 return Err(malformed(
                     "scripts",
@@ -84,37 +76,30 @@ pub fn entries(script: &[u8]) -> Result<Vec<Entry>> {
             }
             out.push(entry(name, block));
         }
-        push_block(&mut stack, block);
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
-/// Pushes a node's children so that they pop in file order.
-fn push_block<'a>(stack: &mut Vec<(&'a str, &'a Kv)>, node: &'a Kv) {
-    stack.extend(
-        node.block()
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .map(|(k, v)| (k.as_str(), v)),
-    );
+pub(crate) fn is_entry_block(block: &Kv) -> bool {
+    ["AbilityValues", "ItemCost", "AbilityBehavior"]
+        .iter()
+        .any(|key| block.get(key).is_some())
 }
 
 fn entry(name: &str, block: &Kv) -> Entry {
-    let string = |key: &str| match block.get(key) {
-        Some(Kv::Text(text)) if !text.is_empty() => Some(text.clone()),
-        _ => None,
+    let string = |key: &str| {
+        block
+            .get(key)
+            .and_then(Kv::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
     let particles = block
-        .get("precache")
-        .and_then(Kv::block)
-        .unwrap_or_default()
+        .children_of("precache")
         .iter()
         .filter(|(key, _)| key == "particle")
-        .filter_map(|(_, value)| match value {
-            Kv::Text(path) => Some(path.clone()),
-            Kv::Block(_) => None,
-        })
+        .filter_map(|(_, value)| value.as_str().map(str::to_owned))
         .take(MAX_PARTICLES)
         .collect();
     Entry {
@@ -168,7 +153,7 @@ pub fn npc_models_from_trees(trees: &[Kv]) -> Result<BTreeMap<String, String>> {
         let Some(root) = tree.get("DOTAUnits").or_else(|| tree.get("DOTAHeroes")) else {
             continue;
         };
-        for (name, definition) in root.block().unwrap_or_default() {
+        for (name, definition) in root.children() {
             if definition.block().is_none() {
                 continue;
             }

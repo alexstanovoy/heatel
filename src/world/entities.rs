@@ -186,9 +186,9 @@ fn read_binary(bytes: &[u8], budget: &mut Budget) -> Result<Object> {
 fn read_field(cursor: &mut Cursor<'_>, budget: &mut Budget) -> Result<Value> {
     // Source 2 schemasystem fieldtype_t for the types carried by binary key values.
     let value = match cursor.u32()? {
-        0x01 => Value::from(f32::from_bits(cursor.u32()?)),
+        0x01 => Value::from(cursor.f32()?),
         0x03 | 0x27 => {
-            let vector = [cursor.u32()?, cursor.u32()?, cursor.u32()?].map(f32::from_bits);
+            let vector = [cursor.f32()?, cursor.f32()?, cursor.f32()?];
             budget.slots::<Value>(vector.len())?;
             Value::from(vector)
         }

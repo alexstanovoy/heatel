@@ -55,9 +55,8 @@ impl GridNav {
         if magic != MAGIC {
             return Err(malformed("gnv", format!("magic {magic:08x}")));
         }
-        let mut float = || -> Result<f32> { c.array().map(f32::from_le_bytes) };
-        let edge = float()?;
-        let center = [float()?, float()?];
+        let edge = c.f32()?;
+        let center = [c.f32()?, c.f32()?];
         if !(edge.is_finite() && edge > 0.0 && edge <= MAX_EDGE) {
             return Err(malformed("gnv", format!("cell edge {edge}")));
         }

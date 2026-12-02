@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::budget::Budget;
 use crate::error::Result;
 use crate::keyvalues::{Kv, decode_text, ordered_localization_table, parse_kv, parse_kv_in, text};
+use crate::scripts::is_entry_block;
 
 const LOCALIZATION: &str = "resource/localization/abilities_english.txt";
 const PREFIX: &str = "dota_tooltip_ability_";
@@ -144,9 +145,7 @@ fn entry(
         })
         .unwrap_or_default();
     let values: Vec<(String, String)> = block
-        .and_then(|b| b.get("AbilityValues"))
-        .and_then(Kv::block)
-        .unwrap_or_default()
+        .map_or(&[][..], |b| b.children_of("AbilityValues"))
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), level_values(Some(v))?)))
         .collect();
@@ -224,29 +223,12 @@ fn substitute<'a>(label: &str, mut variable: impl FnMut(&str) -> Option<&'a str>
 /// The first block anywhere under `node` (depth first, in file order) for each wanted name
 /// that holds an ability or item.
 fn find_blocks<'a>(node: &'a Kv, wanted: &[String], found: &mut HashMap<&'a str, &'a Kv>) {
-    let mut stack: Vec<(&'a str, &'a Kv)> = Vec::new();
-    let push = |stack: &mut Vec<(&'a str, &'a Kv)>, node: &'a Kv| {
-        stack.extend(
-            node.block()
-                .unwrap_or_default()
-                .iter()
-                .rev()
-                .map(|(k, v)| (k.as_str(), v)),
-        );
-    };
-    push(&mut stack, node);
-    while let Some((k, v)) = stack.pop() {
-        if v.block().is_none() {
-            continue;
-        }
-        let holds = ["AbilityValues", "ItemCost", "AbilityBehavior"]
-            .iter()
-            .any(|key| v.get(key).is_some());
-        if holds && !found.contains_key(k) && wanted.iter().any(|w| w == k) {
+    let _ = node.walk_blocks(|k, v| {
+        if is_entry_block(v) && !found.contains_key(k) && wanted.iter().any(|w| w == k) {
             found.insert(k, v);
         }
-        push(&mut stack, v);
-    }
+        Ok(())
+    });
 }
 
 /// How a localization variable's text is supplied.
@@ -627,9 +609,9 @@ pub struct ScalingValue {
 
 impl ScalingValue {
     fn parse(node: &Kv) -> Self {
-        let block = children(Some(node));
+        let block = node.children();
         Self {
-            levels: levels(node.as_str().or_else(|| field(node, "value"))),
+            levels: levels(node.as_str().or_else(|| node.nonempty("value"))),
             conditional: block
                 .iter()
                 .filter(|(key, value)| key.starts_with("special_bonus_") && value.block().is_some())
@@ -659,8 +641,8 @@ impl ScalingValue {
     }
 
     fn resolve_with(&self, context: &Context<'_>, bonus_only: bool) -> Vec<f64> {
-        if self.attribute("dynamic_value").is_some_and(truthy)
-            || (self.attribute("RequiresShard").is_some_and(truthy) && !context.shard)
+        if self.attribute("dynamic_value").is_some_and(Kv::is_truthy)
+            || (self.attribute("RequiresShard").is_some_and(Kv::is_truthy) && !context.shard)
         {
             return Vec::new();
         }
@@ -799,21 +781,6 @@ fn levels(raw: Option<&str>) -> Vec<f64> {
         .unwrap_or_default()
 }
 
-fn children(node: Option<&Kv>) -> &[(String, Kv)] {
-    node.and_then(Kv::block).unwrap_or_default()
-}
-
-fn field<'a>(node: &'a Kv, key: &str) -> Option<&'a str> {
-    node.get(key)?
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn truthy(value: &str) -> bool {
-    value == "1" || value.eq_ignore_ascii_case("true")
-}
-
 fn flags(raw: Option<&str>) -> Vec<String> {
     raw.unwrap_or_default()
         .split('|')
@@ -825,7 +792,7 @@ fn flags(raw: Option<&str>) -> Vec<String> {
 
 fn read_scaling(node: &Kv) -> BTreeMap<String, ScalingValue> {
     let mut values = BTreeMap::new();
-    for (key, value) in children(Some(node)) {
+    for (key, value) in node.children() {
         if key.starts_with("Ability")
             || matches!(
                 key.as_str(),
@@ -838,15 +805,15 @@ fn read_scaling(node: &Kv) -> BTreeMap<String, ScalingValue> {
             }
         }
     }
-    for (_, group) in children(node.get("AbilitySpecial")) {
-        for (name, value) in children(Some(group)) {
+    for (_, group) in node.children_of("AbilitySpecial") {
+        for (name, value) in group.children() {
             let value = ScalingValue::parse(value);
             if !value.levels.is_empty() && !name.starts_with("LinkedSpecialBonus") {
                 values.insert(name.to_ascii_lowercase(), value);
             }
         }
     }
-    for (key, value) in children(node.get("AbilityValues")) {
+    for (key, value) in node.children_of("AbilityValues") {
         let parsed = ScalingValue::parse(value);
         let key = key.to_ascii_lowercase();
         if parsed.levels.is_empty()
@@ -960,7 +927,7 @@ pub struct AbilityTags {
 impl AbilityTags {
     fn from_fields(fields: &BTreeMap<String, String>) -> Self {
         let get = |key| fields.get(key).map(String::as_str);
-        let flag = |key| get(key).is_some_and(truthy);
+        let flag = |key| get(key).is_some_and(Kv::is_truthy);
         let behavior = flags(get("AbilityBehavior"));
         Self {
             innate: flag("Innate")
@@ -990,7 +957,7 @@ impl AbilityTags {
                 "SPELL_DISPELLABLE_NO" => Dispel::None,
                 other => Dispel::Other(other.to_owned()),
             }),
-            breakable: get("IsBreakable").map(truthy),
+            breakable: get("IsBreakable").map(Kv::is_truthy),
             has_scepter_upgrade: flag("HasScepterUpgrade"),
             has_shard_upgrade: flag("HasShardUpgrade"),
             granted_by_scepter: flag("IsGrantedByScepter"),
@@ -1344,7 +1311,7 @@ impl TooltipCatalog {
 
     fn read_script(&mut self, tree: &Kv) {
         self.read_definitions(tree.get("DOTAAbilities"));
-        for (name, node) in children(tree.get("DOTAHeroes")) {
+        for (name, node) in tree.children_of("DOTAHeroes") {
             if !name.starts_with("npc_dota_hero_") || node.block().is_none() {
                 continue;
             }
@@ -1357,13 +1324,14 @@ impl TooltipCatalog {
     }
 
     fn read_definitions(&mut self, tree: Option<&Kv>) {
-        for (name, node) in children(tree) {
+        for (name, node) in tree.map_or(&[][..], Kv::children) {
             if let Some(block) = node.block() {
                 self.definitions
                     .entry(name.to_ascii_lowercase())
                     .or_insert_with(|| Definition {
-                        base: field(node, "_base")
-                            .or_else(|| field(node, "BaseClass"))
+                        base: node
+                            .nonempty("_base")
+                            .or_else(|| node.nonempty("BaseClass"))
                             .map(str::to_ascii_lowercase),
                         fields: block
                             .iter()
@@ -1511,7 +1479,8 @@ fn inherit_value(inherited: &mut ScalingValue, current: &ScalingValue) {
 }
 
 fn read_hero(node: &Kv, definitions: Option<&Kv>) -> Hero {
-    let slots = children(Some(node))
+    let slots = node
+        .children()
         .iter()
         .filter_map(|(key, value)| {
             let number = key.strip_prefix("Ability")?.parse().ok()?;
@@ -1519,18 +1488,20 @@ fn read_hero(node: &Kv, definitions: Option<&Kv>) -> Hero {
             (!value.is_empty()).then(|| (number, value.to_owned()))
         })
         .collect();
-    let definitions = children(definitions)
+    let definitions = definitions
+        .map_or(&[][..], Kv::children)
         .iter()
         .filter(|(_, node)| node.block().is_some())
         .map(|(name, _)| name.clone())
         .collect();
-    let facets = children(node.get("Facets"))
+    let facets = node
+        .children_of("Facets")
         .iter()
         .filter(|(_, node)| node.block().is_some())
         .map(|(name, node)| read_facet(name, node))
         .collect();
     Hero {
-        enabled: field(node, "Enabled").is_some_and(truthy),
+        enabled: node.flag("Enabled"),
         slots,
         definitions,
         facets,
@@ -1538,20 +1509,22 @@ fn read_hero(node: &Kv, definitions: Option<&Kv>) -> Hero {
 }
 
 fn read_facet(name: &str, node: &Kv) -> Facet {
-    let get = |key| field(node, key);
     Facet {
         name: name.to_owned(),
-        deprecated: get("Deprecated").is_some_and(truthy),
-        icon: get("Icon").map(str::to_owned),
-        color: get("Color").map(str::to_owned),
-        gradient: get("GradientID").and_then(|value| value.parse().ok()),
-        abilities: children(node.get("Abilities"))
+        deprecated: node.flag("Deprecated"),
+        icon: node.nonempty("Icon").map(str::to_owned),
+        color: node.nonempty("Color").map(str::to_owned),
+        gradient: node
+            .nonempty("GradientID")
+            .and_then(|value| value.parse().ok()),
+        abilities: node
+            .children_of("Abilities")
             .iter()
             .filter_map(|(_, ability)| {
                 Some(FacetAbility {
-                    name: field(ability, "AbilityName")?.to_owned(),
-                    replaces: field(ability, "ReplaceAbility").map(str::to_owned),
-                    auto_level: field(ability, "AutoLevelAbility").map(truthy),
+                    name: ability.nonempty("AbilityName")?.to_owned(),
+                    replaces: ability.nonempty("ReplaceAbility").map(str::to_owned),
+                    auto_level: ability.nonempty("AutoLevelAbility").map(Kv::is_truthy),
                 })
             })
             .collect(),

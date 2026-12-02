@@ -272,7 +272,7 @@ pub fn catalog(shops: &[u8], items: &[u8], neutral_items: &[u8]) -> Result<Catal
     };
     let mut budget = Budget::named("shop catalog");
     let items = parse_kv_in(text(items)?, &mut budget)?;
-    for (name, node) in children(items.get("DOTAAbilities")) {
+    for (name, node) in items.children_of("DOTAAbilities") {
         if !name.starts_with("item_") || node.block().is_none() {
             continue;
         }
@@ -290,7 +290,8 @@ pub fn catalog(shops: &[u8], items: &[u8], neutral_items: &[u8]) -> Result<Catal
     }
     let neutral = parse_kv_in(text(neutral_items)?, &mut budget)?;
     if let Some(root) = neutral.get("neutral_items") {
-        output.neutral_tiers = children(root.get("neutral_tiers"))
+        output.neutral_tiers = root
+            .children_of("neutral_tiers")
             .iter()
             .filter_map(|(number, node)| Some(neutral_tier(number.parse().ok()?, node)))
             .collect();
@@ -301,20 +302,8 @@ pub fn catalog(shops: &[u8], items: &[u8], neutral_items: &[u8]) -> Result<Catal
     Ok(output)
 }
 
-fn children(node: Option<&Kv>) -> &[(String, Kv)] {
-    node.and_then(Kv::block).unwrap_or_default()
-}
-
-fn field<'a>(node: &'a Kv, name: &str) -> Option<&'a str> {
-    node.get(name)?.as_str().map(str::trim)
-}
-
 fn number(node: &Kv, key: &str) -> Option<u32> {
-    field(node, key)?.parse().ok()
-}
-
-fn flag(node: &Kv, key: &str) -> bool {
-    field(node, key).is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    node.trimmed(key)?.parse().ok()
 }
 
 fn list(value: &str) -> impl Iterator<Item = &str> {
@@ -328,21 +317,24 @@ fn item(node: &Kv) -> Item {
     Item {
         id: number(node, "ID"),
         cost: number(node, "ItemCost"),
-        purchasable: node.get("ItemPurchasable").is_none() || flag(node, "ItemPurchasable"),
-        recipe: flag(node, "ItemRecipe"),
-        secret_shop: flag(node, "SecretShop"),
-        neutral_trinket: flag(node, "ItemIsNeutralActiveDrop"),
-        neutral_enhancement: flag(node, "ItemIsNeutralPassiveDrop"),
-        neutral_token_tier: field(node, "TokenTier").and_then(|value| value.parse().ok()),
-        tags: list(field(node, "ItemShopTags").unwrap_or_default())
+        purchasable: node.get("ItemPurchasable").is_none() || node.flag("ItemPurchasable"),
+        recipe: node.flag("ItemRecipe"),
+        secret_shop: node.flag("SecretShop"),
+        neutral_trinket: node.flag("ItemIsNeutralActiveDrop"),
+        neutral_enhancement: node.flag("ItemIsNeutralPassiveDrop"),
+        neutral_token_tier: node
+            .trimmed("TokenTier")
+            .and_then(|value| value.parse().ok()),
+        tags: list(node.trimmed("ItemShopTags").unwrap_or_default())
             .map(str::to_owned)
             .collect(),
     }
 }
 
 fn recipe(name: &str, node: &Kv) -> Option<Recipe> {
-    let result = field(node, "ItemResult").filter(|value| !value.is_empty())?;
-    let alternatives = children(node.get("ItemRequirements"))
+    let result = node.nonempty("ItemResult")?;
+    let alternatives = node
+        .children_of("ItemRequirements")
         .iter()
         .filter_map(|(key, value)| {
             Some(Requirements {
@@ -362,13 +354,13 @@ fn recipe(name: &str, node: &Kv) -> Option<Recipe> {
     Some(Recipe {
         item: name.to_owned(),
         result: result.to_owned(),
-        consumes_charges: flag(node, "ItemRecipeConsumesCharges"),
+        consumes_charges: node.flag("ItemRecipeConsumesCharges"),
         alternatives,
     })
 }
 
-fn choices(node: Option<&Kv>) -> Vec<NeutralChoice> {
-    children(node)
+fn choices(items: &[(String, Kv)]) -> Vec<NeutralChoice> {
+    items
         .iter()
         .filter_map(|(name, weight)| {
             Some(NeutralChoice {
@@ -388,26 +380,28 @@ fn neutral_tier(tier: u8, node: &Kv) -> NeutralTier {
         craft_cost: number(node, "craft_cost"),
         recraft_cost: number(node, "recraft_cost"),
         xp_bonus: number(node, "xp_bonus"),
-        pools: children(node.get("item_pools"))
+        pools: node
+            .children_of("item_pools")
             .iter()
             .map(|(name, pool)| NeutralPool {
                 name: name.clone(),
                 options: number(pool, "options"),
-                items: choices(pool.get("items")),
+                items: choices(pool.children_of("items")),
             })
             .collect(),
-        enhancements: children(node.get("enhancements"))
+        enhancements: node
+            .children_of("enhancements")
             .iter()
             .map(|(name, group)| EnhancementGroup {
                 name: name.clone(),
-                items: choices(Some(group)),
+                items: choices(group.children()),
             })
             .collect(),
     }
 }
 
 fn time(node: &Kv, key: &str) -> Option<u32> {
-    let (minutes, seconds) = field(node, key)?.split_once(':')?;
+    let (minutes, seconds) = node.trimmed(key)?.split_once(':')?;
     let minutes: u32 = minutes.parse().ok()?;
     let seconds: u32 = seconds.parse().ok()?;
     (seconds < 60).then_some(())?;

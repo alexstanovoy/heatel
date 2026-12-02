@@ -17,11 +17,11 @@ const MAX_STRING: usize = 1 << 16;
 
 pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Value> {
     let mut c = Cursor::new(bytes, WHAT);
-    let scenes_at = offset(&mut c)?;
+    let scenes_at = c.rel_offset32()?;
     let scene_count = c.len32()?;
-    let offsets_at = offset(&mut c)?;
+    let offsets_at = c.rel_offset32()?;
     let string_count = c.len32()?;
-    let strings_at = offset(&mut c)?;
+    let strings_at = c.rel_offset32()?;
     let pool_size = c.len32()?;
     if scenes_at < c.pos() || scene_count > MAX_SCENES || string_count > MAX_STRINGS {
         return Err(malformed(WHAT, "invalid scene or string table"));
@@ -38,8 +38,8 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Value> {
     budget.slots::<Value>(scene_count)?;
     let mut scenes = Vec::with_capacity(scene_count);
     for _ in 0..scene_count {
-        let name = string_at(bytes, offset(&mut c)?, budget)?;
-        let scene_at = offset(&mut c)?;
+        let name = string_at(bytes, c.rel_offset32()?, budget)?;
+        let scene_at = c.rel_offset32()?;
         let stored = c.len32()?;
         if stored > lzma::MAX_SCENE + 17 {
             return Err(malformed(WHAT, "stored scene exceeds limit"));
@@ -59,12 +59,6 @@ pub(super) fn read(bytes: &[u8], budget: &mut Budget) -> Result<Value> {
         scenes.push(row.into());
     }
     object([("scenes", scenes.into())], budget).map(Value::Object)
-}
-
-fn offset(c: &mut Cursor) -> Result<usize> {
-    c.pos()
-        .checked_add_signed(c.i32()? as isize)
-        .ok_or_else(|| malformed(WHAT, "relative offset overflow"))
 }
 
 fn span(bytes: &[u8], at: usize, size: usize) -> Result<&[u8]> {

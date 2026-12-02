@@ -106,11 +106,8 @@ pub(crate) fn read(
     reader.structure(root, data_at, 0)
 }
 
-/// A cursor at `at` of `file`.
-fn at(file: &[u8], at: usize) -> Result<Cursor<'_>> {
-    let mut c = Cursor::new(file, "NTRO");
-    c.take(at)?;
-    Ok(c)
+fn at(file: &[u8], pos: usize) -> Result<Cursor<'_>> {
+    Cursor::at(file, pos, "NTRO")
 }
 
 /// A string written as an offset from the offset field itself, charged to `budget`; 0 is the
@@ -138,16 +135,12 @@ fn list<'a>(
     held: usize,
     budget: &mut Budget,
 ) -> Result<(Cursor<'a>, usize)> {
-    let field = c.pos();
-    let offset = c.i32()?;
+    let start = c.rel_offset32()?;
     let count = c.u32()? as usize;
     if count.saturating_mul(item_len) > file.len() {
         return Err(malformed("NTRO", format!("a list of {count}")));
     }
     budget.bytes(count.saturating_mul(held))?;
-    let start = field
-        .checked_add_signed(offset as isize)
-        .ok_or_else(|| malformed("NTRO", "list before the file"))?;
     Ok((at(file, if count == 0 { 0 } else { start })?, count))
 }
 
@@ -402,15 +395,14 @@ impl<'a> Reader<'a> {
             let declared = self.struct_of(field)?;
             return self.structure(declared, at, depth + 1);
         }
-        let file = self.file;
-        let mut c = self::at(file, at)?;
+        let mut c = self::at(self.file, at)?;
         // A vector's components are values of their own: a matrix is sixteen.
         let budget = &mut self.budget;
         let mut floats = |c: &mut Cursor, n: usize| -> Result<Value> {
             budget.bytes(n * size_of::<Value>())?;
             let mut items = Vec::with_capacity(n);
             for _ in 0..n {
-                items.push(Value::from(f32::from_bits(c.u32()?)));
+                items.push(Value::from(c.f32()?));
             }
             Ok(Value::Array(items))
         };
@@ -429,7 +421,7 @@ impl<'a> Reader<'a> {
             UINT16 => Value::UInt(u64::from(c.u16()?)),
             INT | INT32 => Value::Int(i64::from(c.i32()?)),
             UINT | UINT32 => Value::UInt(u64::from(c.u32()?)),
-            FLOAT_8 | FLOAT => Value::from(f32::from_bits(c.u32()?)),
+            FLOAT_8 | FLOAT => Value::from(c.f32()?),
             DOUBLE | FLOAT64 => Value::Float(f64::from_bits(c.u64()?)),
             INT64 => Value::Int(c.u64()? as i64),
             UINT64 => Value::UInt(c.u64()?),

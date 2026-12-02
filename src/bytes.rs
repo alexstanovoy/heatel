@@ -36,6 +36,12 @@ impl<'a> Cursor<'a> {
         Self { data, pos: 0, what }
     }
 
+    pub(crate) fn at(data: &'a [u8], pos: usize, what: &'static str) -> Result<Self> {
+        let mut cursor = Self::new(data, what);
+        cursor.take(pos)?;
+        Ok(cursor)
+    }
+
     pub(crate) fn pos(&self) -> usize {
         self.pos
     }
@@ -94,6 +100,18 @@ impl<'a> Cursor<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    pub(crate) fn f32(&mut self) -> Result<f32> {
+        self.array().map(f32::from_le_bytes)
+    }
+
+    pub(crate) fn finite_f32(&mut self) -> Result<f32> {
+        let value = self.f32()?;
+        if !value.is_finite() {
+            return Err(malformed(self.what, "non-finite number"));
+        }
+        Ok(value)
+    }
+
     /// A `u32` offset counted from its own field: the position it points at (which a 32-bit
     /// target may not reach).
     pub(crate) fn offset32(&mut self) -> Result<usize> {
@@ -102,6 +120,15 @@ impl<'a> Cursor<'a> {
         field
             .checked_add(delta as usize)
             .ok_or_else(|| malformed(self.what, format!("offset {delta} at {field} overflows")))
+    }
+
+    /// A signed `i32` offset counted from its own field.
+    pub(crate) fn rel_offset32(&mut self) -> Result<usize> {
+        let field = self.pos;
+        let delta = self.i32()?;
+        field
+            .checked_add_signed(delta as isize)
+            .ok_or_else(|| malformed(self.what, "relative offset overflow"))
     }
 
     /// A count or size field that must not be negative.
