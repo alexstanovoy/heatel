@@ -4,6 +4,16 @@ use crate::error::{Result, malformed};
 use crate::kv3::{self, Value};
 use crate::ntro;
 
+fn parse_kv3_block(bytes: &[u8], budget: &mut Budget) -> Option<Result<kv3::Document>> {
+    if kv3::is_kv3(bytes) {
+        Some(kv3::decode_in(bytes, budget))
+    } else if kv3::is_text(bytes) {
+        Some(kv3::parse_text_in(bytes, budget))
+    } else {
+        None
+    }
+}
+
 /// The only header version of compiled Source 2 resources (`*_c` files).
 const HEADER_VERSION: u16 = 12;
 const HEADER_LEN: usize = 16;
@@ -153,18 +163,16 @@ impl<'a> Resource<'a> {
     /// [`Resource::kv3`], decoded within `budget`.
     pub fn kv3_in(&self, kind: &[u8; 4], budget: &mut Budget) -> Option<Result<kv3::Document>> {
         let bytes = self.block(kind)?;
-        Some(if kv3::is_kv3(bytes) {
-            kv3::decode_in(bytes, budget)
-        } else {
+        Some(parse_kv3_block(bytes, budget).unwrap_or_else(|| {
             Err(malformed(
                 "resource KV3",
                 format!("{} block has an unsupported encoding", kind_name(kind)),
             ))
-        })
+        }))
     }
 
-    /// The `DATA` block as a tree: KV3, or the struct an `NTRO` block describes in older
-    /// resources. `None` when `DATA` is plain binary (textures, sounds) or absent.
+    /// The `DATA` block as a tree: binary or text KV3, or the struct an `NTRO` block describes
+    /// in older resources. `None` when `DATA` is plain binary (textures, sounds) or absent.
     pub fn data(&self) -> Option<Result<Value>> {
         self.data_in(&mut Budget::named("DATA"))
     }
@@ -173,8 +181,8 @@ impl<'a> Resource<'a> {
     pub fn data_in(&self, budget: &mut Budget) -> Option<Result<Value>> {
         let data = self.blocks.iter().find(|b| &b.kind == b"DATA")?;
         let bytes = self.bytes(data).ok()?;
-        if kv3::is_kv3(bytes) {
-            return Some(kv3::decode_in(bytes, budget).map(|doc| doc.root));
+        if let Some(data) = parse_kv3_block(bytes, budget) {
+            return Some(data.map(|doc| doc.root));
         }
         let ntro = self.blocks.iter().find(|b| &b.kind == b"NTRO")?;
         Some(self.external_refs_in(budget).and_then(|refs| {

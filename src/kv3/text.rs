@@ -1,6 +1,6 @@
 //! Text KeyValues3: the form Valve's own scripts take (`scripts/soundmixers.txt`), a header
-//! comment, then objects `{ key = value }`, arrays `[ a, b ]`, strings, numbers and the words
-//! `true`, `false` and `null`.
+//! comment, then objects `{ key = value }`, arrays `[ a, b ]`, strings, hexadecimal blobs
+//! `#[ 00 ff ]`, numbers and the words `true`, `false` and `null`.
 //!
 //! Every input is bounded: its size, its nesting and the number of values it holds.
 
@@ -33,7 +33,10 @@ pub fn parse_text_in(bytes: &[u8], budget: &mut Budget) -> Result<Document> {
             "larger than any script of the install",
         ));
     }
+    let bytes = without_bom(bytes);
+    let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|_| malformed("kv3 text", "not UTF-8"))?;
+    let format = header_body(bytes).and_then(format_guid).unwrap_or_default();
     let mut reader = Reader {
         text: text.as_bytes(),
         at: 0,
@@ -46,10 +49,59 @@ pub fn parse_text_in(bytes: &[u8], budget: &mut Budget) -> Result<Document> {
     if reader.at != reader.text.len() {
         return Err(reader.fault("text after the document"));
     }
-    Ok(Document {
-        format: [0; 16],
-        root,
-    })
+    Ok(Document { format, root })
+}
+
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
+}
+
+fn header_body(bytes: &[u8]) -> Option<&[u8]> {
+    let body = bytes.trim_ascii_start().strip_prefix(b"<!--")?;
+    let body = body.trim_ascii_start().strip_prefix(b"kv3")?;
+    body.first()
+        .is_some_and(u8::is_ascii_whitespace)
+        .then_some(body)
+}
+
+pub(crate) fn has_header(bytes: &[u8]) -> bool {
+    header_body(without_bom(bytes)).is_some()
+}
+
+fn format_guid(header: &[u8]) -> Option<[u8; 16]> {
+    let end = header.windows(3).position(|part| part == b"-->")?;
+    let format = header[..end]
+        .split(u8::is_ascii_whitespace)
+        .find_map(|word| word.strip_prefix(b"format:"))?;
+    let version = format.windows(9).position(|part| part == b":version{")?;
+    let value = format[version + 9..].strip_suffix(b"}")?;
+    let mut guid = [0; 16];
+    let mut groups = value.split(|&byte| byte == b'-');
+    for (range, reverse) in [
+        (0..4, true),
+        (4..6, true),
+        (6..8, true),
+        (8..10, false),
+        (10..16, false),
+    ] {
+        let (pairs, spare) = groups.next()?.as_chunks::<2>();
+        let output = &mut guid[range];
+        if pairs.len() != output.len() || !spare.is_empty() {
+            return None;
+        }
+        for (slot, &pair) in output.iter_mut().zip(pairs) {
+            *slot = hex_byte(pair)?;
+        }
+        if reverse {
+            output.reverse();
+        }
+    }
+    groups.next().is_none().then_some(guid)
+}
+
+fn hex_byte([hi, lo]: [u8; 2]) -> Option<u8> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|n| n as u8);
+    Some(digit(hi)? << 4 | digit(lo)?)
 }
 
 struct Reader<'a, 'b> {
@@ -123,6 +175,7 @@ impl Reader<'_, '_> {
             Some(b'{') => self.object(depth),
             Some(b'[') => self.array(depth),
             Some(b'"') => Ok(Value::String(self.string()?)),
+            Some(b'#') if self.text[self.at..].starts_with(b"#[") => self.blob(),
             Some(_) => self.word(),
             None => Err(self.fault("a value was expected")),
         }
@@ -174,41 +227,126 @@ impl Reader<'_, '_> {
     }
 
     fn string(&mut self) -> Result<String> {
+        if self.text[self.at..].starts_with(b"\"\"\"") {
+            return self.multiline_string();
+        }
         self.at += 1;
-        // The bytes up to the closing quote, its most: escapes only shorten it.
-        let end = self.text[self.at..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .unwrap_or(self.text.len() - self.at)
-            .min(MAX_TOKEN + 2);
-        self.budget.string_of(end)?;
-        let mut out = Vec::with_capacity(end);
+        let start = self.at;
+        let mut length = 0;
+        let mut escaped = false;
         loop {
             match self.peek() {
-                None | Some(b'\n') => return Err(self.fault("a string that never ends")),
-                Some(b'"') => {
-                    self.at += 1;
-                    return String::from_utf8(out).map_err(|_| self.fault("a string not UTF-8"));
-                }
+                None | Some(b'\r' | b'\n') => return Err(self.fault("a string that never ends")),
+                Some(b'"') => break,
                 Some(b'\\') => {
+                    escaped = true;
                     self.at += 1;
-                    match self.peek() {
-                        Some(b'n') => out.push(b'\n'),
-                        Some(b't') => out.push(b'\t'),
-                        Some(c @ (b'"' | b'\\' | b'/')) => out.push(c),
-                        _ => return Err(self.fault("an escape the format does not have")),
-                    }
-                    self.at += 1;
+                    self.string_escape(self.peek())?;
                 }
-                Some(c) => {
-                    out.push(c);
-                    self.at += 1;
-                }
+                Some(_) => {}
             }
-            if out.len() > MAX_TOKEN {
+            self.at += 1;
+            length += 1;
+            if length > MAX_TOKEN {
                 return Err(self.fault("a string longer than any script has"));
             }
         }
+        let raw = &self.text[start..self.at];
+        self.at += 1;
+        if !escaped {
+            return self.budget.text(raw);
+        }
+        self.budget.string_of(length)?;
+        let mut out = Vec::with_capacity(length);
+        let mut bytes = raw.iter().copied();
+        while let Some(byte) = bytes.next() {
+            out.push(if byte == b'\\' {
+                self.string_escape(bytes.next())?
+            } else {
+                byte
+            });
+        }
+        String::from_utf8(out).map_err(|_| self.fault("a string not UTF-8"))
+    }
+
+    fn string_escape(&self, byte: Option<u8>) -> Result<u8> {
+        Ok(match byte {
+            Some(b'a') => 7,
+            Some(b'b') => 8,
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'v') => 11,
+            Some(b'f') => 12,
+            Some(b'r') => b'\r',
+            Some(c @ (b'"' | b'\'' | b'?' | b'\\' | b'/')) => c,
+            _ => return Err(self.fault("an escape the format does not have")),
+        })
+    }
+
+    fn multiline_string(&mut self) -> Result<String> {
+        self.at += 3;
+        self.at += match self.text.get(self.at..) {
+            Some([b'\r', b'\n', ..]) => 2,
+            Some([b'\n', ..]) => 1,
+            _ => return Err(self.fault("a multiline string must start with a newline")),
+        };
+        let start = self.at;
+        for line in self.text[start..].split_inclusive(|byte| *byte == b'\n') {
+            if line.starts_with(b"\"\"\"") {
+                let raw = &self.text[start..self.at];
+                let raw = raw
+                    .strip_suffix(b"\r\n")
+                    .or_else(|| raw.strip_suffix(b"\n"))
+                    .unwrap_or(raw);
+                self.at += 3;
+                self.budget.string_of(raw.len())?;
+                let mut out = Vec::with_capacity(raw.len());
+                let mut rest = raw;
+                while let Some((&byte, tail)) = rest.split_first() {
+                    match rest {
+                        [b'\\', b'"', b'"', b'"', after @ ..] => {
+                            out.extend_from_slice(b"\"\"\"");
+                            rest = after;
+                        }
+                        [b'\r', b'\n', ..] => rest = tail,
+                        _ => {
+                            out.push(byte);
+                            rest = tail;
+                        }
+                    }
+                }
+                return String::from_utf8(out).map_err(|_| self.fault("a string not UTF-8"));
+            }
+            self.at += line.len();
+            if self.at - start > MAX_TOKEN {
+                return Err(self.fault("a multiline string longer than any script has"));
+            }
+        }
+        Err(self.fault("a multiline string that never ends"))
+    }
+
+    fn blob(&mut self) -> Result<Value> {
+        self.at += 2;
+        let length = self.text[self.at..]
+            .iter()
+            .position(|&byte| byte == b']')
+            .ok_or_else(|| self.fault("a binary blob that never ends"))?;
+        let pairs = self.text[self.at..self.at + length]
+            .split(u8::is_ascii_whitespace)
+            .filter(|part| !part.is_empty());
+        let count = pairs.clone().count();
+        self.budget.bytes(count)?;
+        let mut blob = Vec::with_capacity(count);
+        for pair in pairs {
+            let value = pair
+                .try_into()
+                .ok()
+                .and_then(hex_byte)
+                .ok_or_else(|| self.fault("a blob byte must be two hexadecimal digits"))?;
+            blob.push(value);
+        }
+        self.at += length + 1;
+        Ok(Value::Blob(blob))
     }
 
     /// A bare word: letters, digits and `_ . - + : / @`.
