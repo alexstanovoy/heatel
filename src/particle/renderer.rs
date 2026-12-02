@@ -153,69 +153,60 @@ pub struct TextureLayer {
     pub transform: [f32; 4],
 }
 
-const CHANNELS: [&str; 15] = [
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_A",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_ALPHAMASK",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_RGBMASK",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA_RGBALPHA",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_A_RGBALPHA",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A_RGBALPHA",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_R",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_G",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_B",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_GALPHA",
-    "SPRITECARD_TEXTURE_CHANNEL_MIX_BALPHA",
+const CHANNELS: [(&str, TextureChannels); 15] = [
+    ("SPRITECARD_TEXTURE_CHANNEL_MIX_RGB", TextureChannels::Rgb),
+    ("SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA", TextureChannels::Rgba),
+    ("SPRITECARD_TEXTURE_CHANNEL_MIX_A", TextureChannels::A),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A",
+        TextureChannels::RgbA,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_ALPHAMASK",
+        TextureChannels::RgbAlphaMask,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_RGBMASK",
+        TextureChannels::RgbRgbMask,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_RGBA_RGBALPHA",
+        TextureChannels::RgbaRgbAlpha,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_A_RGBALPHA",
+        TextureChannels::ARgbAlpha,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_RGB_A_RGBALPHA",
+        TextureChannels::RgbARgbAlpha,
+    ),
+    ("SPRITECARD_TEXTURE_CHANNEL_MIX_R", TextureChannels::R),
+    ("SPRITECARD_TEXTURE_CHANNEL_MIX_G", TextureChannels::G),
+    ("SPRITECARD_TEXTURE_CHANNEL_MIX_B", TextureChannels::B),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_RALPHA",
+        TextureChannels::RAlpha,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_GALPHA",
+        TextureChannels::GAlpha,
+    ),
+    (
+        "SPRITECARD_TEXTURE_CHANNEL_MIX_BALPHA",
+        TextureChannels::BAlpha,
+    ),
 ];
 
-const LAYER_BLENDS: [&str; 7] = [
-    "SPRITECARD_TEXTURE_BLEND_MULTIPLY",
-    "SPRITECARD_TEXTURE_BLEND_MOD2X",
-    "SPRITECARD_TEXTURE_BLEND_REPLACE",
-    "SPRITECARD_TEXTURE_BLEND_ADD",
-    "SPRITECARD_TEXTURE_BLEND_SUBTRACT",
-    "SPRITECARD_TEXTURE_BLEND_AVERAGE",
-    "SPRITECARD_TEXTURE_BLEND_LUMINANCE",
+const LAYER_BLENDS: [(&str, LayerBlend); 7] = [
+    ("SPRITECARD_TEXTURE_BLEND_MULTIPLY", LayerBlend::Multiply),
+    ("SPRITECARD_TEXTURE_BLEND_MOD2X", LayerBlend::Mod2x),
+    ("SPRITECARD_TEXTURE_BLEND_REPLACE", LayerBlend::Replace),
+    ("SPRITECARD_TEXTURE_BLEND_ADD", LayerBlend::Add),
+    ("SPRITECARD_TEXTURE_BLEND_SUBTRACT", LayerBlend::Subtract),
+    ("SPRITECARD_TEXTURE_BLEND_AVERAGE", LayerBlend::Average),
+    ("SPRITECARD_TEXTURE_BLEND_LUMINANCE", LayerBlend::Luminance),
 ];
-
-impl TextureChannels {
-    fn read(layer: &Obj<'_>) -> Result<Self> {
-        Ok([
-            Self::Rgb,
-            Self::Rgba,
-            Self::A,
-            Self::RgbA,
-            Self::RgbAlphaMask,
-            Self::RgbRgbMask,
-            Self::RgbaRgbAlpha,
-            Self::ARgbAlpha,
-            Self::RgbARgbAlpha,
-            Self::R,
-            Self::G,
-            Self::B,
-            Self::RAlpha,
-            Self::GAlpha,
-            Self::BAlpha,
-        ][layer.choice("m_nTextureChannels", &CHANNELS, 1)?])
-    }
-}
-
-impl LayerBlend {
-    fn read(layer: &Obj<'_>) -> Result<Self> {
-        Ok([
-            Self::Multiply,
-            Self::Mod2x,
-            Self::Replace,
-            Self::Add,
-            Self::Subtract,
-            Self::Average,
-            Self::Luminance,
-        ][layer.choice("m_nTextureBlendMode", &LAYER_BLENDS, 0)?])
-    }
-}
 
 /// What every renderer reads: its texture and how its colour reaches the screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -520,20 +511,20 @@ pub enum ColorBlend {
     Luminance,
 }
 
-const COLOR_BLENDS: [&str; 13] = [
-    "PARTICLE_COLOR_BLEND_MULTIPLY",
-    "PARTICLE_COLOR_BLEND_MULTIPLY2X",
-    "PARTICLE_COLOR_BLEND_DIVIDE",
-    "PARTICLE_COLOR_BLEND_ADD",
-    "PARTICLE_COLOR_BLEND_SUBTRACT",
-    "PARTICLE_COLOR_BLEND_MOD2X",
-    "PARTICLE_COLOR_BLEND_SCREEN",
-    "PARTICLE_COLOR_BLEND_MAX",
-    "PARTICLE_COLOR_BLEND_MIN",
-    "PARTICLE_COLOR_BLEND_REPLACE",
-    "PARTICLE_COLOR_BLEND_AVERAGE",
-    "PARTICLE_COLOR_BLEND_NEGATE",
-    "PARTICLE_COLOR_BLEND_LUMINANCE",
+const COLOR_BLENDS: [(&str, ColorBlend); 13] = [
+    ("PARTICLE_COLOR_BLEND_MULTIPLY", ColorBlend::Multiply),
+    ("PARTICLE_COLOR_BLEND_MULTIPLY2X", ColorBlend::Multiply2x),
+    ("PARTICLE_COLOR_BLEND_DIVIDE", ColorBlend::Divide),
+    ("PARTICLE_COLOR_BLEND_ADD", ColorBlend::Add),
+    ("PARTICLE_COLOR_BLEND_SUBTRACT", ColorBlend::Subtract),
+    ("PARTICLE_COLOR_BLEND_MOD2X", ColorBlend::Mod2x),
+    ("PARTICLE_COLOR_BLEND_SCREEN", ColorBlend::Screen),
+    ("PARTICLE_COLOR_BLEND_MAX", ColorBlend::Max),
+    ("PARTICLE_COLOR_BLEND_MIN", ColorBlend::Min),
+    ("PARTICLE_COLOR_BLEND_REPLACE", ColorBlend::Replace),
+    ("PARTICLE_COLOR_BLEND_AVERAGE", ColorBlend::Average),
+    ("PARTICLE_COLOR_BLEND_NEGATE", ColorBlend::Negate),
+    ("PARTICLE_COLOR_BLEND_LUMINANCE", ColorBlend::Luminance),
 ];
 
 /// The material a projected renderer has when its file names none.
@@ -541,23 +532,41 @@ const BASE_PROJECTED: &str = "materials/particle/base_projected.vmat";
 /// The format that put a projected renderer's material into a list (`vpcf59`).
 const PROJECTED_LIST: u32 = 59;
 
-const BLENDS: [&str; 7] = [
-    "PARTICLE_OUTPUT_BLEND_MODE_ALPHA",
-    "PARTICLE_OUTPUT_BLEND_MODE_ADD",
-    "PARTICLE_OUTPUT_BLEND_MODE_BLEND_ADD",
-    "PARTICLE_OUTPUT_BLEND_MODE_HALF_BLEND_ADD",
-    "PARTICLE_OUTPUT_BLEND_MODE_NEG_HALF_BLEND_ADD",
-    "PARTICLE_OUTPUT_BLEND_MODE_MOD2X",
-    "PARTICLE_OUTPUT_BLEND_MODE_LIGHTEN",
+const BLENDS: [(&str, Blend); 7] = [
+    ("PARTICLE_OUTPUT_BLEND_MODE_ALPHA", Blend::Alpha),
+    ("PARTICLE_OUTPUT_BLEND_MODE_ADD", Blend::Add),
+    ("PARTICLE_OUTPUT_BLEND_MODE_BLEND_ADD", Blend::BlendAdd),
+    (
+        "PARTICLE_OUTPUT_BLEND_MODE_HALF_BLEND_ADD",
+        Blend::HalfBlendAdd,
+    ),
+    (
+        "PARTICLE_OUTPUT_BLEND_MODE_NEG_HALF_BLEND_ADD",
+        Blend::NegHalfBlendAdd,
+    ),
+    ("PARTICLE_OUTPUT_BLEND_MODE_MOD2X", Blend::Mod2x),
+    ("PARTICLE_OUTPUT_BLEND_MODE_LIGHTEN", Blend::Lighten),
 ];
 
-const ORIENTATIONS: [&str; 6] = [
-    "PARTICLE_ORIENTATION_SCREEN_ALIGNED",
-    "PARTICLE_ORIENTATION_SCREEN_Z_ALIGNED",
-    "PARTICLE_ORIENTATION_WORLD_Z_ALIGNED",
-    "PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL",
-    "PARTICLE_ORIENTATION_SCREENALIGN_TO_PARTICLE_NORMAL",
-    "PARTICLE_ORIENTATION_FULL_3AXIS_ROTATION",
+const ORIENTATIONS: [(&str, Orientation); 6] = [
+    ("PARTICLE_ORIENTATION_SCREEN_ALIGNED", Orientation::Screen),
+    (
+        "PARTICLE_ORIENTATION_SCREEN_Z_ALIGNED",
+        Orientation::ScreenZ,
+    ),
+    ("PARTICLE_ORIENTATION_WORLD_Z_ALIGNED", Orientation::WorldZ),
+    (
+        "PARTICLE_ORIENTATION_ALIGN_TO_PARTICLE_NORMAL",
+        Orientation::ParticleNormal,
+    ),
+    (
+        "PARTICLE_ORIENTATION_SCREENALIGN_TO_PARTICLE_NORMAL",
+        Orientation::ScreenToNormal,
+    ),
+    (
+        "PARTICLE_ORIENTATION_FULL_3AXIS_ROTATION",
+        Orientation::Full,
+    ),
 ];
 
 impl Renderer {
@@ -619,39 +628,18 @@ impl Renderer {
 fn deferred_light(obj: &Obj<'_>) -> Result<DeferredLight> {
     let layers = obj.array("m_vecTexturesInput", MAX_LAYERS)?;
     let texture = match layers.first().map(Obj::new).transpose()? {
-        Some(layer) => layer.str("m_hTexture")?,
-        None => obj.str("m_hTexture")?,
+        Some(layer) => layer.bounded_str("m_hTexture", "a deferred light's texture path")?,
+        None => obj.bounded_str("m_hTexture", "a deferred light's texture path")?,
     };
-    if texture.is_some_and(|t| t.len() > MAX_NAME) {
-        return Err(malformed(
-            WHAT,
-            "a deferred light's texture path is too long",
-        ));
-    }
-    let blends = [
-        ColorBlend::Multiply,
-        ColorBlend::Multiply2x,
-        ColorBlend::Divide,
-        ColorBlend::Add,
-        ColorBlend::Subtract,
-        ColorBlend::Mod2x,
-        ColorBlend::Screen,
-        ColorBlend::Max,
-        ColorBlend::Min,
-        ColorBlend::Replace,
-        ColorBlend::Average,
-        ColorBlend::Negate,
-        ColorBlend::Luminance,
-    ];
     Ok(DeferredLight {
         radius_scale: FloatInput::read(obj, "m_flRadiusScale", 1.0)?,
         alpha_scale: FloatInput::read(obj, "m_flAlphaScale", 1.0)?,
         color_scale: VectorInput::read(obj, "m_vecColorScale", [1.0; 3])?,
-        color_blend: blends[obj.choice("m_nColorBlendType", &COLOR_BLENDS, 0)?],
+        color_blend: obj.choice_of("m_nColorBlendType", &COLOR_BLENDS, 0)?,
         start_falloff: obj.float("m_flStartFalloff", 0.25)?,
         light_distance: obj.float("m_flLightDistance", 0.0)?,
         spot_fov: obj.float("m_flSpotFoV", 60.0)?,
-        texture: texture.filter(|t| !t.is_empty()).map(str::to_owned),
+        texture: texture.map(str::to_owned),
     })
 }
 
@@ -671,11 +659,13 @@ fn projected(obj: &Obj<'_>, format: u32) -> Result<Projected> {
     }
     let depth = obj
         .bool("m_bEnableProjectedDepthControls", false)?
-        .then(|| -> Result<[f32; 2]> {
-            Ok([
-                obj.float("m_flMinProjectionDepth", -128.0)?,
-                obj.float("m_flMaxProjectionDepth", 128.0)?,
-            ])
+        .then(|| {
+            obj.float_pair(
+                "m_flMinProjectionDepth",
+                -128.0,
+                "m_flMaxProjectionDepth",
+                128.0,
+            )
         })
         .transpose()?;
     Ok(Projected {
@@ -725,35 +715,24 @@ impl Look {
         let mut layers = Vec::new();
         for layer in entries {
             let layer = layer?;
-            let Some(texture) = layer.str("m_hTexture")?.filter(|t| !t.is_empty()) else {
+            let Some(texture) = layer.bounded_str("m_hTexture", "a texture layer's path")? else {
                 continue;
             };
-            if texture.len() > MAX_NAME {
-                return Err(malformed(WHAT, "a texture layer's path is too long"));
-            }
             layers.push(TextureLayer {
                 texture: texture.to_owned(),
-                channels: TextureChannels::read(&layer)?,
-                blend: LayerBlend::read(&layer)?,
+                channels: layer.choice_of("m_nTextureChannels", &CHANNELS, 1)?,
+                blend: layer.choice_of("m_nTextureBlendMode", &LAYER_BLENDS, 0)?,
                 transform: texture_transform(Some(&layer))?,
             });
         }
         Ok(Self {
             texture: texture.filter(|t| !t.is_empty()).map(str::to_owned),
             texture_transform: texture_transform(first.as_ref())?,
-            channels: first
-                .as_ref()
-                .map_or(Ok(TextureChannels::Rgba), TextureChannels::read)?,
+            channels: first.as_ref().map_or(Ok(TextureChannels::Rgba), |layer| {
+                layer.choice_of("m_nTextureChannels", &CHANNELS, 1)
+            })?,
             layers,
-            blend: [
-                Blend::Alpha,
-                Blend::Add,
-                Blend::BlendAdd,
-                Blend::HalfBlendAdd,
-                Blend::NegHalfBlendAdd,
-                Blend::Mod2x,
-                Blend::Lighten,
-            ][obj.choice("m_nOutputBlendMode", &BLENDS, 0)?],
+            blend: obj.choice_of("m_nOutputBlendMode", &BLENDS, 0)?,
             overbright: FloatInput::read(obj, "m_flOverbrightFactor", 1.0)?,
             add_self: FloatInput::read(obj, "m_flAddSelfAmount", 0.0)?,
             saturate: obj.bool("m_bSaturateColorPreAlphaBlend", true)?,
@@ -765,14 +744,7 @@ impl Look {
             animation_rate: obj.float("m_flAnimationRate", 0.1)?,
             animate_in_fps: obj.bool("m_bAnimateInFPS", false)?,
             blend_frames: obj.bool("m_bBlendFramesSeq0", true)?,
-            orientation: [
-                Orientation::Screen,
-                Orientation::ScreenZ,
-                Orientation::WorldZ,
-                Orientation::ParticleNormal,
-                Orientation::ScreenToNormal,
-                Orientation::Full,
-            ][obj.choice("m_nOrientationType", &ORIENTATIONS, 0)?],
+            orientation: obj.choice_of("m_nOrientationType", &ORIENTATIONS, 0)?,
             refract: obj.bool("m_bRefract", false)?,
             depth_bias: FloatInput::read(obj, "m_flDepthBias", 0.0)?,
         })

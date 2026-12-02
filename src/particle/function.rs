@@ -70,15 +70,9 @@ pub struct FadeTimeModifiers {
 impl FadeTimeModifiers {
     pub(super) fn read(obj: &Obj<'_>) -> Result<Self> {
         Ok(Self {
-            offset: [
-                obj.float("m_flOpTimeOffsetMin", 0.0)?,
-                obj.float("m_flOpTimeOffsetMax", 0.0)?,
-            ],
+            offset: obj.float_pair("m_flOpTimeOffsetMin", 0.0, "m_flOpTimeOffsetMax", 0.0)?,
             offset_seed: obj.int32("m_nOpTimeOffsetSeed", 0)?,
-            scale: [
-                obj.float("m_flOpTimeScaleMin", 0.0)?,
-                obj.float("m_flOpTimeScaleMax", 0.0)?,
-            ],
+            scale: obj.float_pair("m_flOpTimeScaleMin", 0.0, "m_flOpTimeScaleMax", 0.0)?,
             scale_seed: obj.int32("m_nOpTimeScaleSeed", 0)?,
             normalize_to_stop_time: obj.bool("m_bNormalizeToStopTime", false)?,
         })
@@ -87,31 +81,24 @@ impl FadeTimeModifiers {
 
 impl Timing {
     pub(super) fn read(obj: &Obj<'_>) -> Result<Self> {
-        let states = [
-            "PARTICLE_ENDCAP_ALWAYS_ON",
-            "PARTICLE_ENDCAP_ENDCAP_OFF",
-            "PARTICLE_ENDCAP_ENDCAP_ON",
+        const STATES: [(&str, EndCap); 3] = [
+            ("PARTICLE_ENDCAP_ALWAYS_ON", EndCap::Always),
+            ("PARTICLE_ENDCAP_ENDCAP_OFF", EndCap::Off),
+            ("PARTICLE_ENDCAP_ENDCAP_ON", EndCap::On),
         ];
         let state = obj.get("m_nOpEndCapState");
         let end_cap = match state.and_then(|v| v.as_i64()) {
             // The numeric form counts from -1 (always).
-            Some(n) => [EndCap::Always, EndCap::Off, EndCap::On][(n.clamp(-1, 1) + 1) as usize],
+            Some(n) => STATES[(n.clamp(-1, 1) + 1) as usize].1,
             // An empty name sets no state (Dota 7.42's packages write it): the default, always.
             None if state.and_then(|v| v.as_str()) == Some("") => EndCap::Always,
-            None => [EndCap::Always, EndCap::Off, EndCap::On]
-                [obj.choice("m_nOpEndCapState", &states, 0)?],
+            None => obj.choice_of("m_nOpEndCapState", &STATES, 0)?,
         };
         Ok(Self {
             end_cap,
             strength: FloatInput::read(obj, "m_flOpStrength", 1.0)?,
-            fade_in: [
-                obj.float("m_flOpStartFadeInTime", 0.0)?,
-                obj.float("m_flOpEndFadeInTime", 0.0)?,
-            ],
-            fade_out: [
-                obj.float("m_flOpStartFadeOutTime", 0.0)?,
-                obj.float("m_flOpEndFadeOutTime", 0.0)?,
-            ],
+            fade_in: obj.float_pair("m_flOpStartFadeInTime", 0.0, "m_flOpEndFadeInTime", 0.0)?,
+            fade_out: obj.float_pair("m_flOpStartFadeOutTime", 0.0, "m_flOpEndFadeOutTime", 0.0)?,
             oscillate: obj.float("m_flOpFadeOscillatePeriod", 0.0)?,
             run_once: obj.bool("m_bRunOnce", false)?,
         })

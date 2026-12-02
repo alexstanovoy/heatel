@@ -155,17 +155,13 @@ impl CreationNoise {
 
 impl CurlNoise {
     pub(super) fn read(obj: &Obj<'_>) -> Result<Self> {
-        let kinds = [
-            "PARTICLE_DIR_NOISE_PERLIN",
-            "PARTICLE_DIR_NOISE_CURL",
-            "PARTICLE_DIR_NOISE_WORLEY_BASIC",
+        const KINDS: [(&str, DirectionNoise); 3] = [
+            ("PARTICLE_DIR_NOISE_PERLIN", DirectionNoise::Value),
+            ("PARTICLE_DIR_NOISE_CURL", DirectionNoise::Curl),
+            ("PARTICLE_DIR_NOISE_WORLEY_BASIC", DirectionNoise::Worley),
         ];
         Ok(Self {
-            kind: [
-                DirectionNoise::Value,
-                DirectionNoise::Curl,
-                DirectionNoise::Worley,
-            ][obj.choice("m_nNoiseType", &kinds, 0)?],
+            kind: obj.choice_of("m_nNoiseType", &KINDS, 0)?,
             frequency: VectorInput::read(obj, "m_vecNoiseFreq", [0.02; 3])?,
             scale: VectorInput::read(obj, "m_vecNoiseScale", [1000.0; 3])?,
             offset: VectorInput::read(obj, "m_vecOffset", [0.0; 3])?,

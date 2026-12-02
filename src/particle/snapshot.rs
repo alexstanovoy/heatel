@@ -259,14 +259,6 @@ fn unpack<'a>(bytes: &'a [u8], budget: &mut Budget) -> Result<Cow<'a, [u8]>> {
     Ok(Cow::Owned(out))
 }
 
-fn real(cursor: &mut Cursor<'_>) -> Result<f32> {
-    let value = f32::from_bits(cursor.u32()?);
-    if !value.is_finite() {
-        return Err(malformed(WHAT, "non-finite number"));
-    }
-    Ok(value)
-}
-
 impl Skinning {
     fn validate(&self, strings: usize) -> Result<()> {
         if self.weights.iter().any(|v| !v.is_finite() || *v < 0.0)
@@ -312,13 +304,13 @@ impl StreamValues {
     }
 }
 
-fn column<T>(
-    bytes: &[u8],
+fn column<'a, T>(
+    bytes: &'a [u8],
     count: usize,
     size: usize,
     kind: &str,
     budget: &mut Budget,
-    read: impl Fn(&mut Cursor<'_>) -> Result<T>,
+    read: impl Fn(&mut Cursor<'a>) -> Result<T>,
 ) -> Result<Vec<T>> {
     if count.checked_mul(size) != Some(bytes.len()) {
         return Err(malformed(WHAT, format!("{kind} stream size mismatch")));
@@ -341,13 +333,13 @@ fn read_values(
     Ok(Some(match kind {
         "float3" | "vector" => {
             StreamValues::Vector(column(stream, count, 12, kind, budget, |c| {
-                Ok([real(c)?, real(c)?, real(c)?])
+                Ok([c.finite_f32()?, c.finite_f32()?, c.finite_f32()?])
             })?)
         }
-        "float" => StreamValues::Float(column(stream, count, 4, kind, budget, real)?),
-        "int" => StreamValues::Int(column(stream, count, 4, kind, budget, |c| c.i32())?),
+        "float" => StreamValues::Float(column(stream, count, 4, kind, budget, Cursor::finite_f32)?),
+        "int" => StreamValues::Int(column(stream, count, 4, kind, budget, Cursor::i32)?),
         "string" | "bone" => {
-            let indices = column(stream, count, 4, kind, budget, |c| c.u32())?;
+            let indices = column(stream, count, 4, kind, budget, Cursor::u32)?;
             if kind == "bone" {
                 StreamValues::Bone(indices)
             } else {
@@ -357,7 +349,12 @@ fn read_values(
         "skinning" => StreamValues::Skinning(column(stream, count, 24, kind, budget, |c| {
             Ok(Skinning {
                 bones: [c.u16()?, c.u16()?, c.u16()?, c.u16()?],
-                weights: [real(c)?, real(c)?, real(c)?, real(c)?],
+                weights: [
+                    c.finite_f32()?,
+                    c.finite_f32()?,
+                    c.finite_f32()?,
+                    c.finite_f32()?,
+                ],
             })
         })?),
         _ => return Ok(None),

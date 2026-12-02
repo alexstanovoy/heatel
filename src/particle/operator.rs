@@ -934,145 +934,12 @@ pub enum Force {
 
 impl Operator {
     pub(super) fn read(class: &str, obj: &Obj<'_>) -> Result<Self> {
-        type Group = fn(&str, &Obj<'_>) -> Result<Option<Operator>>;
-        let groups: [Group; 8] = [
-            Self::read_life,
-            Self::read_motion,
-            Self::read_end,
-            Self::read_follow,
-            Self::read_paths,
-            Self::read_remaps,
-            Self::read_scalar,
-            Self::read_snapshot_and_model,
-        ];
-        for group in groups {
-            if let Some(op) = group(class, obj)? {
-                return Ok(op);
-            }
-        }
         Ok(match class {
-            "C_OP_SetFloat" => Self::SetFloat {
-                field: obj.field("m_nOutputField", Field::RADIUS)?,
-                value: FloatInput::read(obj, "m_InputValue", 0.0)?,
-                set_method: SetMethod::from_index(obj.choice(
-                    "m_nSetMethod",
-                    &SetMethod::NAMES,
-                    0,
-                )?),
-                lerp: FloatInput::read(obj, "m_Lerp", 1.0)?,
-            },
-            "C_OP_SetVec" => Self::SetVec {
-                field: obj.field("m_nOutputField", Field::COLOR)?,
-                value: VectorInput::read(obj, "m_InputValue", [0.0; 3])?,
-                set_method: SetMethod::from_index(obj.choice(
-                    "m_nSetMethod",
-                    &SetMethod::NAMES,
-                    0,
-                )?),
-                lerp: FloatInput::read(obj, "m_Lerp", 1.0)?,
-                normalized: obj.bool("m_bNormalizedOutput", false)?,
-            },
-            "C_OP_VectorNoise" => Self::VectorNoise {
-                field: obj.field("m_nFieldOutput", Field::COLOR)?,
-                min: obj.vec3("m_vecOutputMin", [0.0; 3])?,
-                max: obj.vec3("m_vecOutputMax", [1.0; 3])?,
-                scale: obj.float("m_fl4NoiseScale", 0.1)?,
-                time_scale: obj.float("m_flNoiseAnimationTimeScale", 0.0)?,
-                additive: obj.bool("m_bAdditive", false)?,
-            },
-            "C_OP_OscillateVector" => Self::OscillateVector(Box::new(oscillate(obj)?)),
-            "C_OP_SetChildControlPoints" => Self::SetChildControlPoints(from_particles(obj)?),
-            "C_OP_SetControlPointsToParticle" if !obj.has("m_nSetParent") => {
-                Self::SetControlPointsToParticle(from_particles(obj)?)
-            }
-            "C_OP_SetPerChildControlPoint" => per_child(obj)?,
-            "C_OP_CPOffsetToPercentageBetweenCPs" => {
-                Self::CpOffsetToPercentage(Box::new(cp_offset(obj)?))
-            }
-            other => Self::Unsupported(other.to_owned()),
-        })
-    }
-
-    fn read_scalar(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
-            "C_OP_OscillateScalar" => Self::OscillateScalar(Box::new(scalar_oscillation(obj)?)),
-            "C_OP_FadeIn" => Self::FadeIn {
-                time: [
-                    obj.float("m_flFadeInTimeMin", 0.25)?,
-                    obj.float("m_flFadeInTimeMax", 0.25)?,
-                ],
-                exponent: obj.float("m_flFadeInTimeExp", 1.0)?,
-                proportional: obj.bool("m_bProportional", true)?,
-                fade_time: FadeTimeModifiers::read(obj)?,
-            },
-            "C_OP_LerpScalar" => Self::LerpScalar {
-                field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-                target: FloatInput::read(obj, "m_flOutput", 1.0)?,
-                time: [
-                    obj.float("m_flStartTime", 0.0)?,
-                    obj.float("m_flEndTime", 1.0)?,
-                ],
-            },
-            "C_OP_RemapCPtoScalar" => Self::RemapCpToScalar(Box::new(cp_to_scalar(obj)?)),
-            "C_OP_DistanceCull" => Self::DistanceCull {
-                control_point: obj.control_point("m_nControlPoint", 0)?,
-                offset: obj.vec3("m_vecPointOffset", [0.0; 3])?,
-                distance: FloatInput::read(obj, "m_flDistance", 0.0)?,
-                inside: obj.bool("m_bCullInside", false)?,
-                field: obj.field("m_nAttribute", Field::POSITION)?,
-            },
-            _ => return Ok(None),
-        }))
-    }
-
-    fn read_snapshot_and_model(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
-            "C_OP_SnapshotRigidSkinToBones" => Self::SnapshotRigidSkinToBones {
-                control_point: obj.control_point("m_nControlPointNumber", 0)?,
-                transform_normals: obj.bool("m_bTransformNormals", false)?,
-                transform_radii: obj.bool("m_bTransformRadii", false)?,
-            },
-            "C_OP_SnapshotSkinToBones" => Self::SnapshotSkinToBones {
-                control_point: obj.control_point("m_nControlPointNumber", 0)?,
-                transform_normals: obj.bool("m_bTransformNormals", false)?,
-                transform_radii: obj.bool("m_bTransformRadii", false)?,
-                lifetime_fade: [
-                    obj.float("m_flLifeTimeFadeStart", 1.0)?,
-                    obj.float("m_flLifeTimeFadeEnd", 1.0)?,
-                ],
-                jump_threshold: obj.float("m_flJumpThreshold", 100.0)?,
-                previous_scale: obj.float("m_flPrevPosScale", 1.0)?,
-            },
-            "C_OP_SetControlPointsToModelParticles" => {
-                Self::SetControlPointsToModelParticles(Box::new(model_particle_points(obj)?))
-            }
-            "C_OP_InheritFromParentParticlesV2" => {
-                Self::InheritFromParentParticlesV2(Box::new(ParentParticleInheritance {
-                    field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-                    scale: FloatInput::read(obj, "m_flScale", 1.0)?,
-                    increment: FloatInput::read(obj, "m_nIncrement", 1.0)?,
-                    interpolation: FloatInput::read(obj, "m_flInterpolation", 1.0)?,
-                    subsample: obj.bool("m_bSubSample", false)?,
-                    random: obj.bool("m_bRandomDistribution", false)?,
-                    reverse: obj.bool("m_bReverse", false)?,
-                    missing_parent: MissingParentBehavior::read(obj)?,
-                }))
-            }
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The operators of a particle's life: its fades, ramps and death.
-    fn read_life(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
             "C_OP_Decay" => Self::Decay {
                 rope: obj.bool("m_bRopeDecay", false)?,
             },
             "C_OP_InterpolateRadius" => Self::InterpolateRadius {
-                time: [
-                    obj.float("m_flStartTime", 0.0)?,
-                    obj.float("m_flEndTime", 1.0)?,
-                ],
+                time: obj.float_pair("m_flStartTime", 0.0, "m_flEndTime", 1.0)?,
                 start_scale: FloatInput::read(obj, "m_flStartScale", 1.0)?,
                 end_scale: FloatInput::read(obj, "m_flEndScale", 1.0)?,
                 ease: obj.bool("m_bEaseInAndOut", false)?,
@@ -1092,41 +959,22 @@ impl Operator {
             "C_OP_FadeAndKill" => fade_and_kill(obj)?,
             "C_OP_ColorInterpolate" => Self::ColorInterpolate {
                 fade: obj.color("m_ColorFade", [1.0; 3])?,
-                time: [
-                    obj.float("m_flFadeStartTime", 0.0)?,
-                    obj.float("m_flFadeEndTime", 1.0)?,
-                ],
+                time: obj.float_pair("m_flFadeStartTime", 0.0, "m_flFadeEndTime", 1.0)?,
                 field: obj.field("m_nFieldOutput", Field::COLOR)?,
                 ease: obj.bool("m_bEaseInOut", true)?,
             },
             "C_OP_RampScalarLinearSimple" => Self::RampScalarLinearSimple {
                 rate: obj.float("m_Rate", 0.0)?,
-                time: [
-                    obj.float("m_flStartTime", 0.0)?,
-                    obj.float("m_flEndTime", 1.0)?,
-                ],
+                time: obj.float_pair("m_flStartTime", 0.0, "m_flEndTime", 1.0)?,
                 field: obj.field("m_nField", Field::RADIUS)?,
             },
             "C_OP_RampScalarLinear" => Self::RampScalarLinear {
-                rate: [obj.float("m_RateMin", 0.0)?, obj.float("m_RateMax", 0.0)?],
-                start: [
-                    obj.float("m_flStartTime_min", 0.0)?,
-                    obj.float("m_flStartTime_max", 0.0)?,
-                ],
-                end: [
-                    obj.float("m_flEndTime_min", 1.0)?,
-                    obj.float("m_flEndTime_max", 1.0)?,
-                ],
+                rate: obj.float_pair("m_RateMin", 0.0, "m_RateMax", 0.0)?,
+                start: obj.float_pair("m_flStartTime_min", 0.0, "m_flStartTime_max", 0.0)?,
+                end: obj.float_pair("m_flEndTime_min", 1.0, "m_flEndTime_max", 1.0)?,
                 proportional: obj.bool("m_bProportionalOp", true)?,
                 field: obj.field("m_nField", Field::RADIUS)?,
             },
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The operators of a particle's motion and turn.
-    fn read_motion(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
             "C_OP_BasicMovement" => Self::BasicMovement {
                 gravity: VectorInput::read(obj, "m_Gravity", [0.0; 3])?,
                 drag: FloatInput::read(obj, "m_fDrag", 0.0)?,
@@ -1134,27 +982,36 @@ impl Operator {
             },
             "C_OP_PositionLock" => Self::PositionLock(Box::new(position_lock(obj)?)),
             "C_OP_MovementRigidAttachToCP" => {
-                let scale_point =
-                    obj.int_in("m_nScaleControlPoint", -1, -1, i64::from(MAX_CONTROL_POINT))?;
+                let scale_point = obj.optional_control_point("m_nScaleControlPoint", -1)?;
                 let scale_axis = obj.int_in("m_nScaleCPField", 0, 0, 2)? as u8;
                 Self::RigidAttachToControlPoint {
                     control_point: obj.control_point("m_nControlPointNumber", 0)?,
-                    scale: u8::try_from(scale_point)
-                        .ok()
-                        .and_then(ControlPoint::new)
-                        .map(|point| (point, scale_axis)),
+                    scale: scale_point.map(|point| (point, scale_axis)),
                     input: obj.field("m_nFieldInput", Field::POSITION_PREVIOUS)?,
                     output: obj.field("m_nFieldOutput", Field::POSITION)?,
                     local: obj.bool("m_bOffsetLocal", true)?,
                 }
             }
             "C_OP_SpinUpdate" => Self::SpinUpdate,
-            "C_OP_Spin" => Self::Spin {
-                rate_degrees: obj.int_in("m_nSpinRateDegrees", 0, -(1 << 20), 1 << 20)? as i32,
-                min_rate_degrees: obj.int_in("m_nSpinRateMinDegrees", 0, -(1 << 20), 1 << 20)?
-                    as i32,
-                stop_time: obj.float("m_fSpinRateStopTime", 0.0)?,
-            },
+            "C_OP_Spin" | "C_OP_SpinYaw" => {
+                let rate_degrees = obj.int_in("m_nSpinRateDegrees", 0, -(1 << 20), 1 << 20)? as i32;
+                let min_rate_degrees =
+                    obj.int_in("m_nSpinRateMinDegrees", 0, -(1 << 20), 1 << 20)? as i32;
+                let stop_time = obj.float("m_fSpinRateStopTime", 0.0)?;
+                if class == "C_OP_Spin" {
+                    Self::Spin {
+                        rate_degrees,
+                        min_rate_degrees,
+                        stop_time,
+                    }
+                } else {
+                    Self::SpinYaw {
+                        rate_degrees,
+                        min_rate_degrees,
+                        stop_time,
+                    }
+                }
+            }
             "C_OP_OrientTo2dDirection" if !obj.has("m_vecInput") => Self::OrientTo2dDirection {
                 offset_degrees: obj.float("m_flRotOffset", 0.0)?,
                 strength: obj.float("m_flSpinStrength", 1.0)?,
@@ -1167,12 +1024,6 @@ impl Operator {
                 transform: Transform::read(obj, "m_nCP", true)?,
                 local: obj.bool("m_bLocalSpace", false)?,
             },
-            "C_OP_SpinYaw" => Self::SpinYaw {
-                rate_degrees: obj.int_in("m_nSpinRateDegrees", 0, -(1 << 20), 1 << 20)? as i32,
-                min_rate_degrees: obj.int_in("m_nSpinRateMinDegrees", 0, -(1 << 20), 1 << 20)?
-                    as i32,
-                stop_time: obj.float("m_fSpinRateStopTime", 0.0)?,
-            },
             "C_OP_OscillateScalarSimple" => Self::OscillateScalarSimple {
                 field: obj.field("m_nField", Field::ALPHA)?,
                 rate: obj.float("m_Rate", 0.0)?,
@@ -1180,13 +1031,55 @@ impl Operator {
                 multiplier: obj.float("m_flOscMult", 2.0)?,
                 offset: obj.float("m_flOscAdd", 0.5)?,
             },
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The operators of paths and of a particle's place between control points.
-    fn read_paths(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
+            "C_OP_RampScalarSpline" => Self::RampScalarSpline {
+                rate: obj.float_pair("m_RateMin", 0.0, "m_RateMax", 0.0)?,
+                start: obj.float_pair("m_flStartTime_min", 0.0, "m_flStartTime_max", 0.0)?,
+                end: obj.float_pair("m_flEndTime_min", 1.0, "m_flEndTime_max", 1.0)?,
+                bias: obj.float("m_flBias", 0.5)?,
+                proportional: obj.bool("m_bProportionalOp", true)?,
+                ease_out: obj.bool("m_bEaseOut", false)?,
+                field: obj.field("m_nField", Field::RADIUS)?,
+            },
+            "C_OP_AlphaDecay" => Self::AlphaDecay {
+                min_alpha: max_ordered(obj.float("m_flMinAlpha", 0.0)?, 0.0),
+            },
+            "C_OP_LerpEndCapScalar" => Self::LerpEndCapScalar {
+                field: obj.field("m_nFieldOutput", Field::RADIUS)?,
+                output: obj.float("m_flOutput", 1.0)?,
+                lerp_time: obj.float("m_flLerpTime", 1.0)?,
+            },
+            "C_OP_ClampScalar" => Self::ClampScalar {
+                field: obj.field("m_nFieldOutput", Field::RADIUS)?,
+                min: FloatInput::read(obj, "m_flOutputMin", 0.0)?,
+                max: FloatInput::read(obj, "m_flOutputMax", 1.0)?,
+            },
+            "C_OP_EndCapTimedDecay" => Self::EndCapTimedDecay {
+                decay_time: FloatInput::read(obj, "m_flDecayTime", 0.0)?,
+            },
+            "C_OP_DampenToCP" => Self::DampenToCp {
+                control_point: obj.control_point("m_nControlPointNumber", 0)?,
+                range: obj.float("m_flRange", 100.0)?,
+                scale: obj.float("m_flScale", 1.0)?,
+            },
+            "C_OP_Orient2DRelToCP" => Self::Orient2dRelToCp {
+                control_point: obj.control_point("m_nCP", 0)?,
+                field: obj.field("m_nFieldOutput", Field::ROLL)?,
+                offset_degrees: obj.float("m_flRotOffset", 0.0)?,
+                spin_strength: obj.float("m_flSpinStrength", 1.0)?,
+            },
+            "C_OP_DistanceToCP" | "C_OP_DistanceToTransform" if !obj.bool("m_bLOS", false)? => {
+                Self::DistanceToTransform(Box::new(distance_to_transform(obj)?))
+            }
+            "C_OP_MovementPlaceOnGround" => {
+                Self::MovementPlaceOnGround(Box::new(ground_movement(obj)?))
+            }
+            "C_OP_InheritFromParentParticles" => Self::InheritFromParentParticles {
+                scale: obj.float("m_flScale", 1.0)?,
+                field: obj.field("m_nFieldOutput", Field::RADIUS)?,
+                increment: obj.int_in("m_nIncrement", 1, -(1 << 16), 1 << 16)? as i32,
+                random: obj.bool("m_bRandomDistribution", false)?,
+            },
+            "C_OP_MoveToHitbox" => move_to_hitbox(obj)?,
             "C_OP_LockToSavedSequentialPath" => Self::LockToSavedSequentialPath {
                 pairs: obj.bool("m_bCPPairs", false)?,
                 path: Path::read(obj, "m_PathParams")?,
@@ -1205,10 +1098,7 @@ impl Operator {
                 let cp = obj.int_clamped("m_nCP", -1, -1, i64::from(MAX_CONTROL_POINT))?;
                 let field = obj.int_clamped("m_nCPField", 0, -1, 2)?;
                 Self::RestartAfterDuration {
-                    duration: [
-                        obj.float("m_flDurationMin", 0.0)?,
-                        obj.float("m_flDurationMax", 1.0)?,
-                    ],
+                    duration: obj.float_pair("m_flDurationMin", 0.0, "m_flDurationMax", 1.0)?,
                     control_point: u8::try_from(cp)
                         .ok()
                         .and_then(ControlPoint::new)
@@ -1217,19 +1107,9 @@ impl Operator {
                     only_children: obj.bool("m_bOnlyChildren", false)?,
                 }
             }
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The operators that remap a velocity, a count or noise into an attribute.
-    fn read_remaps(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
             "C_OP_RampScalarSplineSimple" => Self::RampScalarSplineSimple {
                 rate: obj.float("m_Rate", 0.0)?,
-                time: [
-                    obj.float("m_flStartTime", 0.0)?,
-                    obj.float("m_flEndTime", 1.0)?,
-                ],
+                time: obj.float_pair("m_flStartTime", 0.0, "m_flEndTime", 1.0)?,
                 field: obj.field("m_nField", Field::RADIUS)?,
                 ease_out: obj.bool("m_bEaseOut", false)?,
             },
@@ -1275,14 +1155,8 @@ impl Operator {
             },
             "C_OP_RemapSpeed" => Self::RemapSpeed {
                 field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-                input: [
-                    obj.float("m_flInputMin", 0.0)?,
-                    obj.float("m_flInputMax", 1.0)?,
-                ],
-                output: [
-                    obj.float("m_flOutputMin", 0.0)?,
-                    obj.float("m_flOutputMax", 1.0)?,
-                ],
+                input: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 1.0)?,
+                output: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
             },
             "C_OP_RemapCPVelocityToVector" => Self::RemapCpVelocityToVector {
                 control_point: obj.control_point("m_nControlPoint", 0)?,
@@ -1301,88 +1175,95 @@ impl Operator {
                     obj.int_clamped("m_nInputMin", 0, -(1 << 20), 1 << 20)? as i32,
                     obj.int_clamped("m_nInputMax", 1, -(1 << 20), 1 << 20)? as i32,
                 ],
-                output: [
-                    obj.float("m_flOutputMin", 0.0)?,
-                    obj.float("m_flOutputMax", 1.0)?,
-                ],
+                output: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
                 backwards: obj.bool("m_bBackwards", false)?,
-                set_method: SetMethod::from_index(obj.choice(
-                    "m_nSetMethod",
-                    &SetMethod::NAMES,
-                    0,
-                )?),
+                set_method: SetMethod::read(obj)?,
             },
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The operators of a particle's end and bounds: its decays, clamps and spline ramps.
-    fn read_end(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
-            "C_OP_RampScalarSpline" => Self::RampScalarSpline {
-                rate: [obj.float("m_RateMin", 0.0)?, obj.float("m_RateMax", 0.0)?],
-                start: [
-                    obj.float("m_flStartTime_min", 0.0)?,
-                    obj.float("m_flStartTime_max", 0.0)?,
-                ],
-                end: [
-                    obj.float("m_flEndTime_min", 1.0)?,
-                    obj.float("m_flEndTime_max", 1.0)?,
-                ],
-                bias: obj.float("m_flBias", 0.5)?,
-                proportional: obj.bool("m_bProportionalOp", true)?,
-                ease_out: obj.bool("m_bEaseOut", false)?,
-                field: obj.field("m_nField", Field::RADIUS)?,
+            "C_OP_OscillateScalar" => Self::OscillateScalar(Box::new(scalar_oscillation(obj)?)),
+            "C_OP_FadeIn" => Self::FadeIn {
+                time: obj.float_pair("m_flFadeInTimeMin", 0.25, "m_flFadeInTimeMax", 0.25)?,
+                exponent: obj.float("m_flFadeInTimeExp", 1.0)?,
+                proportional: obj.bool("m_bProportional", true)?,
+                fade_time: FadeTimeModifiers::read(obj)?,
             },
-            "C_OP_AlphaDecay" => Self::AlphaDecay {
-                min_alpha: max_ordered(obj.float("m_flMinAlpha", 0.0)?, 0.0),
-            },
-            "C_OP_LerpEndCapScalar" => Self::LerpEndCapScalar {
+            "C_OP_LerpScalar" => Self::LerpScalar {
                 field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-                output: obj.float("m_flOutput", 1.0)?,
-                lerp_time: obj.float("m_flLerpTime", 1.0)?,
+                target: FloatInput::read(obj, "m_flOutput", 1.0)?,
+                time: obj.float_pair("m_flStartTime", 0.0, "m_flEndTime", 1.0)?,
             },
-            "C_OP_ClampScalar" => Self::ClampScalar {
-                field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-                min: FloatInput::read(obj, "m_flOutputMin", 0.0)?,
-                max: FloatInput::read(obj, "m_flOutputMax", 1.0)?,
+            "C_OP_RemapCPtoScalar" => Self::RemapCpToScalar(Box::new(cp_to_scalar(obj)?)),
+            "C_OP_DistanceCull" => Self::DistanceCull {
+                control_point: obj.control_point("m_nControlPoint", 0)?,
+                offset: obj.vec3("m_vecPointOffset", [0.0; 3])?,
+                distance: FloatInput::read(obj, "m_flDistance", 0.0)?,
+                inside: obj.bool("m_bCullInside", false)?,
+                field: obj.field("m_nAttribute", Field::POSITION)?,
             },
-            "C_OP_EndCapTimedDecay" => Self::EndCapTimedDecay {
-                decay_time: FloatInput::read(obj, "m_flDecayTime", 0.0)?,
-            },
-            _ => return Ok(None),
-        }))
-    }
-
-    /// The operators that follow a control point, the ground, the parent or the body.
-    fn read_follow(class: &str, obj: &Obj<'_>) -> Result<Option<Self>> {
-        Ok(Some(match class {
-            "C_OP_DampenToCP" => Self::DampenToCp {
+            "C_OP_SnapshotRigidSkinToBones" => Self::SnapshotRigidSkinToBones {
                 control_point: obj.control_point("m_nControlPointNumber", 0)?,
-                range: obj.float("m_flRange", 100.0)?,
-                scale: obj.float("m_flScale", 1.0)?,
+                transform_normals: obj.bool("m_bTransformNormals", false)?,
+                transform_radii: obj.bool("m_bTransformRadii", false)?,
             },
-            "C_OP_Orient2DRelToCP" => Self::Orient2dRelToCp {
-                control_point: obj.control_point("m_nCP", 0)?,
-                field: obj.field("m_nFieldOutput", Field::ROLL)?,
-                offset_degrees: obj.float("m_flRotOffset", 0.0)?,
-                spin_strength: obj.float("m_flSpinStrength", 1.0)?,
+            "C_OP_SnapshotSkinToBones" => Self::SnapshotSkinToBones {
+                control_point: obj.control_point("m_nControlPointNumber", 0)?,
+                transform_normals: obj.bool("m_bTransformNormals", false)?,
+                transform_radii: obj.bool("m_bTransformRadii", false)?,
+                lifetime_fade: obj.float_pair(
+                    "m_flLifeTimeFadeStart",
+                    1.0,
+                    "m_flLifeTimeFadeEnd",
+                    1.0,
+                )?,
+                jump_threshold: obj.float("m_flJumpThreshold", 100.0)?,
+                previous_scale: obj.float("m_flPrevPosScale", 1.0)?,
             },
-            "C_OP_DistanceToCP" | "C_OP_DistanceToTransform" if !obj.bool("m_bLOS", false)? => {
-                Self::DistanceToTransform(Box::new(distance_to_transform(obj)?))
+            "C_OP_SetControlPointsToModelParticles" => {
+                Self::SetControlPointsToModelParticles(Box::new(model_particle_points(obj)?))
             }
-            "C_OP_MovementPlaceOnGround" => {
-                Self::MovementPlaceOnGround(Box::new(ground_movement(obj)?))
+            "C_OP_InheritFromParentParticlesV2" => {
+                Self::InheritFromParentParticlesV2(Box::new(ParentParticleInheritance {
+                    field: obj.field("m_nFieldOutput", Field::RADIUS)?,
+                    scale: FloatInput::read(obj, "m_flScale", 1.0)?,
+                    increment: FloatInput::read(obj, "m_nIncrement", 1.0)?,
+                    interpolation: FloatInput::read(obj, "m_flInterpolation", 1.0)?,
+                    subsample: obj.bool("m_bSubSample", false)?,
+                    random: obj.bool("m_bRandomDistribution", false)?,
+                    reverse: obj.bool("m_bReverse", false)?,
+                    missing_parent: MissingParentBehavior::read(obj)?,
+                }))
             }
-            "C_OP_InheritFromParentParticles" => Self::InheritFromParentParticles {
-                scale: obj.float("m_flScale", 1.0)?,
-                field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-                increment: obj.int_in("m_nIncrement", 1, -(1 << 16), 1 << 16)? as i32,
-                random: obj.bool("m_bRandomDistribution", false)?,
+            "C_OP_SetFloat" => Self::SetFloat {
+                field: obj.field("m_nOutputField", Field::RADIUS)?,
+                value: FloatInput::read(obj, "m_InputValue", 0.0)?,
+                set_method: SetMethod::read(obj)?,
+                lerp: FloatInput::read(obj, "m_Lerp", 1.0)?,
             },
-            "C_OP_MoveToHitbox" => move_to_hitbox(obj)?,
-            _ => return Ok(None),
-        }))
+            "C_OP_SetVec" => Self::SetVec {
+                field: obj.field("m_nOutputField", Field::COLOR)?,
+                value: VectorInput::read(obj, "m_InputValue", [0.0; 3])?,
+                set_method: SetMethod::read(obj)?,
+                lerp: FloatInput::read(obj, "m_Lerp", 1.0)?,
+                normalized: obj.bool("m_bNormalizedOutput", false)?,
+            },
+            "C_OP_VectorNoise" => Self::VectorNoise {
+                field: obj.field("m_nFieldOutput", Field::COLOR)?,
+                min: obj.vec3("m_vecOutputMin", [0.0; 3])?,
+                max: obj.vec3("m_vecOutputMax", [1.0; 3])?,
+                scale: obj.float("m_fl4NoiseScale", 0.1)?,
+                time_scale: obj.float("m_flNoiseAnimationTimeScale", 0.0)?,
+                additive: obj.bool("m_bAdditive", false)?,
+            },
+            "C_OP_OscillateVector" => Self::OscillateVector(Box::new(oscillate(obj)?)),
+            "C_OP_SetChildControlPoints" => Self::SetChildControlPoints(from_particles(obj)?),
+            "C_OP_SetControlPointsToParticle" if !obj.has("m_nSetParent") => {
+                Self::SetControlPointsToParticle(from_particles(obj)?)
+            }
+            "C_OP_SetPerChildControlPoint" => per_child(obj)?,
+            "C_OP_CPOffsetToPercentageBetweenCPs" => {
+                Self::CpOffsetToPercentage(Box::new(cp_offset(obj)?))
+            }
+            other => Self::Unsupported(other.to_owned()),
+        })
     }
 }
 
@@ -1393,10 +1274,7 @@ fn cp_offset(obj: &Obj<'_>) -> Result<CpOffset> {
         input: obj.control_point("m_nInputCP", 3)?,
         origin: obj.control_point("m_nOffsetCP", 2)?,
         output: obj.control_point("m_nOuputCP", 4)?,
-        input_range: [
-            obj.float("m_flInputMin", 0.0)?,
-            obj.float("m_flInputMax", 1.0)?,
-        ],
+        input_range: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 1.0)?,
         bias: obj.float("m_flInputBias", 0.5)?,
         radial: obj.bool("m_bRadialCheck", true)?,
         scale_offset: obj.bool("m_bScaleOffset", false)?,
@@ -1485,23 +1363,14 @@ fn position_lock(obj: &Obj<'_>) -> Result<PositionLock> {
 fn scalar_oscillation(obj: &Obj<'_>) -> Result<ScalarOscillation> {
     Ok(ScalarOscillation {
         field: obj.field("m_nField", Field::ALPHA)?,
-        rate: [obj.float("m_RateMin", 0.0)?, obj.float("m_RateMax", 0.0)?],
-        frequency: [
-            obj.float("m_FrequencyMin", 1.0)?,
-            obj.float("m_FrequencyMax", 1.0)?,
-        ],
+        rate: obj.float_pair("m_RateMin", 0.0, "m_RateMax", 0.0)?,
+        frequency: obj.float_pair("m_FrequencyMin", 1.0, "m_FrequencyMax", 1.0)?,
         multiplier: obj.float("m_flOscMult", 2.0)?,
         phase: obj.float("m_flOscAdd", 0.5)?,
         proportional: obj.bool("m_bProportional", true)?,
         proportional_window: obj.bool("m_bProportionalOp", true)?,
-        start: [
-            obj.float("m_flStartTime_min", 0.0)?,
-            obj.float("m_flStartTime_max", 0.0)?,
-        ],
-        end: [
-            obj.float("m_flEndTime_min", 1.0)?,
-            obj.float("m_flEndTime_max", 1.0)?,
-        ],
+        start: obj.float_pair("m_flStartTime_min", 0.0, "m_flStartTime_max", 0.0)?,
+        end: obj.float_pair("m_flEndTime_min", 1.0, "m_flEndTime_max", 1.0)?,
         fade_time: FadeTimeModifiers::read(obj)?,
     })
 }
@@ -1511,20 +1380,11 @@ fn cp_to_scalar(obj: &Obj<'_>) -> Result<CpToScalar> {
         control_point: obj.control_point("m_nCPInput", 0)?,
         component: VectorComponent::read(obj, "m_nField")?,
         field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-        input_range: [
-            obj.float("m_flInputMin", 0.0)?,
-            obj.float("m_flInputMax", 1.0)?,
-        ],
-        output_range: [
-            obj.float("m_flOutputMin", 0.0)?,
-            obj.float("m_flOutputMax", 1.0)?,
-        ],
-        time: [
-            obj.float("m_flStartTime", -1.0)?,
-            obj.float("m_flEndTime", -1.0)?,
-        ],
+        input_range: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 1.0)?,
+        output_range: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
+        time: obj.float_pair("m_flStartTime", -1.0, "m_flEndTime", -1.0)?,
         interpolation: obj.float("m_flInterpRate", 0.0)?,
-        set_method: SetMethod::from_index(obj.choice("m_nSetMethod", &SetMethod::NAMES, 0)?),
+        set_method: SetMethod::read(obj)?,
     })
 }
 
@@ -1578,14 +1438,8 @@ fn oscillate(obj: &Obj<'_>) -> Result<Oscillate> {
         rate_scale: FloatInput::read(obj, "m_flRateScale", 1.0)?,
         proportional: obj.bool("m_bProportional", true)?,
         proportional_window: obj.bool("m_bProportionalOp", true)?,
-        start: [
-            obj.float("m_flStartTime_min", 0.0)?,
-            obj.float("m_flStartTime_max", 0.0)?,
-        ],
-        end: [
-            obj.float("m_flEndTime_min", 1.0)?,
-            obj.float("m_flEndTime_max", 1.0)?,
-        ],
+        start: obj.float_pair("m_flStartTime_min", 0.0, "m_flStartTime_max", 0.0)?,
+        end: obj.float_pair("m_flEndTime_min", 1.0, "m_flEndTime_max", 1.0)?,
         offset_position: obj.bool("m_bOffset", false)? && field == Field::POSITION,
     })
 }
@@ -1613,24 +1467,19 @@ fn percentage_between(class: &str, obj: &Obj<'_>) -> Result<PercentageBetween> {
     if class == "C_OP_PercentageBetweenCPs" && !obj.has("m_nEndCP") {
         end = Transform::point(ControlPoint::new(1).unwrap_or_default());
     }
-    let alpha = matches!(
-        obj.field("m_nFieldOutput", Field::RADIUS)?,
-        Field::ALPHA | Field::ALPHA_ALTERNATE
-    );
+    let field = obj.field("m_nFieldOutput", Field::RADIUS)?;
+    let alpha = matches!(field, Field::ALPHA | Field::ALPHA_ALTERNATE);
     let output = |key: &str, default: f32| -> Result<f32> {
         let value = obj.float(key, default)?;
         Ok(if alpha { value.clamp(0.0, 1.0) } else { value })
     };
     Ok(PercentageBetween {
-        field: obj.field("m_nFieldOutput", Field::RADIUS)?,
-        input: [
-            obj.float("m_flInputMin", 0.0)?,
-            obj.float("m_flInputMax", 1.0)?,
-        ],
+        field,
+        input: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 1.0)?,
         output: [output("m_flOutputMin", 0.0)?, output("m_flOutputMax", 1.0)?],
         start: Transform::read_member(obj, "m_TransformStart", "m_nStartCP", true)?,
         end,
-        set_method: SetMethod::from_index(obj.choice("m_nSetMethod", &SetMethod::NAMES, 0)?),
+        set_method: SetMethod::read(obj)?,
         active_range: obj.bool("m_bActiveRange", false)?,
         radial: obj.bool("m_bRadialCheck", true)?,
     })
@@ -1649,7 +1498,7 @@ fn distance_to_transform(obj: &Obj<'_>) -> Result<DistanceToTransform> {
         ],
         // Before `vpcf49` the transform was the control point `m_nStartCP`.
         transform: Transform::read_member(obj, "m_TransformStart", "m_nStartCP", true)?,
-        set_method: SetMethod::from_index(obj.choice("m_nSetMethod", &SetMethod::NAMES, 0)?),
+        set_method: SetMethod::read(obj)?,
         active_range: obj.bool("m_bActiveRange", false)?,
         additive: obj.bool("m_bAdditive", false)?,
         component_scale: VectorInput::read(obj, "m_vecComponentScale", [1.0; 3])?,
@@ -1657,10 +1506,6 @@ fn distance_to_transform(obj: &Obj<'_>) -> Result<DistanceToTransform> {
 }
 
 fn ground_movement(obj: &Obj<'_>) -> Result<GroundMovement> {
-    let point = |key: &str| -> Result<Option<ControlPoint>> {
-        let index = obj.int_in(key, -1, -1, i64::from(MAX_CONTROL_POINT))?;
-        Ok(u8::try_from(index).ok().and_then(ControlPoint::new))
-    };
     Ok(GroundMovement {
         offset: FloatInput::read(obj, "m_flOffset", 0.0)?,
         max_trace_length: obj.float("m_flMaxTraceLength", 128.0)?,
@@ -1668,12 +1513,15 @@ fn ground_movement(obj: &Obj<'_>) -> Result<GroundMovement> {
         direction: VectorInput::read(obj, "m_vecTraceDir", [0.0, 0.0, -1.0])?,
         trace_offset: obj.float("m_flTraceOffset", 64.0)?,
         lerp_rate: obj.float("m_flLerpRate", 0.0)?,
-        references: [point("m_nRefCP1")?, point("m_nRefCP2")?],
-        lerp_control_point: point("m_nLerpCP")?,
+        references: [
+            obj.optional_control_point("m_nRefCP1", -1)?,
+            obj.optional_control_point("m_nRefCP2", -1)?,
+        ],
+        lerp_control_point: obj.optional_control_point("m_nLerpCP", -1)?,
         miss: TraceMiss::read(obj)?,
         set_normal: obj.bool("m_bSetNormal", false)?,
         scale_offset: obj.bool("m_bScaleOffset", false)?,
-        preserve_offset: point("m_nPreserveOffsetCP")?,
+        preserve_offset: obj.optional_control_point("m_nPreserveOffsetCP", -1)?,
     })
 }
 
@@ -1685,10 +1533,7 @@ fn move_to_hitbox(obj: &Obj<'_>) -> Result<Operator> {
     let types = ["HITBOX_LERP_LIFETIME", "HITBOX_LERP_CONSTANT"];
     Ok(Operator::MoveToHitbox {
         control_point,
-        lifetime: [
-            obj.float("m_flLifeTimeLerpStart", 0.0)?,
-            obj.float("m_flLifeTimeLerpEnd", 1.0)?,
-        ],
+        lifetime: obj.float_pair("m_flLifeTimeLerpStart", 0.0, "m_flLifeTimeLerpEnd", 1.0)?,
         previous_scale: obj.float("m_flPrevPosScale", 1.0)?,
         constant: obj.choice("m_nLerpType", &types, 0)? == 1,
         interpolation: FloatInput::read(obj, "m_flInterpolation", 1.0)?,

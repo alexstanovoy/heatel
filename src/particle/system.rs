@@ -355,42 +355,25 @@ impl System {
 
     /// The classes of its functions and renderers this crate does not read, in file order.
     pub fn unsupported_classes(&self) -> Vec<&str> {
-        let pre_emission = self.pre_emission.iter().filter_map(|f| match &f.class {
-            PreEmission::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        let emitters = self.emitters.iter().filter_map(|f| match &f.class {
-            Emitter::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        let initializers = self.initializers.iter().filter_map(|f| match &f.class {
-            Initializer::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        let operators = self.operators.iter().filter_map(|f| match &f.class {
-            Operator::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        let forces = self.forces.iter().filter_map(|f| match &f.class {
-            Force::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        let constraints = self.constraints.iter().filter_map(|f| match &f.class {
-            Constraint::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        let renderers = self.renderers.iter().filter_map(|f| match &f.class {
-            Renderer::Unsupported(class) => Some(class.as_str()),
-            _ => None,
-        });
-        pre_emission
-            .chain(emitters)
-            .chain(initializers)
-            .chain(operators)
-            .chain(forces)
-            .chain(constraints)
-            .chain(renderers)
-            .collect()
+        let mut out = Vec::new();
+        macro_rules! collect_unsupported {
+            ($($list:expr => $ty:ident),+ $(,)?) => {
+                $(out.extend($list.iter().filter_map(|f| match &f.class {
+                    $ty::Unsupported(class) => Some(class.as_str()),
+                    _ => None,
+                }));)+
+            };
+        }
+        collect_unsupported!(
+            self.pre_emission => PreEmission,
+            self.emitters => Emitter,
+            self.initializers => Initializer,
+            self.operators => Operator,
+            self.forces => Force,
+            self.constraints => Constraint,
+            self.renderers => Renderer,
+        );
+        out
     }
 
     /// The models its model renderers draw (`models/.../x.vmdl`).
@@ -509,269 +492,135 @@ fn snapshot_path(root: &Obj<'_>) -> Result<Option<String>> {
 }
 
 #[cfg(feature = "serde")]
-#[derive(Debug)]
-struct NonFinite;
+mod finite_check {
+    use serde::Serialize;
+    use serde::ser::{
+        SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+        SerializeTupleStruct, SerializeTupleVariant, Serializer,
+    };
 
-#[cfg(feature = "serde")]
-impl std::fmt::Display for NonFinite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("non-finite float")
+    #[derive(Debug)]
+    pub(super) struct NonFinite;
+
+    impl std::fmt::Display for NonFinite {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("non-finite float")
+        }
+    }
+
+    impl std::error::Error for NonFinite {}
+
+    impl serde::ser::Error for NonFinite {
+        fn custom<T: std::fmt::Display>(_: T) -> Self {
+            Self
+        }
+    }
+
+    type Check<T = ()> = std::result::Result<T, NonFinite>;
+
+    /// Zero-allocation serializer that walks every field of a [`System`](super::System) and
+    /// rejects any non-finite `f32`/`f64` (e.g. JSON `1e300` decoded as `f32::INFINITY`).
+    pub(super) struct FiniteCheck;
+
+    macro_rules! ignore_methods {
+        ($($name:ident($($arg:ty),*)),* $(,)?) => {
+            $(fn $name(self, $(_: $arg),*) -> Check { Ok(()) })*
+        };
+    }
+
+    macro_rules! compound_methods {
+        ($($name:ident($($arg:ty),*)),* $(,)?) => {
+            $(fn $name(self, $(_: $arg),*) -> Check<Self> { Ok(self) })*
+        };
+    }
+
+    impl Serializer for FiniteCheck {
+        type Ok = ();
+        type Error = NonFinite;
+        type SerializeSeq = Self;
+        type SerializeTuple = Self;
+        type SerializeTupleStruct = Self;
+        type SerializeTupleVariant = Self;
+        type SerializeMap = Self;
+        type SerializeStruct = Self;
+        type SerializeStructVariant = Self;
+
+        ignore_methods!(
+            serialize_bool(bool),
+            serialize_i8(i8),
+            serialize_i16(i16),
+            serialize_i32(i32),
+            serialize_i64(i64),
+            serialize_u8(u8),
+            serialize_u16(u16),
+            serialize_u32(u32),
+            serialize_u64(u64),
+            serialize_char(char),
+            serialize_str(&str),
+            serialize_bytes(&[u8]),
+            serialize_none(),
+            serialize_unit(),
+            serialize_unit_struct(&'static str),
+            serialize_unit_variant(&'static str, u32, &'static str),
+        );
+        compound_methods!(
+            serialize_seq(Option<usize>),
+            serialize_tuple(usize),
+            serialize_tuple_struct(&'static str, usize),
+            serialize_tuple_variant(&'static str, u32, &'static str, usize),
+            serialize_map(Option<usize>),
+            serialize_struct(&'static str, usize),
+            serialize_struct_variant(&'static str, u32, &'static str, usize),
+        );
+
+        fn serialize_f32(self, v: f32) -> Check {
+            v.is_finite().then_some(()).ok_or(NonFinite)
+        }
+        fn serialize_f64(self, v: f64) -> Check {
+            v.is_finite().then_some(()).ok_or(NonFinite)
+        }
+        fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> Check {
+            v.serialize(self)
+        }
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, v: &T) -> Check {
+            v.serialize(self)
+        }
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _: &'static str,
+            _: u32,
+            _: &'static str,
+            v: &T,
+        ) -> Check {
+            v.serialize(self)
+        }
+    }
+
+    macro_rules! compound_impls {
+        ($(impl $trait:ident { $(fn $method:ident($($prefix:ty),*);)+ })+) => {
+            $(impl $trait for FiniteCheck {
+                type Ok = ();
+                type Error = NonFinite;
+                $(fn $method<T: ?Sized + Serialize>(&mut self, $(_: $prefix,)* v: &T) -> Check {
+                    v.serialize(Self)
+                })+
+                fn end(self) -> Check {
+                    Ok(())
+                }
+            })+
+        };
+    }
+
+    compound_impls! {
+        impl SerializeSeq { fn serialize_element(); }
+        impl SerializeTuple { fn serialize_element(); }
+        impl SerializeTupleStruct { fn serialize_field(); }
+        impl SerializeTupleVariant { fn serialize_field(); }
+        impl SerializeMap { fn serialize_key(); fn serialize_value(); }
+        impl SerializeStruct { fn serialize_field(&'static str); }
+        impl SerializeStructVariant { fn serialize_field(&'static str); }
     }
 }
 
 #[cfg(feature = "serde")]
-impl std::error::Error for NonFinite {}
-
-#[cfg(feature = "serde")]
-impl serde::ser::Error for NonFinite {
-    fn custom<T: std::fmt::Display>(_msg: T) -> Self {
-        Self
-    }
-}
-
-/// Zero-allocation serializer that walks every field of a [`System`] and rejects any non-finite
-/// `f32`/`f64` (e.g. JSON `1e300` decoded as `f32::INFINITY`).
-#[cfg(feature = "serde")]
-struct FiniteCheck;
-
-#[cfg(feature = "serde")]
-impl serde::Serializer for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    type SerializeSeq = Self;
-    type SerializeTuple = Self;
-    type SerializeTupleStruct = Self;
-    type SerializeTupleVariant = Self;
-    type SerializeMap = Self;
-    type SerializeStruct = Self;
-    type SerializeStructVariant = Self;
-
-    fn serialize_bool(self, _: bool) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_i8(self, _: i8) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_i16(self, _: i16) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_i32(self, _: i32) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_i64(self, _: i64) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_u8(self, _: u8) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_u16(self, _: u16) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_u32(self, _: u32) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_u64(self, _: u64) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_f32(self, v: f32) -> std::result::Result<(), NonFinite> {
-        v.is_finite().then_some(()).ok_or(NonFinite)
-    }
-    fn serialize_f64(self, v: f64) -> std::result::Result<(), NonFinite> {
-        v.is_finite().then_some(()).ok_or(NonFinite)
-    }
-    fn serialize_char(self, _: char) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_str(self, _: &str) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_bytes(self, _: &[u8]) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_none(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_some<T: ?Sized + Serialize>(self, v: &T) -> std::result::Result<(), NonFinite> {
-        v.serialize(self)
-    }
-    fn serialize_unit(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_unit_struct(self, _: &'static str) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_unit_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-    ) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-    fn serialize_newtype_struct<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(self)
-    }
-    fn serialize_newtype_variant<T: ?Sized + Serialize>(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(self)
-    }
-    fn serialize_seq(self, _: Option<usize>) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-    fn serialize_tuple(self, _: usize) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-    fn serialize_tuple_struct(
-        self,
-        _: &'static str,
-        _: usize,
-    ) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-    fn serialize_tuple_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-    fn serialize_map(self, _: Option<usize>) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-    fn serialize_struct(self, _: &'static str, _: usize) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-    fn serialize_struct_variant(
-        self,
-        _: &'static str,
-        _: u32,
-        _: &'static str,
-        _: usize,
-    ) -> std::result::Result<Self, NonFinite> {
-        Ok(self)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeSeq for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_element<T: ?Sized + Serialize>(
-        &mut self,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeTuple for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_element<T: ?Sized + Serialize>(
-        &mut self,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeTupleStruct for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_field<T: ?Sized + Serialize>(
-        &mut self,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeTupleVariant for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_field<T: ?Sized + Serialize>(
-        &mut self,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeMap for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_key<T: ?Sized + Serialize>(
-        &mut self,
-        k: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        k.serialize(Self)
-    }
-    fn serialize_value<T: ?Sized + Serialize>(
-        &mut self,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeStruct for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_field<T: ?Sized + Serialize>(
-        &mut self,
-        _: &'static str,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "serde")]
-impl serde::ser::SerializeStructVariant for FiniteCheck {
-    type Ok = ();
-    type Error = NonFinite;
-    fn serialize_field<T: ?Sized + Serialize>(
-        &mut self,
-        _: &'static str,
-        v: &T,
-    ) -> std::result::Result<(), NonFinite> {
-        v.serialize(Self)
-    }
-    fn end(self) -> std::result::Result<(), NonFinite> {
-        Ok(())
-    }
-}
+use finite_check::FiniteCheck;

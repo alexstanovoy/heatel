@@ -485,7 +485,7 @@ impl FloatInput {
     pub(super) fn read(obj: &Obj<'_>, key: &str, default: f32) -> Result<Self> {
         match obj.get(key) {
             None => Ok(Self::Literal(default)),
-            Some(Value::Object(_)) => Self::parse(&Obj::new(obj.get(key).unwrap_or(&Value::Null))?),
+            Some(value @ Value::Object(_)) => Self::parse(&Obj::new(value)?),
             Some(_) => Ok(Self::Literal(obj.float(key, default)?)),
         }
     }
@@ -512,10 +512,12 @@ impl FloatInput {
             {
                 let params = Box::new(ParticleNoise {
                     field: input.field("m_nNoiseInputVectorAttribute", Field::POSITION)?,
-                    output: [
-                        input.float("m_flNoiseOutputMin", 0.0)?,
-                        input.float("m_flNoiseOutputMax", 1.0)?,
-                    ],
+                    output: input.float_pair(
+                        "m_flNoiseOutputMin",
+                        0.0,
+                        "m_flNoiseOutputMax",
+                        1.0,
+                    )?,
                     scale: input.float("m_flNoiseScale", 0.1)?,
                     offset_rate: input.vec3("m_vecNoiseOffsetRate", [0.0; 3])?,
                     offset: input.float("m_flNoiseOffset", 0.0)?,
@@ -574,79 +576,29 @@ impl FloatInput {
     }
 
     /// The same input with its output negated.
-    pub(super) fn negated(self) -> Self {
-        match self {
-            Self::Literal(value) => Self::Literal(-value),
-            Self::Random {
-                min,
-                max,
-                varying,
-                bias,
-                sign_flip,
-            } => Self::Random {
-                min: -min,
-                max: -max,
-                varying,
-                bias,
-                sign_flip,
-            },
-            Self::Unsupported { kind, literal } => Self::Unsupported {
-                kind,
-                literal: -literal,
-            },
-            // A mapped input's output: a scale, a range or a curve negated.
-            other => other.map_mapping(Mapping::negated),
+    pub(super) fn negated(mut self) -> Self {
+        match &mut self {
+            Self::Literal(value) | Self::Unsupported { literal: value, .. } => *value = -*value,
+            Self::Random { min, max, .. } => {
+                *min = -*min;
+                *max = -*max;
+            }
+            Self::ParticleNoise(n) | Self::SimplexNoise(n) => {
+                n.mapping = std::mem::replace(&mut n.mapping, Mapping::Direct).negated();
+            }
+            Self::CollectionAge(m)
+            | Self::EndCapAge(m)
+            | Self::ParticleAge(m)
+            | Self::ParticleAgeNormalized(m)
+            | Self::ParticleFloat { mapping: m, .. }
+            | Self::ParticleSpeed(m)
+            | Self::ParticleNumber { mapping: m, .. }
+            | Self::ParticleNumberNormalized(m)
+            | Self::ControlPointComponent { mapping: m, .. } => {
+                *m = std::mem::replace(m, Mapping::Direct).negated();
+            }
         }
-    }
-
-    fn map_mapping(self, f: fn(Mapping) -> Mapping) -> Self {
-        match self {
-            Self::ParticleNoise(mut n) => {
-                n.mapping = f(n.mapping);
-                Self::ParticleNoise(n)
-            }
-            Self::SimplexNoise(mut n) => {
-                n.mapping = f(n.mapping);
-                Self::SimplexNoise(n)
-            }
-            Self::CollectionAge(m) => Self::CollectionAge(f(m)),
-            Self::EndCapAge(m) => Self::EndCapAge(f(m)),
-            Self::ParticleAge(m) => Self::ParticleAge(f(m)),
-            Self::ParticleAgeNormalized(m) => Self::ParticleAgeNormalized(f(m)),
-            Self::ParticleFloat {
-                field,
-                initial,
-                mapping,
-            } => Self::ParticleFloat {
-                field,
-                initial,
-                mapping: f(mapping),
-            },
-            Self::ParticleSpeed(m) => Self::ParticleSpeed(f(m)),
-            Self::ParticleNumber { reverse, mapping } => Self::ParticleNumber {
-                reverse,
-                mapping: f(mapping),
-            },
-            Self::ParticleNumberNormalized(m) => Self::ParticleNumberNormalized(f(m)),
-            Self::ControlPointComponent {
-                control_point,
-                component,
-                mapping,
-            } => {
-                // A direct read negates as a factor of -1.
-                let mapping = if mapping == Mapping::Direct {
-                    Mapping::Mult(1.0)
-                } else {
-                    mapping
-                };
-                Self::ControlPointComponent {
-                    control_point,
-                    component,
-                    mapping: f(mapping),
-                }
-            }
-            other => other,
-        }
+        self
     }
 }
 
@@ -671,14 +623,8 @@ impl Mapping {
             0 => Self::Direct,
             1 => Self::Mult(input.float("m_flMultFactor", 1.0)?),
             kind @ (2 | 3) => Self::Remap {
-                input: [
-                    input.float("m_flInput0", 0.0)?,
-                    input.float("m_flInput1", 1.0)?,
-                ],
-                output: [
-                    input.float("m_flOutput0", 0.0)?,
-                    input.float("m_flOutput1", 1.0)?,
-                ],
+                input: input.float_pair("m_flInput0", 0.0, "m_flInput1", 1.0)?,
+                output: input.float_pair("m_flOutput0", 0.0, "m_flOutput1", 1.0)?,
                 looped,
                 bias: (kind == 3).then(|| Bias::read(input)).transpose()?,
             },
@@ -872,10 +818,7 @@ impl VectorInput {
                 "pvec_color_black" => Ok(Self::Literal([0.0; 3])),
                 _ => Ok(Self::Literal(obj.vec3(key, default)?)),
             },
-            Some(Value::Object(_)) => Self::parse(
-                &obj.object(key)?
-                    .ok_or_else(|| malformed(WHAT, "lost input"))?,
-            ),
+            Some(value @ Value::Object(_)) => Self::parse(&Obj::new(value)?),
             Some(_) => Ok(Self::Literal(obj.vec3(key, default)?)),
         }
     }
@@ -929,10 +872,7 @@ impl VectorInput {
     /// A float input's interpolation, between two vectors or through a gradient.
     fn interpolated(input: &Obj<'_>, kind: &str) -> Result<Self> {
         let float = Box::new(FloatInput::read(input, "m_FloatInterp", 0.0)?);
-        let range = [
-            input.float("m_flInterpInput0", 0.0)?,
-            input.float("m_flInterpInput1", 1.0)?,
-        ];
+        let range = input.float_pair("m_flInterpInput0", 0.0, "m_flInterpInput1", 1.0)?;
         if kind == "PVEC_TYPE_FLOAT_INTERP_GRADIENT" {
             return Ok(Self::Gradient {
                 input: float,
@@ -952,58 +892,39 @@ impl VectorInput {
     }
 
     /// The same input with its output's Y negated.
-    pub(super) fn negated_y(self) -> Self {
-        let flip = |v: [f32; 3]| [v[0], -v[1], v[2]];
-        match self {
-            Self::Literal(v) => Self::Literal(flip(v)),
-            Self::Random { min, max } => Self::Random {
-                min: flip(min),
-                max: flip(max),
-            },
-            Self::RandomOffset {
-                min,
-                max,
-                field,
-                scale,
-            } => Self::RandomOffset {
-                min: flip(min),
-                max: flip(max),
-                field,
-                scale: flip(scale),
-            },
-            Self::ParticleVector {
-                field,
-                initial,
-                scale,
-            } => Self::ParticleVector {
-                field,
-                initial,
-                scale: flip(scale),
-            },
-            Self::ControlPointValue {
-                control_point,
-                scale,
-            } => Self::ControlPointValue {
-                control_point,
-                scale: flip(scale),
-            },
-            Self::FloatInterp {
-                input,
-                range,
-                output,
-                clamped,
-            } if clamped => Self::FloatInterp {
-                input,
-                range,
-                output: [flip(output[0]), flip(output[1])],
-                clamped,
-            },
-            Self::Components(components) => {
-                let [x, y, z] = *components;
-                Self::Components(Box::new([x, y.negated(), z]))
+    pub(super) fn negated_y(mut self) -> Self {
+        let flip = |v: &mut [f32; 3]| v[1] = -v[1];
+        match &mut self {
+            Self::Literal(v) => flip(v),
+            Self::Random { min, max } => {
+                flip(min);
+                flip(max);
             }
-            other => other,
+            Self::RandomOffset {
+                min, max, scale, ..
+            } => {
+                flip(min);
+                flip(max);
+                flip(scale);
+            }
+            Self::ParticleVector { scale, .. } | Self::ControlPointValue { scale, .. } => {
+                flip(scale);
+            }
+            Self::FloatInterp {
+                output,
+                clamped: true,
+                ..
+            } => {
+                flip(&mut output[0]);
+                flip(&mut output[1]);
+            }
+            Self::Components(components) => {
+                components[1] =
+                    std::mem::replace(&mut components[1], FloatInput::Literal(0.0)).negated();
+            }
+            _ => {}
         }
+        self
     }
 }
 

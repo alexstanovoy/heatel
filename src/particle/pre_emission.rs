@@ -244,12 +244,12 @@ pub enum ParentSet {
 
 impl ParentSet {
     fn read(obj: &Obj<'_>) -> Result<Self> {
-        let names = [
-            "PARTICLE_SET_PARENT_NO",
-            "PARTICLE_SET_PARENT_IMMEDIATE",
-            "PARTICLE_SET_PARENT_ROOT",
+        const TABLE: [(&str, ParentSet); 3] = [
+            ("PARTICLE_SET_PARENT_NO", ParentSet::Own),
+            ("PARTICLE_SET_PARENT_IMMEDIATE", ParentSet::Parent),
+            ("PARTICLE_SET_PARENT_ROOT", ParentSet::Root),
         ];
-        Ok([Self::Own, Self::Parent, Self::Root][obj.choice("m_nSetParent", &names, 0)?])
+        obj.choice_of("m_nSetParent", &TABLE, 0)
     }
 }
 
@@ -286,41 +286,27 @@ pub enum ScalarExpression {
 }
 
 impl ScalarExpression {
-    const NAMES: [&str; 12] = [
-        "SCALAR_EXPRESSION_UNINITIALIZED",
-        "SCALAR_EXPRESSION_ADD",
-        "SCALAR_EXPRESSION_SUBTRACT",
-        "SCALAR_EXPRESSION_MUL",
-        "SCALAR_EXPRESSION_DIVIDE",
-        "SCALAR_EXPRESSION_INPUT_1",
-        "SCALAR_EXPRESSION_MIN",
-        "SCALAR_EXPRESSION_MAX",
-        "SCALAR_EXPRESSION_MOD",
-        "SCALAR_EXPRESSION_EQUAL",
-        "SCALAR_EXPRESSION_GT",
-        "SCALAR_EXPRESSION_LT",
+    const TABLE: [(&str, Self); 12] = [
+        ("SCALAR_EXPRESSION_UNINITIALIZED", Self::Uninitialized),
+        ("SCALAR_EXPRESSION_ADD", Self::Add),
+        ("SCALAR_EXPRESSION_SUBTRACT", Self::Subtract),
+        ("SCALAR_EXPRESSION_MUL", Self::Multiply),
+        ("SCALAR_EXPRESSION_DIVIDE", Self::Divide),
+        ("SCALAR_EXPRESSION_INPUT_1", Self::Input1),
+        ("SCALAR_EXPRESSION_MIN", Self::Min),
+        ("SCALAR_EXPRESSION_MAX", Self::Max),
+        ("SCALAR_EXPRESSION_MOD", Self::Mod),
+        ("SCALAR_EXPRESSION_EQUAL", Self::Equal),
+        ("SCALAR_EXPRESSION_GT", Self::Greater),
+        ("SCALAR_EXPRESSION_LT", Self::Less),
     ];
 
     fn read(obj: &Obj<'_>) -> Result<Self> {
-        let all = [
-            Self::Uninitialized,
-            Self::Add,
-            Self::Subtract,
-            Self::Multiply,
-            Self::Divide,
-            Self::Input1,
-            Self::Min,
-            Self::Max,
-            Self::Mod,
-            Self::Equal,
-            Self::Greater,
-            Self::Less,
-        ];
         // The numeric form counts from -1 (uninitialized).
-        Ok(match obj.get("m_nExpression").and_then(|v| v.as_i64()) {
-            Some(n) => all[(n + 1).clamp(0, 11) as usize],
-            None => all[obj.choice("m_nExpression", &Self::NAMES, 1)?],
-        })
+        match obj.get("m_nExpression").and_then(|v| v.as_i64()) {
+            Some(n) => Ok(Self::TABLE[(n + 1).clamp(0, 11) as usize].1),
+            None => obj.choice_of("m_nExpression", &Self::TABLE, 1),
+        }
     }
 
     /// The expression of `a` and `b`; a quotient or remainder by 0 is 0.
@@ -410,14 +396,8 @@ impl PreEmission {
                 output: obj.control_point("m_nOutputControlPoint", 0)?,
                 input_component: VectorComponent::read(obj, "m_nInputField")?,
                 output_component: VectorComponent::read(obj, "m_nOutputField")?,
-                input_range: [
-                    obj.float("m_flInputMin", 0.0)?,
-                    obj.float("m_flInputMax", 1.0)?,
-                ],
-                output_range: [
-                    obj.float("m_flOutputMin", 0.0)?,
-                    obj.float("m_flOutputMax", 1.0)?,
-                ],
+                input_range: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 1.0)?,
+                output_range: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
                 interpolation: obj.float("m_flInterpRate", 1.0)?,
                 derivative: obj.bool("m_bDerivative", false)?,
             })),
@@ -462,13 +442,6 @@ impl PreEmission {
                 output: obj.control_point("m_nOutputCP", 62)?,
                 default_color: obj.color("m_DefaultHSVColor", [1.0; 3])?,
             },
-            other => return Self::read_more(other, obj),
-        })
-    }
-
-    /// The pre-emission operators of the town portal, the Glyph and the missiles' trails.
-    fn read_more(class: &str, obj: &Obj<'_>) -> Result<Self> {
-        Ok(match class {
             "C_OP_SetSingleControlPointPosition" => Self::SetSingleControlPointPosition {
                 control_point: obj.control_point("m_nCP1", 1)?,
                 position: VectorInput::read(obj, "m_vecCP1Pos", [128.0, 0.0, 0.0])?,
@@ -505,7 +478,15 @@ impl PreEmission {
                         .str("m_nSetParent")?
                         .is_none_or(|p| p == "PARTICLE_SET_PARENT_NO") =>
             {
-                Self::DistanceBetweenCpsToCp(Box::new(distance_between(obj)?))
+                Self::DistanceBetweenCpsToCp(Box::new(DistanceBetweenCps {
+                    start: obj.control_point("m_nStartCP", 0)?,
+                    end: obj.control_point("m_nEndCP", 1)?,
+                    output: obj.control_point("m_nOutputCP", 2)?,
+                    component: obj.int_clamped("m_nOutputCPField", 0, 0, 2)? as u8,
+                    input: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 128.0)?,
+                    output_range: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
+                    set_once: obj.bool("m_bSetOnce", false)?,
+                }))
             }
             "C_OP_SetParentControlPointsToChildCP" => {
                 let first = obj.control_point("m_nFirstSourcePoint", 0)?;
@@ -528,12 +509,6 @@ impl PreEmission {
                 avoid_singularity: obj.bool("m_bAvoidSingularity", false)?,
                 point_away: obj.bool("m_bPointAway", false)?,
             },
-            other => return Self::read_orientation_and_speed(other, obj),
-        })
-    }
-
-    fn read_orientation_and_speed(class: &str, obj: &Obj<'_>) -> Result<Self> {
-        Ok(match class {
             "C_OP_SetControlPointOrientation" => Self::SetControlPointOrientation {
                 control_point: obj.control_point("m_nCP", 1)?,
                 head: obj.control_point("m_nHeadLocation", 0)?,
@@ -550,38 +525,14 @@ impl PreEmission {
                 input: obj.control_point("m_nInControlPointNumber", 0)?,
                 output: obj.optional_control_point("m_nOutControlPointNumber", -1)?,
                 component: VectorComponent::read(obj, "m_nField")?,
-                input_range: [
-                    obj.float("m_flInputMin", 0.0)?,
-                    obj.float("m_flInputMax", 1.0)?,
-                ],
-                output_range: [
-                    obj.float("m_flOutputMin", 0.0)?,
-                    obj.float("m_flOutputMax", 1.0)?,
-                ],
+                input_range: obj.float_pair("m_flInputMin", 0.0, "m_flInputMax", 1.0)?,
+                output_range: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
                 use_delta_velocity: obj.bool("m_bUseDeltaV", false)?,
                 fade_time: FadeTimeModifiers::read(obj)?,
             })),
             other => Self::Unsupported(other.to_owned()),
         })
     }
-}
-
-fn distance_between(obj: &Obj<'_>) -> Result<DistanceBetweenCps> {
-    Ok(DistanceBetweenCps {
-        start: obj.control_point("m_nStartCP", 0)?,
-        end: obj.control_point("m_nEndCP", 1)?,
-        output: obj.control_point("m_nOutputCP", 2)?,
-        component: obj.int_clamped("m_nOutputCPField", 0, 0, 2)? as u8,
-        input: [
-            obj.float("m_flInputMin", 0.0)?,
-            obj.float("m_flInputMax", 128.0)?,
-        ],
-        output_range: [
-            obj.float("m_flOutputMin", 0.0)?,
-            obj.float("m_flOutputMax", 1.0)?,
-        ],
-        set_once: obj.bool("m_bSetOnce", false)?,
-    })
 }
 
 #[cfg(test)]

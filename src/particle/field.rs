@@ -138,25 +138,22 @@ pub enum SetMethod {
     AddToCurrent,
 }
 
+use crate::error::Result as HeatelResult;
+
+use super::read::Obj;
+
 impl SetMethod {
-    pub(super) const NAMES: [&str; 6] = [
-        "PARTICLE_SET_REPLACE_VALUE",
-        "PARTICLE_SET_SCALE_INITIAL_VALUE",
-        "PARTICLE_SET_ADD_TO_INITIAL_VALUE",
-        "PARTICLE_SET_RAMP_CURRENT_VALUE",
-        "PARTICLE_SET_SCALE_CURRENT_VALUE",
-        "PARTICLE_SET_ADD_TO_CURRENT_VALUE",
+    pub(super) const TABLE: [(&str, Self); 6] = [
+        ("PARTICLE_SET_REPLACE_VALUE", Self::Replace),
+        ("PARTICLE_SET_SCALE_INITIAL_VALUE", Self::ScaleInitial),
+        ("PARTICLE_SET_ADD_TO_INITIAL_VALUE", Self::AddToInitial),
+        ("PARTICLE_SET_RAMP_CURRENT_VALUE", Self::RampCurrent),
+        ("PARTICLE_SET_SCALE_CURRENT_VALUE", Self::ScaleCurrent),
+        ("PARTICLE_SET_ADD_TO_CURRENT_VALUE", Self::AddToCurrent),
     ];
 
-    pub(super) fn from_index(index: usize) -> Self {
-        [
-            Self::Replace,
-            Self::ScaleInitial,
-            Self::AddToInitial,
-            Self::RampCurrent,
-            Self::ScaleCurrent,
-            Self::AddToCurrent,
-        ][index.min(5)]
+    pub(super) fn read(obj: &Obj<'_>) -> HeatelResult<Self> {
+        obj.choice_of("m_nSetMethod", &Self::TABLE, 0)
     }
 
     /// `value` written over `current`, whose value at spawn was `initial`, over a step of `dt`

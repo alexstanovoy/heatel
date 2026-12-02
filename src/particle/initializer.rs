@@ -7,7 +7,7 @@ use crate::error::{Result, malformed};
 
 use super::field::{Field, SetMethod};
 use super::input::{Bias, FloatInput, VectorInput};
-use super::models::OnModel;
+use super::models::{OnModel, set_name};
 use super::noise::CreationNoise;
 use super::path::SequentialPath;
 use super::read::{MAX_CONTROL_POINT, MAX_NAME, Obj, WHAT};
@@ -512,15 +512,14 @@ pub enum TraceMiss {
 }
 
 impl TraceMiss {
-    const NAMES: [&str; 3] = [
-        "PARTICLE_TRACE_MISS_BEHAVIOR_NONE",
-        "PARTICLE_TRACE_MISS_BEHAVIOR_KILL",
-        "PARTICLE_TRACE_MISS_BEHAVIOR_TRACE_END",
+    const TABLE: [(&str, Self); 3] = [
+        ("PARTICLE_TRACE_MISS_BEHAVIOR_NONE", Self::Nothing),
+        ("PARTICLE_TRACE_MISS_BEHAVIOR_KILL", Self::Kill),
+        ("PARTICLE_TRACE_MISS_BEHAVIOR_TRACE_END", Self::TraceEnd),
     ];
 
     pub(super) fn read(obj: &Obj<'_>) -> Result<Self> {
-        Ok([Self::Nothing, Self::Kill, Self::TraceEnd]
-            [obj.choice("m_nTraceMissBehavior", &Self::NAMES, 2)?])
+        obj.choice_of("m_nTraceMissBehavior", &Self::TABLE, 2)
     }
 }
 
@@ -688,11 +687,7 @@ impl Initializer {
             "C_INIT_InitFloat" => Self::InitFloat {
                 field: obj.field("m_nOutputField", Field::RADIUS)?,
                 value: FloatInput::read(obj, "m_InputValue", 0.0)?,
-                set_method: SetMethod::from_index(obj.choice(
-                    "m_nSetMethod",
-                    &SetMethod::NAMES,
-                    0,
-                )?),
+                set_method: SetMethod::read(obj)?,
                 strength: FloatInput::read(obj, "m_InputStrength", 1.0)?,
             },
             "C_INIT_RandomLifeTime" => legacy_random(
@@ -761,21 +756,10 @@ impl Initializer {
                 control_point: obj.control_point("m_nControlPointNumber", 0)?,
                 scale: obj.float("m_flVelocityScale", 1.0)?,
             },
-            other => return Self::read_more(other, obj, behavior_version),
-        })
-    }
-
-    /// The initializers of shadows, souls and the ground.
-    fn read_more(class: &str, obj: &Obj<'_>, behavior_version: i32) -> Result<Self> {
-        Ok(match class {
             "C_INIT_InitVec" => Self::InitVec {
                 field: obj.field("m_nOutputField", Field::COLOR)?,
                 value: VectorInput::read(obj, "m_InputValue", [0.0; 3])?,
-                set_method: SetMethod::from_index(obj.choice(
-                    "m_nSetMethod",
-                    &SetMethod::NAMES,
-                    0,
-                )?),
+                set_method: SetMethod::read(obj)?,
                 normalized: obj.bool("m_bNormalizedOutput", false)?,
                 write_previous: obj.bool("m_bWritePreviousPosition", false)?,
             },
@@ -794,17 +778,10 @@ impl Initializer {
                 velocity_scale: obj.float("m_flVelocityScale", 0.0)?,
                 increment: obj.float("m_flIncrement", 1.0)?.clamp(-1e4, 1e4),
                 random: obj.bool("m_bRandomDistribution", false)?,
-                random_seed: obj.int_in("m_nRandomSeed", 0, -(1 << 31), (1 << 31) - 1)? as i32,
+                random_seed: obj.int32("m_nRandomSeed", 0)?,
                 sub_frame: obj.bool("m_bSubFrame", true)?,
             },
             "C_INIT_SetHitboxToModel" => Self::SetHitboxToModel(Box::new(hitbox(obj)?)),
-            other => return Self::read_shapes(other, obj, behavior_version),
-        })
-    }
-
-    /// The initializers of paths, boxes, curves and noise, the town portal's and the missiles'.
-    fn read_shapes(class: &str, obj: &Obj<'_>, behavior_version: i32) -> Result<Self> {
-        Ok(match class {
             "C_INIT_CreateSequentialPath" | "C_INIT_CreateSequentialPathV2" => {
                 Self::CreateSequentialPath(Box::new(SequentialPath::read(obj)?))
             }
@@ -833,14 +810,14 @@ impl Initializer {
                 field: obj.field("m_nFieldOutput", Field::RADIUS)?,
                 increment: obj.int_in("m_nIncrement", 1, -(1 << 16), 1 << 16)? as i32,
                 random: obj.bool("m_bRandomDistribution", false)?,
-                random_seed: obj.int_in("m_nRandomSeed", 0, -(1 << 31), (1 << 31) - 1)? as i32,
+                random_seed: obj.int32("m_nRandomSeed", 0)?,
                 write_parent: behavior_version >= 9,
             },
             // Before `vpcf47` the transform was the control point `m_nCP`.
             "C_INIT_RemapInitialDirectionToTransformToVector"
             | "C_INIT_RemapInitialDirectionToCPToVector" => {
                 Self::RemapInitialDirectionToTransformToVector {
-                    transform: Transform::read_member(obj, "m_TransformInput", "m_nCP", true)?,
+                    transform: Transform::read(obj, "m_nCP", true)?,
                     field: obj.field("m_nFieldOutput", Field::POSITION)?,
                     scale: obj.float("m_flScale", 1.0)?,
                     offset_rotation_degrees: obj.float("m_flOffsetRot", 0.0)?,
@@ -852,12 +829,6 @@ impl Initializer {
                 Some(on_model) => Self::CreateOnModel(Box::new(on_model)),
                 None => Self::Unsupported(class.to_owned()),
             },
-            other => return Self::read_snapshot_and_sequence(other, obj),
-        })
-    }
-
-    fn read_snapshot_and_sequence(class: &str, obj: &Obj<'_>) -> Result<Self> {
-        Ok(match class {
             "C_INIT_InitSkinnedPositionFromCPSnapshot" => skinned_snapshot(obj)?,
             "C_INIT_InitFromCPSnapshot" => {
                 Self::InitFromCpSnapshot(Box::new(snapshot_attribute(obj)?))
@@ -941,14 +912,11 @@ fn skinned_snapshot(obj: &Obj<'_>) -> Result<Initializer> {
             set_normal,
         });
     }
-    let index_type = match obj.choice(
-        "m_nIndexType",
-        &["SNAPSHOT_INDEX_INCREMENT", "SNAPSHOT_INDEX_DIRECT"],
-        0,
-    )? {
-        0 => SnapshotIndexType::Increment,
-        _ => SnapshotIndexType::Direct,
-    };
+    const INDEX_TYPES: [(&str, SnapshotIndexType); 2] = [
+        ("SNAPSHOT_INDEX_INCREMENT", SnapshotIndexType::Increment),
+        ("SNAPSHOT_INDEX_DIRECT", SnapshotIndexType::Direct),
+    ];
+    let index_type = obj.choice_of("m_nIndexType", &INDEX_TYPES, 0)?;
     Ok(Initializer::SkinnedSnapshotWithOptions(Box::new(
         SkinnedSnapshotOptions {
             control_point,
@@ -966,10 +934,12 @@ fn skinned_snapshot(obj: &Obj<'_>) -> Result<Initializer> {
             read_index: FloatInput::read(obj, "m_flReadIndex", 0.0)?,
             increment: obj.float("m_flIncrement", 1.0)?,
             full_loop_increment: obj.int32("m_nFullLoopIncrement", 0)?,
-            normal_velocity: [
-                obj.float("m_flMinNormalVelocity", 0.0)?,
-                obj.float("m_flMaxNormalVelocity", 0.0)?,
-            ],
+            normal_velocity: obj.float_pair(
+                "m_flMinNormalVelocity",
+                0.0,
+                "m_flMaxNormalVelocity",
+                0.0,
+            )?,
             ignore_dt: obj.bool("m_bIgnoreDt", false)?,
             bone_velocity: obj.float("m_flBoneVelocity", 0.0)?,
             max_bone_velocity: obj.float("m_flBoneVelocityMax", 0.0)?,
@@ -1146,9 +1116,7 @@ const AXES: [&str; 6] = [
 
 fn within_box(obj: &Obj<'_>) -> Result<WithinBox> {
     let even = match obj.object("m_randomnessParameters")? {
-        Some(r) if r.bool("m_bDistributeEvenly", false)? => {
-            Some(r.int_in("m_nSeed", 0, -(1 << 31), (1 << 31) - 1)? as i32)
-        }
+        Some(r) if r.bool("m_bDistributeEvenly", false)? => Some(r.int32("m_nSeed", 0)?),
         _ => None,
     };
     Ok(WithinBox {
@@ -1190,16 +1158,10 @@ fn transform_to_vector(obj: &Obj<'_>) -> Result<TransformToVector> {
             transform => Some(transform),
         }
     } else {
-        let cp = obj.int_in("m_nLocalSpaceCP", -1, -1, i64::from(MAX_CONTROL_POINT))?;
-        u8::try_from(cp)
-            .ok()
-            .and_then(ControlPoint::new)
+        obj.optional_control_point("m_nLocalSpaceCP", -1)?
             .map(Transform::point)
     };
-    let (start, end) = (
-        obj.float("m_flStartTime", -1.0)?,
-        obj.float("m_flEndTime", -1.0)?,
-    );
+    let [start, end] = obj.float_pair("m_flStartTime", -1.0, "m_flEndTime", -1.0)?;
     Ok(TransformToVector {
         field: obj.field("m_nFieldOutput", Field::POSITION)?,
         input: [
@@ -1213,7 +1175,7 @@ fn transform_to_vector(obj: &Obj<'_>) -> Result<TransformToVector> {
         transform: Transform::read(obj, "m_nCPInput", true)?,
         local,
         window: (start != -1.0 && end != -1.0).then_some([start, end]),
-        set_method: SetMethod::from_index(obj.choice("m_nSetMethod", &SetMethod::NAMES, 0)?),
+        set_method: SetMethod::read(obj)?,
         offset: obj.bool("m_bOffset", false)?,
         accelerate: obj.bool("m_bAccelerate", false)?,
         bias: obj.float("m_flRemapBias", 0.5)?,
@@ -1236,7 +1198,6 @@ fn ground(obj: &Obj<'_>) -> Result<PlaceOnGround> {
             scale: [1.0; 3],
         };
     }
-    let preserve = obj.int_in("m_nPreserveOffsetCP", -1, -1, i64::from(MAX_CONTROL_POINT))?;
     Ok(PlaceOnGround {
         offset: FloatInput::read(obj, "m_flOffset", 0.0)?,
         max_trace_length: FloatInput::read(obj, "m_flMaxTraceLength", 128.0)?,
@@ -1247,23 +1208,17 @@ fn ground(obj: &Obj<'_>) -> Result<PlaceOnGround> {
         set_normal,
         normal,
         offset_by_radius: obj.float("m_flOffsetByRadiusFactor", 0.0)?,
-        preserve_offset: u8::try_from(preserve).ok().and_then(ControlPoint::new),
+        preserve_offset: obj.optional_control_point("m_nPreserveOffsetCP", -1)?,
     })
 }
 
 fn warp(obj: &Obj<'_>) -> Result<Warp> {
-    let scale = obj.int_in(
-        "m_nScaleControlPointNumber",
-        -1,
-        -1,
-        i64::from(MAX_CONTROL_POINT),
-    )?;
     let radius = obj.int_clamped("m_nRadiusComponent", -1, -1, 2)?;
     Ok(Warp {
         min: VectorInput::read(obj, "m_vecWarpMin", [1.0; 3])?,
         max: VectorInput::read(obj, "m_vecWarpMax", [1.0; 3])?,
         control_point: obj.control_point("m_nControlPointNumber", 0)?,
-        scale_control_point: u8::try_from(scale).ok().and_then(ControlPoint::new),
+        scale_control_point: obj.optional_control_point("m_nScaleControlPointNumber", -1)?,
         radius_component: u8::try_from(radius).ok(),
         time: obj.float("m_flWarpTime", 0.0)?,
         start_time: obj.float("m_flWarpStartTime", 0.0)?,
@@ -1329,7 +1284,7 @@ fn distance_to_cp(obj: &Obj<'_>) -> Result<DistanceToCp> {
             FloatInput::read(obj, "m_flOutputMax", 1.0)?,
         ],
         control_point: obj.control_point("m_nStartCP", 0)?,
-        set_method: SetMethod::from_index(obj.choice("m_nSetMethod", &SetMethod::NAMES, 0)?),
+        set_method: SetMethod::read(obj)?,
         active_range: obj.bool("m_bActiveRange", false)?,
         distance_scale: obj.vec3("m_vecDistanceScale", [1.0; 3])?,
         bias: obj.float("m_flRemapBias", 0.5)?,
@@ -1337,13 +1292,9 @@ fn distance_to_cp(obj: &Obj<'_>) -> Result<DistanceToCp> {
 }
 
 fn hitbox(obj: &Obj<'_>) -> Result<Hitbox> {
-    let set = obj.str("m_HitboxSetName")?.unwrap_or("default");
-    if set.len() > MAX_NAME {
-        return Err(malformed(WHAT, "a hitbox set's name is too long"));
-    }
     Ok(Hitbox {
         control_point: obj.control_point("m_nControlPointNumber", 0)?,
-        set: set.to_owned(),
+        set: set_name(obj)?,
         desired: obj.int_in("m_nDesiredHitbox", -1, -1, 1 << 16)? as i32,
         scale: VectorInput::read(obj, "m_vecHitBoxScale", [1.0; 3])?,
         direction_bias: obj.vec3("m_vecDirectionBias", [0.0; 3])?,
@@ -1441,15 +1392,12 @@ fn count_to_scalar(obj: &Obj<'_>) -> Result<Initializer> {
     Ok(Initializer::RemapParticleCountToScalar {
         field: obj.field("m_nFieldOutput", Field::RADIUS)?,
         input: [obj.int("m_nInputMin", 0)?, obj.int("m_nInputMax", 10)?],
-        output: [
-            obj.float("m_flOutputMin", 0.0)?,
-            obj.float("m_flOutputMax", 1.0)?,
-        ],
+        output: obj.float_pair("m_flOutputMin", 0.0, "m_flOutputMax", 1.0)?,
         active_range: obj.bool("m_bActiveRange", false)?,
         invert: obj.bool("m_bInvert", false)?,
         wrap: obj.bool("m_bWrap", false)?,
         bias: obj.float("m_flRemapBias", 0.5)?,
-        set_method: SetMethod::from_index(obj.choice("m_nSetMethod", &SetMethod::NAMES, 0)?),
+        set_method: SetMethod::read(obj)?,
     })
 }
 

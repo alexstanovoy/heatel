@@ -47,6 +47,10 @@ impl<'a> Obj<'a> {
         self.get(key).map_or(Ok(default), |v| number(key, v))
     }
 
+    pub(super) fn float_pair(&self, k0: &str, d0: f32, k1: &str, d1: f32) -> Result<[f32; 2]> {
+        Ok([self.float(k0, d0)?, self.float(k1, d1)?])
+    }
+
     pub(super) fn int(&self, key: &str, default: i64) -> Result<i64> {
         match self.get(key) {
             None => Ok(default),
@@ -104,6 +108,17 @@ impl<'a> Obj<'a> {
             .transpose()
     }
 
+    /// A non-empty string bounded to [`MAX_NAME`] bytes.
+    pub(super) fn bounded_str(&self, key: &str, what: &str) -> Result<Option<&'a str>> {
+        let Some(text) = self.str(key)?.filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        if text.len() > MAX_NAME {
+            return Err(malformed(WHAT, format!("{what} is too long")));
+        }
+        Ok(Some(text))
+    }
+
     /// An enumeration, by its name or its number; `names[i]` is the name of `i`.
     pub(super) fn choice(&self, key: &str, names: &[&str], default: usize) -> Result<usize> {
         match self.get(key) {
@@ -118,6 +133,28 @@ impl<'a> Obj<'a> {
                 .filter(|i| *i < names.len())
                 .ok_or_else(|| malformed(WHAT, format!("{key} is not one of {names:?}"))),
         }
+    }
+
+    /// An enumeration paired directly with its string names, by name or index.
+    pub(super) fn choice_of<T: Copy>(
+        &self,
+        key: &str,
+        table: &[(&str, T)],
+        default: usize,
+    ) -> Result<T> {
+        let index = match self.get(key) {
+            None => default,
+            Some(Value::String(name)) => table
+                .iter()
+                .position(|(n, _)| n == name)
+                .ok_or_else(|| malformed(WHAT, format!("{key} {name:?} is not known")))?,
+            Some(v) => v
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|i| *i < table.len())
+                .ok_or_else(|| malformed(WHAT, format!("{key} is outside 0..{}", table.len())))?,
+        };
+        Ok(table[index].1)
     }
 
     pub(super) fn vec3(&self, key: &str, default: [f32; 3]) -> Result<[f32; 3]> {

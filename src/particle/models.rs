@@ -203,10 +203,7 @@ impl LockToBone {
                 "m_nControlPointNumber",
                 true,
             )?,
-            fade: [
-                obj.float("m_flLifeTimeFadeStart", 0.0)?,
-                obj.float("m_flLifeTimeFadeEnd", 0.0)?,
-            ],
+            fade: obj.float_pair("m_flLifeTimeFadeStart", 0.0, "m_flLifeTimeFadeEnd", 0.0)?,
             jump_threshold: obj.float("m_flJumpThreshold", 100.0)?,
             previous_scale: obj.float("m_flPrevPosScale", 1.0)?,
             set: set_name(obj)?,
@@ -231,17 +228,15 @@ impl Models {
             let weight = entry.float("m_flRelativeProbabilityOfSpawn", 1.0)?;
             models.push((path.to_owned(), weight));
         }
-        let override_material = obj.str("m_hOverrideMaterial")?.filter(|m| !m.is_empty());
-        if override_material.is_some_and(|m| m.len() > MAX_NAME) {
-            return Err(malformed(WHAT, "an override material's path is too long"));
-        }
-        let equipment_slot = obj.str("m_EconSlotName")?.filter(|slot| !slot.is_empty());
-        if equipment_slot.is_some_and(|slot| slot.len() > MAX_NAME) {
-            return Err(malformed(WHAT, "an equipment slot's name is too long"));
-        }
+        let override_material = obj
+            .bounded_str("m_hOverrideMaterial", "an override material's path")?
+            .map(str::to_owned);
+        let equipment_slot = obj
+            .bounded_str("m_EconSlotName", "an equipment slot's name")?
+            .map(str::to_owned);
         Ok(Self {
             models,
-            equipment_slot: equipment_slot.map(str::to_owned),
+            equipment_slot,
             model_input: model_input(obj, format)?,
             original_model: obj.bool("m_bOriginalModel", false)?,
             ignore_normal: obj.bool("m_bIgnoreNormal", false)?,
@@ -256,7 +251,7 @@ impl Models {
             component_scale: VectorInput::read(obj, "m_vecComponentScale", [1.0; 3])?,
             manual_selection: FloatInput::read(obj, "m_flManualModelSelection", -1.0)?,
             skin: skin(obj, format)?,
-            override_material: override_material.map(str::to_owned),
+            override_material,
             animated: obj.bool("m_bAnimated", false)?,
             radius_scale: FloatInput::read(obj, "m_flRadiusScale", 1.0)?,
             roll_scale: FloatInput::read(obj, "m_flRollScale", 1.0)?,
