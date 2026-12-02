@@ -26,8 +26,6 @@ const IDENTIFIER: [u8; 12] = [
     0xAB, b'K', b'T', b'X', b' ', b'2', b'0', 0xBB, b'\r', b'\n', 0x1A, b'\n',
 ];
 const HEADER: usize = 80;
-/// Where each level starts, a multiple of the block size (at most 16 bytes, a power of two).
-const LEVEL_ALIGN: usize = 16;
 
 /// One channel of a data format descriptor sample.
 struct Sample {
@@ -214,10 +212,6 @@ fn type_size(format: PixelFormat) -> u32 {
     }
 }
 
-fn align(n: usize, to: usize) -> usize {
-    n.div_ceil(to) * to
-}
-
 /// The KTX2 file of a `width` x `height` texture whose mip levels `mips` (largest first,
 /// `max(1, size >> i)` texels square, each exactly [`PixelFormat::level_size`] bytes) are given.
 pub(super) fn write(
@@ -229,8 +223,17 @@ pub(super) fn write(
 ) -> Vec<u8> {
     let srgb = encoding == Encoding::Srgb && has_srgb(format);
     let layout = layout(format, srgb);
-    let dfd = descriptor(format.block(), &layout, srgb, 1); // BT.709
-    write_levels(width, height, layout.vk, type_size(format), &dfd, mips)
+    let block = format.block();
+    let dfd = descriptor(block, &layout, srgb, 1); // BT.709
+    write_levels(
+        width,
+        height,
+        layout.vk,
+        type_size(format),
+        block.2,
+        &dfd,
+        mips,
+    )
 }
 
 pub(super) fn write_uastc(
@@ -248,7 +251,7 @@ pub(super) fn write_uastc(
     };
     // KHR_texture_basisu uses BT.709 for sRGB and unspecified primaries for linear data.
     let dfd = descriptor((4, 4, 16), &layout, srgb, u32::from(srgb));
-    write_levels(width, height, layout.vk, 1, &dfd, mips)
+    write_levels(width, height, layout.vk, 1, 16, &dfd, mips)
 }
 
 fn write_levels(
@@ -256,18 +259,22 @@ fn write_levels(
     height: u32,
     vk_format: u32,
     type_size: u32,
+    block_bytes: usize,
     dfd: &[u8],
     mips: &[Vec<u8>],
 ) -> Vec<u8> {
     let levels = mips.len();
     let index = HEADER + 24 * levels;
     let dfd_at = index;
-    // The smallest level goes first in the file, as the specification recommends.
+    // The smallest level goes first. Each level starts on lcm(block bytes, 4),
+    // which is the larger value for the power-of-two block sizes used here.
+    let alignment = block_bytes.max(4);
     let mut offsets = vec![0; levels];
-    let mut at = align(dfd_at + dfd.len(), LEVEL_ALIGN);
+    let mut at = dfd_at + dfd.len();
     for (offset, mip) in offsets.iter_mut().zip(mips).rev() {
+        at = at.next_multiple_of(alignment);
         *offset = at;
-        at = align(at + mip.len(), LEVEL_ALIGN);
+        at += mip.len();
     }
     let mut out = Vec::with_capacity(at);
     out.extend_from_slice(&IDENTIFIER);
@@ -298,7 +305,6 @@ fn write_levels(
         out.resize(*offset, 0);
         out.extend_from_slice(mip);
     }
-    out.resize(at, 0);
     out
 }
 
@@ -390,4 +396,28 @@ fn format_of(vk: u32) -> Option<(PixelFormat, bool)> {
         43 => (P::Rgba8, true),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Encoding, PixelFormat, write};
+
+    #[test]
+    fn bc1_mips_use_eight_byte_alignment_and_end_at_the_largest_mip() {
+        let mips = [vec![1; 16], vec![2; 8], vec![3; 8], vec![4; 8]];
+        let bytes = write(8, 4, PixelFormat::Bc1, Encoding::Srgb, &mips);
+        let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let long = |at| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        let mut end = word(48) + word(52);
+        for (level, pixels) in mips.iter().enumerate().rev() {
+            let entry = 80 + level * 24;
+            let offset = end.next_multiple_of(8);
+            assert_eq!(long(entry), offset);
+            assert_eq!(long(entry + 8), pixels.len());
+            assert_eq!(&bytes[end..offset], vec![0; offset - end]);
+            end = offset + pixels.len();
+            assert_eq!(&bytes[offset..end], pixels);
+        }
+        assert_eq!(bytes.len(), end);
+    }
 }
