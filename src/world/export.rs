@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use super::crop::{Band, Cut, crop};
-use super::scene::{Builder, MAX_SCENE_BYTES, MAX_WORLD_READ_BYTES};
+use super::scene::{Builder, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
@@ -81,7 +81,7 @@ pub fn export_world(
             return Ok(Rc::clone(model));
         }
         let model_path = &scene.models[index];
-        let mut model_budget = Budget::with_limit("world", MAX_SCENE_BYTES);
+        let mut model_budget = Budget::with_limit("world", MAX_WORLD_MODEL_BYTES);
         let decoded =
             Model::read_from_in(src, packages, &format!("{model_path}_c"), &mut model_budget);
         let spent = model_budget.spent();

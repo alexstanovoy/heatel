@@ -34,8 +34,10 @@ pub const MAX_ENTITY_LUMPS: usize = 64;
 const MAX_VISITED_LUMPS: usize = MAX_ENTITY_LUMPS * 4;
 /// Longest entity lump path accepted by [`active_entity_lumps`].
 const MAX_LUMP_PATH: usize = 256;
-/// Most bytes the scene's retained state (or any single file read) may take.
-pub(super) const MAX_SCENE_BYTES: usize = 768 << 20;
+/// Most bytes the scene's retained state may take.
+pub(super) const MAX_SCENE_BYTES: usize = 512 << 20;
+/// Most transient bytes decoding a single referenced world model may take.
+pub(super) const MAX_WORLD_MODEL_BYTES: usize = 768 << 20;
 /// Most cumulative bytes read and decoded across an entire world export.
 pub(super) const MAX_WORLD_READ_BYTES: u64 = 16 << 30;
 
@@ -596,7 +598,7 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
             return Ok(known);
         }
         self.budget.bytes(path.len())?;
-        let mut model_budget = Budget::with_limit("world", MAX_SCENE_BYTES);
+        let mut model_budget = Budget::with_limit("world", MAX_WORLD_MODEL_BYTES);
         let decoded =
             Model::read_from_in(self.src, self.packages, &compiled(path), &mut model_budget)
                 .and_then(|model| info(&model));

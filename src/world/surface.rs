@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use super::environment::path_in;
 use super::geometry::{WorldGeometry, WorldPropPlacement};
-use super::scene::{MAX_SCENE_BYTES, MAX_WORLD_READ_BYTES, compiled, data_in, skin_material};
+use super::scene::{
+    MAX_SCENE_BYTES, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES, compiled, data_in, skin_material,
+};
 use super::{GroundLayerLook, WaterLook};
 use crate::error::malformed;
 use crate::material::Material;
@@ -259,7 +261,7 @@ pub(super) fn resolve(
 impl<S: Source + ?Sized> Reader<'_, S> {
     fn model(&mut self, path: &str, geometry: &mut WorldGeometry) -> Result<Option<ModelDraws>> {
         let path = compiled(path);
-        let mut scratch = Budget::with_limit("world model", MAX_SCENE_BYTES);
+        let mut scratch = Budget::with_limit("world model", MAX_WORLD_MODEL_BYTES);
         let parsed = Model::read_from_in(self.src, self.packages, &path, &mut scratch);
         self.charge(scratch.spent())?;
         match parsed {
