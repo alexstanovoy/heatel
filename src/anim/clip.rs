@@ -379,14 +379,10 @@ impl ClipSelection<'_> {
                     continue;
                 };
                 let stem = full_name.rsplit('/').next().unwrap_or(full_name);
-                let matched = if self.names.contains(&full_name) {
-                    Some(full_name)
-                } else if self.names.contains(&stem) {
-                    Some(stem)
-                } else {
-                    None
-                };
-                let Some(clip_name) = matched else {
+                let Some(clip_name) = [full_name, stem]
+                    .into_iter()
+                    .find(|n| self.names.contains(n))
+                else {
                     continue;
                 };
                 if self.clips.iter().any(|c| c.name == clip_name) {
@@ -408,18 +404,19 @@ impl ClipSelection<'_> {
                 if skel_path.is_empty() {
                     continue;
                 }
-                if !skeletons.contains_key(skel_path) {
+                let skel = if let Some(skel) = skeletons.get(skel_path) {
+                    skel
+                } else {
                     let Some(skel_bytes) = read_link(skel_path, load, memory)? else {
                         continue;
                     };
                     let skel_res = Resource::parse_in(&skel_bytes, memory)?;
-                    let skel = NmSkeleton::read(&skel_res, memory)?;
-                    skeletons.insert(skel_path.to_owned(), skel);
-                }
-                if let Some(skel) = skeletons.get(skel_path) {
-                    self.clips
-                        .push(nm_clip.decode_for_skeleton(clip_name, skel, bones, memory)?);
-                }
+                    skeletons
+                        .entry(skel_path.to_owned())
+                        .or_insert(NmSkeleton::read(&skel_res, memory)?)
+                };
+                self.clips
+                    .push(nm_clip.decode_for_skeleton(clip_name, skel, bones, memory)?);
             }
         }
         Ok(())

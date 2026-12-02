@@ -176,10 +176,7 @@ pub struct NmVariation {
 impl NmSkeleton {
     /// Reads a compiled `vnmskel_c` resource within `budget`.
     pub fn read(resource: &Resource, budget: &mut Budget) -> Result<Self> {
-        let data = resource
-            .data_in(budget)
-            .ok_or_else(|| malformed(WHAT, "vnmskel has no DATA"))??;
-        Self::from_data(&data, budget)
+        read_data(resource, "vnmskel", budget, Self::from_data)
     }
 
     /// Reads an `NmSkeleton` from a decoded `DATA` tree within `budget`.
@@ -201,17 +198,16 @@ impl NmSkeleton {
                 ),
             ));
         }
-        if !parent_poses.is_empty() && parent_poses.len() != names.len() {
-            return Err(malformed(
-                WHAT,
-                "m_parentSpaceReferencePose length does not match m_boneIDs",
-            ));
-        }
-        if !model_poses.is_empty() && model_poses.len() != names.len() {
-            return Err(malformed(
-                WHAT,
-                "m_modelSpaceReferencePose length does not match m_boneIDs",
-            ));
+        for (poses, field) in [
+            (parent_poses, "m_parentSpaceReferencePose"),
+            (model_poses, "m_modelSpaceReferencePose"),
+        ] {
+            if !poses.is_empty() && poses.len() != names.len() {
+                return Err(malformed(
+                    WHAT,
+                    format!("{field} length does not match m_boneIDs"),
+                ));
+            }
         }
         budget.slots::<NmBone>(names.len())?;
         let mut bones = Vec::with_capacity(names.len());
@@ -232,14 +228,9 @@ impl NmSkeleton {
                 }
                 p
             };
-            let (parent_translation, parent_scale, parent_rotation) = match parent_poses.get(i) {
-                Some(pose) => read_transform8(pose)?,
-                None => ([0.0; 3], 1.0, [0.0, 0.0, 0.0, 1.0]),
-            };
-            let (model_translation, model_scale, model_rotation) = match model_poses.get(i) {
-                Some(pose) => read_transform8(pose)?,
-                None => ([0.0; 3], 1.0, [0.0, 0.0, 0.0, 1.0]),
-            };
+            let (parent_translation, parent_scale, parent_rotation) =
+                opt_transform8(parent_poses, i)?;
+            let (model_translation, model_scale, model_rotation) = opt_transform8(model_poses, i)?;
             bones.push(NmBone {
                 name,
                 parent,
@@ -251,20 +242,16 @@ impl NmSkeleton {
                 model_rotation,
             });
         }
-        let id = budget.copy(data.str_field("m_ID").unwrap_or_default())?;
-        let low_lod_bones = data.usize_field("m_numBonesToSampleAtLowLOD").unwrap_or(0);
-        let is_prop = data
-            .get("m_bIsPropSkeleton")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let secondary_skeletons =
-            string_list(data.array("m_secondarySkeletons"), MAX_RESOURCES, budget)?;
         Ok(Self {
-            id,
+            id: str_copy(data, "m_ID", budget)?,
             bones,
-            low_lod_bones,
-            is_prop,
-            secondary_skeletons,
+            low_lod_bones: data.usize_field("m_numBonesToSampleAtLowLOD").unwrap_or(0),
+            is_prop: bool_field(data, "m_bIsPropSkeleton", false),
+            secondary_skeletons: string_list(
+                data.array("m_secondarySkeletons"),
+                MAX_RESOURCES,
+                budget,
+            )?,
         })
     }
 }
@@ -272,15 +259,12 @@ impl NmSkeleton {
 impl NmClip {
     /// Reads a compiled `vnmclip_c` resource within `budget`.
     pub fn read(resource: &Resource, budget: &mut Budget) -> Result<Self> {
-        let data = resource
-            .data_in(budget)
-            .ok_or_else(|| malformed(WHAT, "vnmclip has no DATA"))??;
-        Self::from_data(&data, budget)
+        read_data(resource, "vnmclip", budget, Self::from_data)
     }
 
     /// Reads an `NmClip` from a decoded `DATA` tree within `budget`.
     pub fn from_data(data: &Value, budget: &mut Budget) -> Result<Self> {
-        let skeleton = budget.copy(data.str_field("m_skeleton").unwrap_or_default())?;
+        let skeleton = str_copy(data, "m_skeleton", budget)?;
         let num_frames = data
             .usize_field("m_nNumFrames")
             .ok_or_else(|| malformed(WHAT, "vnmclip missing m_nNumFrames"))?;
@@ -294,10 +278,7 @@ impl NmClip {
         if duration < 0.0 {
             return Err(malformed(WHAT, "vnmclip negative duration"));
         }
-        let is_additive = data
-            .get("m_bIsAdditive")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let is_additive = bool_field(data, "m_bIsAdditive", false);
 
         let raw_tracks = data.array("m_trackCompressionSettings");
         if raw_tracks.len() > MAX_BONES {
@@ -311,10 +292,6 @@ impl NmClip {
         let mut next_track_offset = 0;
         let mut frame_words = 0;
         for raw in raw_tracks {
-            let translation_x = NmQuantRange::read(raw.get("m_translationRangeX"), 0.0)?;
-            let translation_y = NmQuantRange::read(raw.get("m_translationRangeY"), 0.0)?;
-            let translation_z = NmQuantRange::read(raw.get("m_translationRangeZ"), 0.0)?;
-            let scale = NmQuantRange::read(raw.get("m_scaleRange"), 1.0)?;
             let track_read_offset = match raw.get("m_nTrackReadOffset") {
                 None => next_track_offset,
                 Some(_) => raw
@@ -322,34 +299,19 @@ impl NmClip {
                     .ok_or_else(|| malformed(WHAT, "invalid track read offset"))?,
             };
             let constant_rotation = match raw.get("m_constantRotation") {
-                Some(v) => {
-                    let q = read_f32_array::<4>(v)?;
-                    unit_rotation(q).unwrap_or([0.0, 0.0, 0.0, 1.0])
-                }
+                Some(v) => unit_rotation(read_f32_array::<4>(v)?).unwrap_or([0.0, 0.0, 0.0, 1.0]),
                 None => [0.0, 0.0, 0.0, 1.0],
             };
-            let rotation_static = raw
-                .get("m_bIsRotationStatic")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let translation_static = raw
-                .get("m_bIsTranslationStatic")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            let scale_static = raw
-                .get("m_bIsScaleStatic")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
             let track = NmTrackCompression {
-                translation_x,
-                translation_y,
-                translation_z,
-                scale,
+                translation_x: NmQuantRange::read(raw.get("m_translationRangeX"), 0.0)?,
+                translation_y: NmQuantRange::read(raw.get("m_translationRangeY"), 0.0)?,
+                translation_z: NmQuantRange::read(raw.get("m_translationRangeZ"), 0.0)?,
+                scale: NmQuantRange::read(raw.get("m_scaleRange"), 1.0)?,
                 track_read_offset,
                 constant_rotation,
-                rotation_static,
-                translation_static,
-                scale_static,
+                rotation_static: bool_field(raw, "m_bIsRotationStatic", true),
+                translation_static: bool_field(raw, "m_bIsTranslationStatic", true),
+                scale_static: bool_field(raw, "m_bIsScaleStatic", true),
             };
             let words = track.dynamic_words();
             if words > 0 {
@@ -366,14 +328,14 @@ impl NmClip {
             return Err(malformed(WHAT, "vnmclip too many pose offsets"));
         }
         budget.slots::<usize>(raw_offsets.len())?;
-        let mut pose_offsets = Vec::with_capacity(raw_offsets.len());
-        for value in raw_offsets {
-            let offset = value
-                .as_u64()
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| malformed(WHAT, "invalid compressed pose offset"))?;
-            pose_offsets.push(offset);
-        }
+        let pose_offsets: Vec<usize> = raw_offsets
+            .iter()
+            .map(|value| {
+                value
+                    .as_usize()
+                    .ok_or_else(|| malformed(WHAT, "invalid compressed pose offset"))
+            })
+            .collect::<Result<_>>()?;
 
         let pose_data = decode_pose_words(data.get("m_compressedPoseData"), budget)?;
         let secondary_animations =
@@ -584,26 +546,11 @@ impl NmClip {
 impl NmGraph {
     /// Reads a compiled `vnmgraph_c` resource within `budget`.
     pub fn read(resource: &Resource, budget: &mut Budget) -> Result<Self> {
-        let data = resource
-            .data_in(budget)
-            .ok_or_else(|| malformed(WHAT, "vnmgraph has no DATA"))??;
-        Self::from_data(&data, budget)
+        read_data(resource, "vnmgraph", budget, Self::from_data)
     }
 
     /// Reads an `NmGraph` from a decoded `DATA` tree within `budget`.
     pub fn from_data(data: &Value, budget: &mut Budget) -> Result<Self> {
-        let variation_id = budget.copy(data.str_field("m_variationID").unwrap_or_default())?;
-        let skeleton = budget.copy(data.str_field("m_skeleton").unwrap_or_default())?;
-        let root_node_idx = data
-            .get("m_nRootNodeIdx")
-            .and_then(Value::as_i64)
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(-1);
-        let control_parameters =
-            string_list(data.array("m_controlParameterIDs"), MAX_NODES, budget)?;
-        let virtual_parameters =
-            string_list(data.array("m_virtualParameterIDs"), MAX_NODES, budget)?;
-        let node_paths = string_list(data.array("m_nodePaths"), MAX_NODES, budget)?;
         let raw_nodes = data.array("m_nodes");
         if raw_nodes.len() > MAX_NODES {
             return Err(malformed(
@@ -612,26 +559,36 @@ impl NmGraph {
             ));
         }
         budget.slots::<String>(raw_nodes.len())?;
-        let mut node_classes = Vec::with_capacity(raw_nodes.len());
-        for node in raw_nodes {
-            node_classes.push(budget.copy(node.str_field("_class").unwrap_or_default())?);
-        }
-        let resources = string_list(data.array("m_resources"), MAX_RESOURCES, budget)?;
-        let secondary_skeletons = string_list(
-            data.array("m_supportedSecondarySkeletons"),
-            MAX_RESOURCES,
-            budget,
-        )?;
+        let node_classes = raw_nodes
+            .iter()
+            .map(|node| str_copy(node, "_class", budget))
+            .collect::<Result<_>>()?;
         Ok(Self {
-            variation_id,
-            skeleton,
-            root_node_idx,
-            control_parameters,
-            virtual_parameters,
-            node_paths,
+            variation_id: str_copy(data, "m_variationID", budget)?,
+            skeleton: str_copy(data, "m_skeleton", budget)?,
+            root_node_idx: data
+                .get("m_nRootNodeIdx")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(-1),
+            control_parameters: string_list(
+                data.array("m_controlParameterIDs"),
+                MAX_NODES,
+                budget,
+            )?,
+            virtual_parameters: string_list(
+                data.array("m_virtualParameterIDs"),
+                MAX_NODES,
+                budget,
+            )?,
+            node_paths: string_list(data.array("m_nodePaths"), MAX_NODES, budget)?,
             node_classes,
-            resources,
-            secondary_skeletons,
+            resources: string_list(data.array("m_resources"), MAX_RESOURCES, budget)?,
+            secondary_skeletons: string_list(
+                data.array("m_supportedSecondarySkeletons"),
+                MAX_RESOURCES,
+                budget,
+            )?,
         })
     }
 }
@@ -639,19 +596,12 @@ impl NmGraph {
 impl NmVariation {
     /// Reads a compiled `vnmvar_c` resource within `budget`.
     pub fn read(resource: &Resource, budget: &mut Budget) -> Result<Self> {
-        let data = resource
-            .data_in(budget)
-            .ok_or_else(|| malformed(WHAT, "vnmvar has no DATA"))??;
-        Self::from_data(&data, budget)
+        read_data(resource, "vnmvar", budget, Self::from_data)
     }
 
     /// Reads an `NmVariation` from a decoded `DATA` tree within `budget`.
     pub fn from_data(data: &Value, budget: &mut Budget) -> Result<Self> {
-        let graph_definition =
-            budget.copy(data.str_field("m_graphDefinition").unwrap_or_default())?;
         let dataset = data.get("m_dataSet").unwrap_or(&Value::Null);
-        let variation_id = budget.copy(dataset.str_field("m_variationID").unwrap_or_default())?;
-        let skeleton = budget.copy(dataset.str_field("m_skeleton").unwrap_or_default())?;
         let entries = dataset.array("m_data");
         if entries.len() > MAX_RESOURCES {
             return Err(malformed(
@@ -669,9 +619,9 @@ impl NmVariation {
             }
         }
         Ok(Self {
-            graph_definition,
-            variation_id,
-            skeleton,
+            graph_definition: str_copy(data, "m_graphDefinition", budget)?,
+            variation_id: str_copy(dataset, "m_variationID", budget)?,
+            skeleton: str_copy(dataset, "m_skeleton", budget)?,
             clip_resources,
         })
     }
@@ -700,6 +650,33 @@ pub(crate) fn decode_quaternion48(u0: u16, u1: u16, u2: u16) -> [f32; 4] {
     unit_rotation(out).unwrap_or([0.0, 0.0, 0.0, 1.0])
 }
 
+fn read_data<T>(
+    resource: &Resource,
+    kind: &str,
+    budget: &mut Budget,
+    parse: fn(&Value, &mut Budget) -> Result<T>,
+) -> Result<T> {
+    let data = resource
+        .data_in(budget)
+        .ok_or_else(|| malformed(WHAT, format!("{kind} has no DATA")))??;
+    parse(&data, budget)
+}
+
+fn str_copy(value: &Value, key: &str, budget: &mut Budget) -> Result<String> {
+    budget.copy(value.str_field(key).unwrap_or_default())
+}
+
+fn bool_field(value: &Value, key: &str, default: bool) -> bool {
+    value.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn reserve_pose_words(words: usize, budget: &mut Budget) -> Result<()> {
+    if words > MAX_POSE_U16S {
+        return Err(malformed(WHAT, "m_compressedPoseData exceeds limit"));
+    }
+    budget.slots::<u16>(words)
+}
+
 fn decode_pose_words(value: Option<&Value>, budget: &mut Budget) -> Result<Vec<u16>> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -708,11 +685,7 @@ fn decode_pose_words(value: Option<&Value>, budget: &mut Budget) -> Result<Vec<u
         if !bytes.len().is_multiple_of(2) {
             return Err(malformed(WHAT, "odd byte length in m_compressedPoseData"));
         }
-        let words = bytes.len() / 2;
-        if words > MAX_POSE_U16S {
-            return Err(malformed(WHAT, "m_compressedPoseData exceeds limit"));
-        }
-        budget.slots::<u16>(words)?;
+        reserve_pose_words(bytes.len() / 2, budget)?;
         return Ok(bytes
             .as_chunks::<2>()
             .0
@@ -730,68 +703,53 @@ fn decode_pose_words(value: Option<&Value>, budget: &mut Budget) -> Result<Vec<u
             .iter()
             .all(|v| v.as_u64().is_some_and(|n| n <= u64::from(u8::MAX)));
     if fits_bytes {
-        let words = items.len() / 2;
-        if words > MAX_POSE_U16S {
-            return Err(malformed(WHAT, "m_compressedPoseData exceeds limit"));
-        }
-        budget.slots::<u16>(words)?;
-        let mut out = Vec::with_capacity(words);
-        for pair in items.as_chunks::<2>().0 {
-            let lo = pair[0].as_u64().unwrap_or(0) as u8;
-            let hi = pair[1].as_u64().unwrap_or(0) as u8;
-            out.push(u16::from_le_bytes([lo, hi]));
-        }
-        return Ok(out);
+        reserve_pose_words(items.len() / 2, budget)?;
+        return Ok(items
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                u16::from_le_bytes([
+                    pair[0].as_u64().unwrap_or(0) as u8,
+                    pair[1].as_u64().unwrap_or(0) as u8,
+                ])
+            })
+            .collect());
     }
-    if items.len() > MAX_POSE_U16S {
-        return Err(malformed(WHAT, "m_compressedPoseData exceeds limit"));
-    }
-    budget.slots::<u16>(items.len())?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let word = item
-            .as_u64()
-            .and_then(|v| u16::try_from(v).ok())
-            .ok_or_else(|| malformed(WHAT, "invalid word in m_compressedPoseData"))?;
-        out.push(word);
-    }
-    Ok(out)
+    reserve_pose_words(items.len(), budget)?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .ok_or_else(|| malformed(WHAT, "invalid word in m_compressedPoseData"))
+        })
+        .collect()
 }
 
-fn read_transform8(value: &Value) -> Result<([f32; 3], f32, [f32; 4])> {
+fn opt_transform8(poses: &[Value], i: usize) -> Result<([f32; 3], f32, [f32; 4])> {
+    let Some(value) = poses.get(i) else {
+        return Ok(([0.0; 3], 1.0, [0.0, 0.0, 0.0, 1.0]));
+    };
     let f = read_f32_array::<8>(value)?;
     let rot = unit_rotation([f[4], f[5], f[6], f[7]]).unwrap_or([0.0, 0.0, 0.0, 1.0]);
     Ok(([f[0], f[1], f[2]], f[3], rot))
 }
 
 fn read_f32_array<const N: usize>(value: &Value) -> Result<[f32; N]> {
-    let slice = value.slice();
-    if slice.len() != N {
-        return Err(malformed(
+    value.f32_array().ok_or_else(|| {
+        malformed(
             WHAT,
-            format!("expected {N}-element vector, got {}", slice.len()),
-        ));
-    }
-    let mut out = [0.0f32; N];
-    for (slot, item) in out.iter_mut().zip(slice) {
-        let v = item
-            .as_f64()
-            .map(|n| n as f32)
-            .filter(|n| n.is_finite())
-            .ok_or_else(|| malformed(WHAT, "non-finite float in AnimGraph2 vector"))?;
-        *slot = finite(v);
-    }
-    Ok(out)
+            format!("expected {N}-element finite AnimGraph2 vector"),
+        )
+    })
 }
 
 fn opt_f32(value: Option<&Value>, default: f32) -> Result<f32> {
     match value {
         None => Ok(default),
         Some(v) => v
-            .as_f64()
-            .map(|n| n as f32)
-            .filter(|n| n.is_finite())
-            .map(finite)
+            .finite_f32()
             .ok_or_else(|| malformed(WHAT, "non-finite AnimGraph2 float")),
     }
 }
@@ -804,11 +762,10 @@ fn string_list(items: &[Value], max: usize, budget: &mut Budget) -> Result<Vec<S
         ));
     }
     budget.slots::<String>(items.len())?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(budget.copy(item.as_str().unwrap_or_default())?);
-    }
-    Ok(out)
+    items
+        .iter()
+        .map(|item| budget.copy(item.as_str().unwrap_or_default()))
+        .collect()
 }
 
 fn constant_track(
