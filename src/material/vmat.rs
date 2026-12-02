@@ -9,6 +9,10 @@ use crate::kv3::Value;
 const MAX_PARAMS: usize = 1024;
 /// Most bytes of names and texts a material may have; Dota's have a few kilobytes.
 const MAX_TEXT: usize = 256 << 10;
+const DYNAMIC_TABLES: [(&str, &str); 2] = [
+    ("m_dynamicParams", "DynamicParams"),
+    ("m_dynamicTextureParams", "DynamicTextureParams"),
+];
 
 /// A material's shader and parameters, each list in file order with a name's last value at its
 /// first place (as a dictionary filled in file order holds them).
@@ -27,8 +31,7 @@ pub struct Material {
     pub vectors: Vec<(String, [f32; 4])>,
     /// Texture parameters and their textures (`materials/.../x.vtex`, without `_c`).
     pub textures: Vec<(String, String)>,
-    /// The material's parameters as `extras.vmat`: Name, ShaderName, Int/Float/Vector/
-    /// TextureParams.
+    /// The material's parameters as `extras.vmat`, including authored dynamic expressions.
     pub extras: Json,
 }
 
@@ -51,24 +54,26 @@ impl Material {
     pub fn from_vmat(path: &str, data: &Value) -> Result<Self> {
         let file = path.rsplit('/').next().unwrap_or(path);
         let mut text = path.len();
-        for (list, value) in LISTS {
-            let params = params(data, list, value);
-            if params.len() > MAX_PARAMS {
-                return Err(malformed(
-                    "material",
-                    format!("{path}: {} {list}", params.len()),
-                ));
+        for (list, value) in LISTS
+            .into_iter()
+            .chain(DYNAMIC_TABLES.map(|(list, _)| (list, "m_value")))
+        {
+            let count = data.array(list).len();
+            if count > MAX_PARAMS {
+                return Err(malformed("material", format!("{path}: {count} {list}")));
             }
-            text += params
-                .iter()
-                .map(|(k, v)| {
-                    let items = v.as_array().map_or(0, <[Value]>::len);
-                    k.len() + v.as_str().map_or(0, str::len) + 8 * items
-                })
-                .sum::<usize>();
+            for (key, value) in param_entries(data, list, value) {
+                let items = value.as_array().map_or(0, <[Value]>::len);
+                let bytes = value.as_blob().map_or(0, <[u8]>::len);
+                text = text
+                    .saturating_add(key.len())
+                    .saturating_add(value.as_str().map_or(0, str::len))
+                    .saturating_add(8usize.saturating_mul(items))
+                    .saturating_add(4usize.saturating_mul(bytes));
+            }
         }
         let shader = data.str_field("m_shaderName");
-        text += shader.map_or(0, str::len);
+        text = text.saturating_add(shader.map_or(0, str::len));
         if text > MAX_TEXT {
             return Err(malformed(
                 "material",
@@ -105,9 +110,16 @@ impl Material {
             .chain(self.vectors.iter().map(|(k, _)| k.len()))
             .chain(self.textures.iter().map(|(k, v)| k.len() + v.len()))
             .sum();
+        let dynamic: usize = DYNAMIC_TABLES
+            .iter()
+            .filter_map(|(_, name)| self.extras[*name].as_object())
+            .flat_map(|rows| rows.iter())
+            .map(|(name, value)| 6 * name.len() + 4 * value.as_array().map_or(0, Vec::len) + 8)
+            .sum();
         2 * (self.path.len() + self.shader.len() + names)
             + 64 * (params + self.textures.len())
             + 1024
+            + dynamic
     }
 
     /// The integer parameter `key`, 0 when unset.
@@ -181,7 +193,7 @@ fn extras(path: &str, data: &Value) -> Json {
         }
         Json::Object(map)
     };
-    json!({
+    let mut extras = json!({
         "Name": path,
         "ShaderName": data.str_field("m_shaderName").unwrap_or_default(),
         "IntParams": list("m_intParams", "m_nValue", |v| json!(v.as_i64())),
@@ -190,5 +202,14 @@ fn extras(path: &str, data: &Value) -> Json {
             json!(v.slice().iter().map(Value::as_f64).collect::<Vec<_>>())
         }),
         "TextureParams": list("m_textureParams", "m_pValue", |v| json!(v.as_str())),
-    })
+    });
+    for (source, target) in DYNAMIC_TABLES {
+        let expressions: Map<String, Json> = param_entries(data, source, "m_value")
+            .filter_map(|(key, value)| Some((key.to_owned(), json!(value.as_blob()?))))
+            .collect();
+        if !expressions.is_empty() {
+            extras[target] = Json::Object(expressions);
+        }
+    }
+    extras
 }

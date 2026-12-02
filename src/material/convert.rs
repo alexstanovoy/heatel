@@ -71,27 +71,34 @@ pub(crate) fn convert_world(
     images: &mut Images,
     texture_uri: &dyn Fn(&str) -> String,
 ) -> Result<GltfMaterial> {
+    let translucent = material.int("F_TRANSLUCENT") > 0 || material.shader.ends_with("_glass.vfx");
     let mut color = tint;
     if let Some(amount) = material.float("g_flModelTintAmount") {
         color = color.map(|component| 1.0 + (component - 1.0) * amount);
     }
-    if let Some([red, green, blue, _]) = material.vector("g_vColorTint") {
+    if let Some([red, green, blue, alpha]) = material.vector("g_vColorTint") {
         let tint = srgb_to_linear([red, green, blue]);
         for (component, tint) in color.iter_mut().zip(tint) {
             *component *= tint;
         }
-        color[3] = 1.0;
+        color[3] = if translucent { color[3] * alpha } else { 1.0 };
     }
-    convert_with_color(material, clamp_color(color), images, texture_uri)
+    convert_with_color(
+        material,
+        clamp_color(color),
+        translucent,
+        images,
+        texture_uri,
+    )
 }
 
 fn convert_with_color(
     material: &Material,
     base_color: [f32; 4],
+    translucent: bool,
     images: &mut Images,
     texture_uri: &dyn Fn(&str) -> String,
 ) -> Result<GltfMaterial> {
-    let translucent = material.int("F_TRANSLUCENT") > 0 || material.shader.ends_with("_glass.vfx");
     let alpha_test = material.int("F_ALPHA_TEST") > 0;
     let remaps: Vec<(&str, Vec<Remap>)> = material
         .textures
