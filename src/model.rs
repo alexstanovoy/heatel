@@ -3,6 +3,7 @@
 mod rig;
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) use rig::bone_indices;
@@ -724,15 +725,16 @@ fn build_mesh(
     let skeleton = data.get("m_skeleton").unwrap_or(&Value::Null);
     let weight_count = skeleton.usize_field("m_nBoneWeightCount").unwrap_or(0);
     let active_joints = joints.filter(|_| weight_count > 0);
-    let calls: Vec<&Value> = data
+    let calls = data
         .array("m_sceneObjects")
         .iter()
-        .flat_map(|object| object.array("m_drawCalls").iter())
-        .collect();
-    let call_bindings: Vec<Vec<(usize, usize)>> = calls
-        .iter()
-        .map(|call| bound_vertex_buffers(call))
-        .collect();
+        .flat_map(|object| object.array("m_drawCalls"));
+    let call_count = calls.clone().count();
+    budget.slots::<(Vec<(usize, usize)>, usize)>(call_count)?;
+    let mut call_bindings = Vec::with_capacity(call_count);
+    for call in calls.clone() {
+        call_bindings.push(bound_vertex_buffers(call, budget)?);
+    }
     let simple = call_bindings
         .iter()
         .all(|bindings| matches!(bindings.as_slice(), &[(_, 0)]))
@@ -742,7 +744,7 @@ fn build_mesh(
 
     let (mut vertices, vertex_counts, call_vertices): (Vec<Vertices>, Vec<usize>, Vec<usize>) =
         if simple {
-            budget.slots::<Vertices>(vertex_buffers.len())?;
+            budget.slots::<(Vertices, usize)>(vertex_buffers.len())?;
             let vertices = vertex_buffers
                 .iter()
                 .map(|b| convert(b, active_joints, weight_count, budget))
@@ -750,43 +752,36 @@ fn build_mesh(
             let counts = vertex_buffers.iter().map(|b| b.count).collect();
             let indices = call_bindings.iter().map(|b| b[0].0).collect();
             (vertices, counts, indices)
-        } else if calls.is_empty() {
-            let positioned: Vec<&Buffer> = vertex_buffers
+        } else if call_count == 0 {
+            let positioned = vertex_buffers
                 .iter()
-                .filter(|b| b.count == 0 || b.field("POSITION", 0).is_some())
-                .collect();
-            budget.slots::<Vertices>(positioned.len())?;
-            let counts = positioned.iter().map(|b| b.count).collect();
+                .filter(|b| b.count == 0 || b.field("POSITION", 0).is_some());
+            budget.slots::<(Vertices, usize)>(positioned.clone().count())?;
+            let counts = positioned.clone().map(|b| b.count).collect();
             let vertices = positioned
-                .into_iter()
                 .map(|b| convert(b, active_joints, weight_count, budget))
                 .collect::<Result<Vec<_>>>()?;
             (vertices, counts, Vec::new())
         } else {
-            let mut unique: Vec<&[(usize, usize)]> = Vec::new();
+            let mut slots = HashMap::<&[(usize, usize)], usize>::new();
+            let mut vertices = Vec::new();
+            let mut counts = Vec::new();
             let mut mapped = Vec::with_capacity(call_bindings.len());
             for bindings in &call_bindings {
-                let slot = match unique
-                    .iter()
-                    .position(|existing| *existing == bindings.as_slice())
-                {
-                    Some(index) => index,
-                    None => {
-                        let index = unique.len();
-                        unique.push(bindings.as_slice());
-                        index
-                    }
-                };
-                mapped.push(slot);
-            }
-            budget.slots::<Vertices>(unique.len())?;
-            let mut vertices = Vec::with_capacity(unique.len());
-            let mut counts = Vec::with_capacity(unique.len());
-            for bindings in unique {
+                if let Some(&slot) = slots.get(bindings.as_slice()) {
+                    mapped.push(slot);
+                    continue;
+                }
+                // Insert in draw order so map iteration cannot affect mesh layout.
+                budget.slots::<(&[(usize, usize)], usize)>(2)?;
+                budget.slots::<(Vertices, usize)>(1)?;
+                let slot = vertices.len();
                 let resolved = resolve_bound_buffers(bindings, &vertex_buffers, budget)?;
                 let refs: Vec<&Buffer> = resolved.iter().map(Cow::as_ref).collect();
                 counts.push(refs.first().map_or(0, |b| b.count));
                 vertices.push(convert_streams(&refs, active_joints, weight_count, budget)?);
+                slots.insert(bindings.as_slice(), slot);
+                mapped.push(slot);
             }
             (vertices, counts, mapped)
         };
@@ -807,8 +802,9 @@ fn build_mesh(
             b.indices()
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut primitives = Vec::with_capacity(calls.len());
-    for (call, vertex_slot) in calls.into_iter().zip(call_vertices) {
+    budget.slots::<Primitive>(call_count)?;
+    let mut primitives = Vec::with_capacity(call_count);
+    for (call, vertex_slot) in calls.zip(call_vertices) {
         primitives.push(draw_call(
             call,
             vertex_slot,
@@ -827,12 +823,13 @@ fn build_mesh(
     })
 }
 
-fn bound_vertex_buffers(call: &Value) -> Vec<(usize, usize)> {
+fn bound_vertex_buffers(call: &Value, budget: &mut Budget) -> Result<Vec<(usize, usize)>> {
     let slot = call.get("m_vertexBuffers");
     if let Some(array) = slot.and_then(Value::as_array)
         && !array.is_empty()
     {
-        return array
+        budget.slots::<(usize, usize)>(array.len())?;
+        return Ok(array
             .iter()
             .map(|entry| {
                 (
@@ -840,13 +837,14 @@ fn bound_vertex_buffers(call: &Value) -> Vec<(usize, usize)> {
                     entry.usize_field("m_nBindOffsetBytes").unwrap_or(0),
                 )
             })
-            .collect();
+            .collect());
     }
+    budget.slots::<(usize, usize)>(1)?;
     let handle = slot.and_then(|s| s.usize_field("m_hBuffer")).unwrap_or(0);
     let offset = slot
         .and_then(|s| s.usize_field("m_nBindOffsetBytes"))
         .unwrap_or(0);
-    vec![(handle, offset)]
+    Ok(vec![(handle, offset)])
 }
 
 fn resolve_bound_buffers<'a>(
@@ -854,6 +852,7 @@ fn resolve_bound_buffers<'a>(
     vertex_buffers: &'a [Buffer],
     budget: &mut Budget,
 ) -> Result<Vec<Cow<'a, Buffer>>> {
+    budget.slots::<(Cow<'a, Buffer>, &Buffer)>(bindings.len())?;
     let mut resolved = Vec::with_capacity(bindings.len());
     for &(handle, bind_offset) in bindings {
         let buffer = vertex_buffers
@@ -880,6 +879,10 @@ fn resolve_bound_buffers<'a>(
             .data
             .get(bind_offset..)
             .ok_or_else(|| malformed("draw call", format!("vertex buffer {handle} offset")))?;
+        budget.slots::<vbib::Field>(buffer.fields.len())?;
+        for field in &buffer.fields {
+            budget.string_of(field.semantic.len())?;
+        }
         resolved.push(Cow::Owned(Buffer {
             count: buffer.count - first,
             stride: buffer.stride,
@@ -1019,7 +1022,6 @@ fn draw_call(
     let bytes = std::mem::size_of_val(range);
     draw_budget.bytes(bytes)?;
     budget.bytes(bytes)?;
-    budget.slots::<Primitive>(1)?;
     let mut indices = Vec::with_capacity(range.len());
     for &i in range {
         let vertex = base
@@ -1330,6 +1332,39 @@ mod attachment_tests {
         assert_eq!(v.uvs[0].len(), 3);
         assert!(v.skin.is_some());
         assert_eq!(mesh.primitives[0].vertices, 0);
+    }
+
+    #[test]
+    fn vertex_bindings_count_toward_model_budget() {
+        let data = crate::kv3::parse_text(
+            br#"<!-- kv3 -->{
+                m_sceneObjects = [{ m_drawCalls = [{
+                    m_vertexBuffers = [{ m_hBuffer = 0 }, { m_hBuffer = 0 }],
+                    m_indexBuffer = { m_hBuffer = 0 },
+                    m_nStartIndex = 0, m_nIndexCount = 0, m_nBaseVertex = 0
+                }] }]
+            }"#,
+        )
+        .unwrap();
+        let empty_buffer = || Buffer {
+            count: 0,
+            stride: 2,
+            fields: Vec::new(),
+            data: Vec::new(),
+        };
+        let error = build_mesh(
+            &data.root,
+            "empty".into(),
+            (vec![empty_buffer()], vec![empty_buffer()]),
+            None,
+            &mut Budget::new(
+                size_of::<Vertices>() + size_of::<Primitive>() + size_of::<Vec<u32>>(),
+            ),
+            &mut Budget::default(),
+        )
+        .err()
+        .expect("vertex binding allocations must fit the model budget");
+        assert!(error.to_string().contains("bytes more than it may"));
     }
 
     #[test]

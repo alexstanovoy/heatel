@@ -113,11 +113,13 @@ pub(crate) fn convert_streams(
         }
     }
     let mut out = Vertices::default();
-    let mut fields: Vec<(usize, &Field)> = buffers
+    let fields = buffers
         .iter()
         .enumerate()
-        .flat_map(|(stream, buffer)| buffer.fields.iter().map(move |field| (stream, field)))
-        .collect();
+        .flat_map(|(stream, buffer)| buffer.fields.iter().map(move |field| (stream, field)));
+    let field_count = fields.clone().count();
+    budget.slots::<(usize, &Field)>(field_count)?;
+    let mut fields: Vec<_> = fields.collect();
     fields.sort_by_key(|&(stream, f)| (f.index, stream, f.offset));
     let mut counters: HashMap<String, u32> = HashMap::new();
     // Read as four floats a vertex, kept as up to four.
