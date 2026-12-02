@@ -318,3 +318,241 @@ fn block_volume_mips_skip_padded_depth_slices() {
     assert_eq!(mip.image(1, 0), Some([3; 8].as_slice()));
     assert_eq!(texture.mip(2).unwrap().data(), &[4; 8]);
 }
+
+#[path = "../../tests/support/wire_builders.rs"]
+mod wire;
+
+#[test]
+fn legacy_formats_shift_flags_and_preserve_mip_order() {
+    use super::PixelFormat::*;
+    for (id, format) in [(0, Rgba8), (5, R8), (13, Bc1), (15, Bc3), (79, Rg16)] {
+        // With width one the first word looks like a modern version. These reflectivity
+        // bits even form valid 2 x 1 RGBA8 dimensions at the modern header offsets.
+        let mut header = [0; 40];
+        header[..8].copy_from_slice(&[1, 0, 8, 0, 1, 0, id, 2]);
+        header[14..16].copy_from_slice(&(0x10u16 << 4).to_le_bytes());
+        header[20..28].copy_from_slice(&[2, 0, 1, 0, 1, 0, 4, 1]);
+        let mut file = wire::resource(&[(b"DATA", header.to_vec())]);
+        let small = vec![3; 6 * format.level_size(1, 4).unwrap()];
+        let large = vec![7; 6 * format.level_size(1, 8).unwrap()];
+        file.extend(&small);
+        file.extend(&large);
+        let texture = VTex::parse(&file).unwrap();
+        assert!(texture.meta().flags.is_cube());
+        assert_eq!(texture.pixel_format(), format);
+        assert_eq!(texture.mip(1).unwrap().data(), small);
+        assert_eq!(texture.mip(0).unwrap().data(), large);
+        assert!(VTex::parse(&file[..file.len() - 1]).is_err());
+    }
+}
+
+#[test]
+fn malformed_legacy_headers_and_oversized_mips_are_rejected() {
+    let mut header = [0; 32];
+    header[..8].copy_from_slice(&[4, 0, 4, 0, 1, 0, 13, 1]);
+    for cut in 0..32 {
+        assert!(TextureMeta::read(&wire::resource(&[(b"DATA", header[..cut].to_vec())])).is_err());
+    }
+    for (at, byte) in [(0, 0), (1, 255), (6, 255), (7, 25)] {
+        let mut bad = header;
+        bad[at] = byte;
+        assert!(TextureMeta::read(&wire::resource(&[(b"DATA", bad.to_vec())])).is_err());
+    }
+    let mut file = wire::resource(&[(b"DATA", header.to_vec())]);
+    file.extend([0; 8]);
+    let res = crate::Resource::parse(&file).unwrap();
+    assert!(VTex::from_resource_in(&res, &mut crate::Budget::new(7)).is_err());
+}
+
+#[test]
+fn hdr_rgb_and_integer_ids_keep_their_ktx_layouts() {
+    for (format, bytes, vk) in [
+        (
+            VTexFormat::Rgb323232f,
+            wire::floats(&[1.5, -2.0, 0.25]),
+            ktx2::Format::R32G32B32_SFLOAT,
+        ),
+        (
+            VTexFormat::R32Uint,
+            93u32.to_le_bytes().to_vec(),
+            ktx2::Format::R32_UINT,
+        ),
+    ] {
+        let file = fixture([1; 3], format, 0, &[&bytes], &[]);
+        let ktx = Texture::parse(&file).unwrap().to_ktx2(Encoding::Linear);
+        let reader = ktx2::Reader::new(&ktx).unwrap();
+        assert_eq!(reader.header().format, Some(vk));
+        assert_eq!(reader.header().type_size, 4);
+        assert_eq!(reader.levels().next().unwrap().data, bytes);
+        let native = VTex::parse(&file).unwrap();
+        let mip = native.mip(0).unwrap();
+        let linear = mip.decode_linear_rgba32f(0, 0, None).unwrap();
+        if format == VTexFormat::R32Uint {
+            assert_eq!(linear, [[93.0, 0.0, 0.0, 1.0]]);
+            assert_eq!(
+                mip.decode_rgba8(0, 0, Default::default()).unwrap(),
+                [93, 0, 0, 255]
+            );
+        } else {
+            assert_eq!(linear, [[1.5, -2.0, 0.25, 1.0]]);
+        }
+        assert!(VTex::parse(&file[..file.len() - 1]).is_err());
+    }
+}
+
+#[test]
+fn hemi_oct_normals_use_the_compiled_channels_and_budget() {
+    let mut tex = wire::Vtex::new(
+        2,
+        1,
+        VTexFormat::Rgba8888.id(),
+        vec![vec![128, 128, 42, 9, 255, 255, 3, 8]],
+    );
+    tex.redi = Some(b"Texture Compiler Version Mip HemiOctIsoRoughness_RG_B".to_vec());
+    let file = tex.bytes();
+    let normal = Texture::parse(&file).unwrap().to_rgba8().unwrap();
+    assert_eq!(normal[..4], [128, 128, 255, 42]);
+    assert_eq!(normal[4..], [255, 128, 128, 3]);
+    let native = VTex::parse(&file).unwrap();
+    let mip = native.mip(0).unwrap();
+    assert_eq!(&mip.data()[..4], &[128, 128, 42, 9]);
+    assert_eq!(mip.decode_rgba8(0, 0, Default::default()).unwrap(), normal);
+    assert!(Texture::parse(&file[..file.len() - 1]).is_err());
+    assert!(Texture::parse_in(&file, &mut crate::Budget::new(8)).is_err());
+
+    tex.redi = Some(b"Texture Compiler Version Mip HemiOctNormal".to_vec());
+    assert_eq!(
+        &Texture::parse(&tex.bytes()).unwrap().to_rgba8().unwrap()[..4],
+        [128, 128, 255, 9]
+    );
+    tex.redi
+        .as_mut()
+        .unwrap()
+        .extend(b"\0Texture Compiler Version Mip AnisoRoughness_RG");
+    assert_eq!(
+        &Texture::parse(&tex.bytes()).unwrap().to_rgba8().unwrap()[..4],
+        [128, 128, 42, 9]
+    );
+}
+
+#[test]
+fn legacy_edit_info_applies_only_the_texture_compilers_special_dependencies() {
+    let normal = b"Texture Compiler Version Mip HemiOctIsoRoughness_RG_B";
+    let mut redi = vec![0; 80];
+    redi[24..32].copy_from_slice(&[56, 0, 0, 0, 1, 0, 0, 0]);
+    redi.extend(wire::words(&[16, 13 + normal.len() as u32, 0, 0]));
+    redi.extend(normal);
+    redi.extend(b"\0CompileTexture\0");
+    // Unreferenced bytes in REDI are not authored processors.
+    redi.extend(b"Texture Compiler Version Mip AnisoRoughness_RG\0");
+    let raw = [128, 128, 16, 1];
+    let base = wire::vtex_bytes(1, 1, 4, &[], &raw);
+    let base = crate::Resource::parse(&base).unwrap();
+    let decode = |edit: &[u8]| {
+        let mut file = wire::resource(&[
+            (b"DATA", base.block(b"DATA").unwrap().to_vec()),
+            (b"REDI", edit.to_vec()),
+        ]);
+        file.extend(raw);
+        Texture::parse(&file)?.to_rgba8()
+    };
+    assert_eq!(decode(&redi).unwrap(), [128, 128, 255, 16]);
+    redi[96 + normal.len() + 1] = b'X';
+    assert_eq!(decode(&redi).unwrap(), raw);
+    for (at, word) in [(24, u32::MAX), (28, u32::MAX), (80, 0x8000_0000)] {
+        let mut bad = redi.clone();
+        bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        assert!(decode(&bad).is_err());
+    }
+}
+
+#[test]
+fn sheet_names_and_float_parameters_are_bounded_relative_strings() {
+    let mut bytes = wire::words(&[8, 1, 7, 0x01010101, 0, 0, 0, 20, 8, 1, 13, 2.5f32.to_bits()]);
+    bytes.extend(b"flap\0scale\0");
+    let read = |data: &[u8]| super::sheet::read(data, &mut crate::Budget::default());
+    let sheet = read(&bytes).unwrap().unwrap();
+    let seq = &sheet.sequences[0];
+    assert_eq!(seq.name, "flap");
+    assert_eq!(seq.float_parameters, [("scale".to_string(), 2.5)]);
+    assert!(seq.alpha_crop && seq.no_alpha && seq.no_color && seq.clamp);
+    assert!(read(&bytes[..bytes.len() - 1]).is_err());
+    for (at, word) in [
+        (28, u32::MAX / 2),
+        (32, 0x8000_0000),
+        (36, u32::MAX),
+        (40, 0x8000_0000),
+        (44, f32::NAN.to_bits()),
+    ] {
+        let mut bad = bytes.clone();
+        bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        assert!(read(&bad).is_err());
+    }
+    let mut unterminated = bytes[..48].to_vec();
+    unterminated.extend([b'a'; 4097]);
+    unterminated.push(0);
+    assert!(read(&unterminated).is_err());
+    assert!(
+        super::sheet::read(
+            &bytes,
+            &mut crate::Budget::new(size_of::<super::VTexSequence>())
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn fallback_bitmap_and_out_of_line_radiance_require_valid_spans_and_budget() {
+    let raw = [0xA5; 15];
+    let mut sh = wire::words(&[8, 2]);
+    sh.extend(wire::floats(&[-1.0, 4.5]));
+    let mut file = wire::vtex_bytes(1, 1, 4, &[(1, raw.to_vec()), (5, sh)], &[0; 4]);
+    // The second extra's declared size ends before its two coefficients.
+    let second_row = 28 + 40 + 12;
+    file[second_row + 8..second_row + 12].copy_from_slice(&8u32.to_le_bytes());
+    let res = crate::Resource::parse(&file).unwrap();
+    let mut budget = crate::Budget::new(23);
+    let meta = TextureMeta::from_resource_in(&res, &mut budget).unwrap();
+    assert_eq!(meta.fallback_bits.as_deref(), Some(raw.as_slice()));
+    assert_eq!(
+        meta.radiance_coefficients.as_deref(),
+        Some([-1.0, 4.5].as_slice())
+    );
+    assert_eq!(budget.left(), 0);
+    assert!(TextureMeta::from_resource_in(&res, &mut crate::Budget::new(22)).is_err());
+    let sh_start = second_row + 12 + raw.len();
+    for (at, value) in [
+        (0, 4),
+        (0, u32::MAX),
+        (4, 3),
+        (4, u32::MAX),
+        (8, f32::INFINITY.to_bits()),
+    ] {
+        let mut bad = file.clone();
+        bad[sh_start + at..sh_start + at + 4].copy_from_slice(&value.to_le_bytes());
+        assert!(TextureMeta::read(&bad).is_err());
+    }
+    let large = wire::vtex_bytes(1, 1, 4, &[(1, vec![0; (1 << 20) + 1])], &[0; 4]);
+    assert!(TextureMeta::read(&large).is_err());
+}
+
+#[test]
+fn aliased_sheet_tables_share_the_image_and_parameter_limits() {
+    let mut images = wire::words(&[
+        8, 1, 0, 0, 24, 2, 0, 0, 0, 0, // sequence, two frames starting at 40
+        0, 20, 32769, 0, 8, 32769, // both reference the image table at 64
+    ]);
+    images.resize(images.len() + 32769 * 32, 0);
+    let err = super::sheet::read(&images, &mut crate::Budget::default()).unwrap_err();
+    assert!(err.to_string().contains("too many images"));
+
+    let mut parameters = wire::words(&[8, 17]);
+    let table = 8 + 17 * 32;
+    for sequence in 0..17 {
+        let field = 8 + sequence * 32 + 24;
+        parameters.extend(wire::words(&[0, 0, 0, 0, 0, 0, table - field, 1024]));
+    }
+    parameters.resize(parameters.len() + 1024 * 8, 0);
+    let err = super::sheet::read(&parameters, &mut crate::Budget::default()).unwrap_err();
+    assert!(err.to_string().contains("too many parameters"));
+}

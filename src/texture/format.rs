@@ -45,8 +45,12 @@ pub enum PixelFormat {
     Rgba16f,
     /// Float red.
     R32f,
+    /// Unsigned integer red, without normalization.
+    R32Uint,
     /// Float red and green.
     Rg32f,
+    /// Float RGB.
+    Rgb32f,
     /// Float RGBA.
     Rgba32f,
 }
@@ -182,7 +186,9 @@ impl Stored {
             V::Rg1616f => Self::Plain(P::Rg16f),
             V::Rgba16161616f => Self::Plain(P::Rgba16f),
             V::R32f => Self::Plain(P::R32f),
+            V::R32Uint => Self::Plain(P::R32Uint),
             V::Rg3232f => Self::Plain(P::Rg32f),
+            V::Rgb323232f => Self::Plain(P::Rgb32f),
             V::Rgba32323232f => Self::Plain(P::Rgba32f),
             V::Bc6h => Self::Plain(P::Bc6h),
             V::Bc7 => Self::Plain(P::Bc7),
@@ -223,8 +229,9 @@ impl PixelFormat {
             }
             Self::R8 => (1, 1, 1),
             Self::Rg8 | Self::R16 | Self::R16f => (1, 1, 2),
-            Self::Rgba8 | Self::Rg16 | Self::Rg16f | Self::R32f => (1, 1, 4),
+            Self::Rgba8 | Self::Rg16 | Self::Rg16f | Self::R32f | Self::R32Uint => (1, 1, 4),
             Self::Rgba16 | Self::Rgba16f | Self::Rg32f => (1, 1, 8),
+            Self::Rgb32f => (1, 1, 12),
             Self::Rgba32f => (1, 1, 16),
         }
     }

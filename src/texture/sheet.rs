@@ -7,6 +7,16 @@ const WHAT: &str = "vtex sprite sheet";
 const MAX_SEQUENCES: usize = 1024;
 /// Most frames all sequences have together.
 const MAX_FRAMES: usize = 16384;
+const MAX_PARAMETERS: usize = 1024;
+/// Global limits bound disjoint and aliased frame and parameter tables alike.
+const MAX_IMAGES: usize = 1 << 16;
+const MAX_TOTAL_PARAMETERS: usize = 1 << 14;
+
+struct Remaining {
+    frames: usize,
+    images: usize,
+    parameters: usize,
+}
 
 /// A texture's sprite sheet: its animation sequences.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,6 +64,16 @@ pub struct VTexSequence {
     pub id: u32,
     /// Hold the last frame at the end of the sequence.
     pub clamp: bool,
+    /// The source crop is based on the alpha channel.
+    pub alpha_crop: bool,
+    /// The authored sequence disables colour.
+    pub no_color: bool,
+    /// The authored sequence disables alpha.
+    pub no_alpha: bool,
+    /// Authored sequence name, empty for unnamed sequences.
+    pub name: String,
+    /// Named float parameters such as decal scale, in file order.
+    pub float_parameters: Vec<(String, f32)>,
     /// Authored sequence duration.
     pub total_time: f32,
     /// Frames in file order.
@@ -130,14 +150,19 @@ pub(super) fn read(data: &[u8], budget: &mut Budget) -> Result<Option<VTexSheet>
     if count > MAX_SEQUENCES {
         return Err(malformed(WHAT, format!("{count} sequences")));
     }
+    check_table(data, sequences_at, count, 32)?;
     budget.slots::<VTexSequence>(count)?;
     let mut sequences = Vec::with_capacity(count);
-    let mut frames_left = MAX_FRAMES;
+    let mut left = Remaining {
+        frames: MAX_FRAMES,
+        images: MAX_IMAGES,
+        parameters: MAX_TOTAL_PARAMETERS,
+    };
     for index in 0..count {
         let at = sequences_at
             .checked_add(index * 32)
             .ok_or_else(|| malformed(WHAT, "offset overflows"))?;
-        sequences.push(sequence(data, at, &mut frames_left, budget)?);
+        sequences.push(sequence(data, at, &mut left, budget)?);
     }
     Ok(Some(VTexSheet { sequences }))
 }
@@ -145,7 +170,7 @@ pub(super) fn read(data: &[u8], budget: &mut Budget) -> Result<Option<VTexSheet>
 fn sequence(
     data: &[u8],
     at: usize,
-    frames_left: &mut usize,
+    left: &mut Remaining,
     budget: &mut Budget,
 ) -> Result<VTexSequence> {
     let mut seq = cursor(data, at)?;
@@ -154,26 +179,73 @@ fn sequence(
     let frames_at = relative(at + 8, seq.i32()?)?;
     let count = seq.u32()? as usize;
     let total_time = float(&mut seq)?;
-    *frames_left = frames_left
+    let name = budget.copy(super::offset_string(data, at + 20, seq.i32()?, WHAT)?)?;
+    let params_at = relative(at + 24, seq.i32()?)?;
+    let param_count = seq.u32()? as usize;
+    if param_count > MAX_PARAMETERS {
+        return Err(malformed(
+            WHAT,
+            format!("{param_count} sequence parameters"),
+        ));
+    }
+    left.parameters = left
+        .parameters
+        .checked_sub(param_count)
+        .ok_or_else(|| malformed(WHAT, "too many parameters in sprite sheet"))?;
+    check_table(data, params_at, param_count, 8)?;
+    budget.slots::<(String, f32)>(param_count)?;
+    let mut float_parameters = Vec::with_capacity(param_count);
+    for index in 0..param_count {
+        let field = params_at + index * 8;
+        let mut param = cursor(data, field)?;
+        float_parameters.push((
+            budget.copy(super::offset_string(data, field, param.i32()?, WHAT)?)?,
+            float(&mut param)?,
+        ));
+    }
+    left.frames = left
+        .frames
         .checked_sub(count)
         .ok_or_else(|| malformed(WHAT, "more frames than any sheet has"))?;
+    check_table(data, frames_at, count, 12)?;
     budget.slots::<VTexFrame>(count)?;
     let mut frames = Vec::with_capacity(count);
     for index in 0..count {
         let at = frames_at
             .checked_add(index * 12)
             .ok_or_else(|| malformed(WHAT, "offset overflows"))?;
-        frames.push(frame(data, at, budget)?);
+        frames.push(frame(data, at, &mut left.images, budget)?);
     }
     Ok(VTexSequence {
         id,
         clamp: flags[0] != 0,
+        alpha_crop: flags[1] != 0,
+        no_color: flags[2] != 0,
+        no_alpha: flags[3] != 0,
+        name,
+        float_parameters,
         total_time,
         frames,
     })
 }
 
-fn frame(data: &[u8], at: usize, budget: &mut Budget) -> Result<VTexFrame> {
+fn check_table(data: &[u8], at: usize, count: usize, stride: usize) -> Result<()> {
+    if count > 0
+        && data
+            .get(at..)
+            .is_none_or(|rest| count > rest.len() / stride)
+    {
+        return Err(malformed(WHAT, "record table runs past the end"));
+    }
+    Ok(())
+}
+
+fn frame(
+    data: &[u8],
+    at: usize,
+    images_left: &mut usize,
+    budget: &mut Budget,
+) -> Result<VTexFrame> {
     let mut frame = cursor(data, at)?;
     let display_time = float(&mut frame)?;
     let images_at = relative(at + 4, frame.i32()?)?;
@@ -182,6 +254,9 @@ fn frame(data: &[u8], at: usize, budget: &mut Budget) -> Result<VTexFrame> {
     if count == 0 || count > image.remaining() / 32 {
         return Err(malformed(WHAT, format!("{count} images in a frame")));
     }
+    *images_left = images_left
+        .checked_sub(count)
+        .ok_or_else(|| malformed(WHAT, "too many images in sprite sheet"))?;
     budget.slots::<FrameImage>(count)?;
     let mut images = Vec::with_capacity(count);
     for _ in 0..count {

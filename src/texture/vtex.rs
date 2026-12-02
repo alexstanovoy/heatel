@@ -1,6 +1,6 @@
 use std::io::Cursor as IoCursor;
 
-use super::convert::{Content, bc5_normal_z};
+use super::convert::Content;
 use super::format::{PixelFormat, Stored, VTexFormat};
 use super::ktx2::{self, Encoding};
 use super::native::{self, TextureFlags, TextureMeta};
@@ -21,9 +21,11 @@ const MAX_EXTRAS: u32 = 16;
 /// LZ4 expands a byte at most 255 times, so a level cannot be larger than this per stored byte.
 const LZ4_RATIO: usize = 255;
 
+const EXTRA_FALLBACK_BITS: u32 = 1;
 const EXTRA_METADATA: u32 = 3;
 const EXTRA_SHEET: u32 = 2;
 const EXTRA_COMPRESSED_MIPS: u32 = 4;
+const EXTRA_CUBEMAP_RADIANCE_SH: u32 = 5;
 
 /// A 2D texture of a `vtex_c`: its mip levels in the pixel format they are stored in (block
 /// formats stay compressed).
@@ -51,7 +53,7 @@ impl Texture {
     /// Like [`parse`](Self::parse), charging decoded level and PNG buffers to `budget` before
     /// allocating.
     pub fn parse_in(bytes: &[u8], budget: &mut Budget) -> Result<Self> {
-        Self::from_resource_in(&Resource::parse(bytes)?, budget)
+        Self::from_resource_in(&Resource::parse_in(bytes, budget)?, budget)
     }
 
     /// Reads the texture from an already-parsed `vtex_c` [`Resource`], charging decoded level and
@@ -63,8 +65,29 @@ impl Texture {
             return Err(malformed(WHAT, "a cube map, volume or array"));
         }
         let stored = Stored::from_format(meta.format)?;
-        let (format, mips) = header.load_levels(resource.trailing(), stored, false, budget)?;
-        let mut texture = Self {
+        let content = Content::of(resource, stored, budget)?;
+        if content != Content::Colour {
+            // A block-compressed normal may fit as stored but exceed the cap once unpacked.
+            let mut total = 0usize;
+            for level in 0..meta.mip_count {
+                let [w, h, _] = meta.mip_dimensions(level);
+                total = total
+                    .checked_add(rgba8_size(w, h)?)
+                    .filter(|&size| size <= MAX_BYTES)
+                    .ok_or_else(|| malformed(WHAT, "RGBA8 mip chain is over the cap"))?;
+            }
+            budget.charge(total)?;
+        }
+        let (mut format, mut mips) =
+            header.load_levels(resource.trailing(), stored, false, budget)?;
+        if content != Content::Colour {
+            for (level, mip) in mips.iter_mut().enumerate() {
+                let [w, h, _] = meta.mip_dimensions(level as u8);
+                *mip = native::rgba8(mip, (w, h), (format, meta.format), content, false, |v| v)?;
+            }
+            format = PixelFormat::Rgba8;
+        }
+        Ok(Self {
             width: meta.width,
             height: meta.height,
             format,
@@ -75,37 +98,7 @@ impl Texture {
                 .sheet
                 .map(|sheet| sheet.into_legacy(budget))
                 .transpose()?,
-        };
-        if matches!(stored, Stored::Plain(PixelFormat::Bc3)) {
-            texture.decode_content(Content::of(resource, budget)?, budget)?;
-        }
-        Ok(texture)
-    }
-
-    /// Decodes DXT5 levels that hold a normal or a YCoCg image to RGBA8.
-    fn decode_content(&mut self, content: Content, budget: &mut Budget) -> Result<()> {
-        if content == Content::Colour {
-            return Ok(());
-        }
-        // DXT5 takes a byte a texel, RGBA8 four: a texture within the cap as stored may not be.
-        let mut total = 0usize;
-        for level in 0..self.mips.len() {
-            let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
-            total = total.saturating_add(rgba8_size(w, h)?);
-        }
-        if total > MAX_BYTES {
-            return Err(malformed(
-                WHAT,
-                format!("decodes to more than {MAX_BYTES} bytes"),
-            ));
-        }
-        budget.charge(total)?;
-        for (level, mip) in self.mips.iter_mut().enumerate() {
-            let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
-            *mip = content.decode_bc3(mip, w, h);
-        }
-        self.format = PixelFormat::Rgba8;
-        Ok(())
+        })
     }
 
     /// Width of the largest level, in texels.
@@ -275,14 +268,12 @@ impl Texture {
             .ok_or_else(|| malformed(WHAT, "no such mip level"))?;
         let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
         rgba8_size(w, h)?;
-        if normal && self.format == PixelFormat::Bc5 {
-            return Ok(rgba::decode_blocks(
-                self.format,
-                mip,
-                w,
-                h,
-                |[r, g, _, a]| [r, g, bc5_normal_z(r, g), a],
-            ));
+        if matches!(
+            self.format,
+            PixelFormat::R8 | PixelFormat::Rg8 | PixelFormat::R32Uint
+        ) || normal && self.format == PixelFormat::Bc5
+        {
+            return self.basisu_pixels(level, normal);
         }
         rgba::decode(self.format, mip, w, h)
     }
@@ -293,7 +284,7 @@ impl Texture {
             &self.mips[level],
             (w, h),
             (self.format, self.source_format),
-            Content::Colour, // The 2D reader already converted special DXT5 content.
+            Content::Colour, // The 2D reader already unpacked compiler-specific channels.
             normal,
             |component| component,
         )
@@ -406,8 +397,8 @@ impl Texture {
         })
     }
 
-    /// The largest level as RGBA8 pixels: plain RGBA8 as it is, BC1, BC3, BC4, BC5 and BC7
-    /// decoded; other formats are errors.
+    /// The largest level as RGBA8 pixels. Expands plain byte channels using their authored
+    /// swizzle, clips integer IDs to byte intensities and decodes BC1, BC3, BC4, BC5 and BC7.
     pub fn to_rgba8(&self) -> Result<Vec<u8>> {
         self.rgba8_level(0, false)
     }
@@ -473,7 +464,33 @@ impl Header {
         let data = resource
             .block(b"DATA")
             .ok_or_else(|| malformed(WHAT, "no DATA block"))?;
+        if resource.version() == 0 {
+            let legacy = Self::legacy(data);
+            // Some producers wrap explicitly versioned DATA in a version-zero resource.
+            // Width 1 in a valid legacy header occupies the same bytes as the modern version.
+            if legacy.is_ok() || data.len() < 40 || !data.starts_with(&1u16.to_le_bytes()) {
+                return legacy;
+            }
+        }
         Self::parse(data, budget)
+    }
+
+    fn legacy(data: &[u8]) -> Result<Self> {
+        let mut c = Cursor::new(data, WHAT);
+        let dimensions = dimensions(&mut c)?;
+        let format = match c.u8()? {
+            0 => VTexFormat::Rgba8888,
+            5 => VTexFormat::I8,
+            13 => VTexFormat::Dxt1,
+            15 => VTexFormat::Dxt5,
+            79 => VTexFormat::Rg1616,
+            id => return Err(malformed(WHAT, format!("unsupported legacy format {id}"))),
+        };
+        let mip_count = c.u8()?;
+        c.take(6)?; // picmip resolution and multisample type
+        let flags = TextureFlags(c.u16()? >> 4);
+        c.take(16)?; // reflectivity
+        Self::new(dimensions, format, mip_count, flags)
     }
 
     fn parse(data: &[u8], budget: &mut Budget) -> Result<Self> {
@@ -484,16 +501,23 @@ impl Header {
         }
         let flags = TextureFlags(c.u16()?);
         c.take(16)?; // reflectivity
-        let (width, height, depth) = (
-            u32::from(c.u16()?),
-            u32::from(c.u16()?),
-            u32::from(c.u16()?),
-        );
+        let dimensions = dimensions(&mut c)?;
         let (format, mip_count) = (VTexFormat::from_id(c.u8()?), c.u8()?);
         c.u32()?;
         let extras_at = c.pos() as u64;
         let extras_offset = c.u32()?;
         let extras = c.u32()?;
+        let mut header = Self::new(dimensions, format, mip_count, flags)?;
+        header.read_extras(data, extras_at + u64::from(extras_offset), extras, budget)?;
+        Ok(header)
+    }
+
+    fn new(
+        [width, height, depth]: [u32; 3],
+        format: VTexFormat,
+        mip_count: u8,
+        flags: TextureFlags,
+    ) -> Result<Self> {
         let longest = width
             .max(height)
             .max(if flags.is_volume() { depth } else { 1 });
@@ -509,7 +533,7 @@ impl Header {
                 format!("{mip_count} levels of {width} x {height} x {depth} texels"),
             ));
         }
-        let mut header = Self {
+        Ok(Self {
             meta: TextureMeta {
                 width,
                 height,
@@ -518,12 +542,12 @@ impl Header {
                 format,
                 flags,
                 display_rect: None,
+                fallback_bits: None,
+                radiance_coefficients: None,
                 sheet: None,
             },
             compressed: None,
-        };
-        header.read_extras(data, extras_at + u64::from(extras_offset), extras, budget)?;
-        Ok(header)
+        })
     }
 
     pub(super) fn load_levels(
@@ -533,6 +557,7 @@ impl Header {
         retain_png_depth: bool,
         budget: &mut Budget,
     ) -> Result<(PixelFormat, Vec<Vec<u8>>)> {
+        budget.slots::<Vec<u8>>(usize::from(self.meta.mip_count))?;
         if matches!(stored, Stored::Png) {
             let meta = &self.meta;
             if !meta.flags.is_2d() || meta.depth > 1 || meta.mip_count != 1 {
@@ -543,6 +568,7 @@ impl Header {
             return Ok((format, vec![pixels]));
         }
         let format = stored.decoded();
+        budget.slots::<MipSize>(usize::from(self.meta.mip_count))?;
         let sizes = self.level_sizes(format)?;
         let mut levels = self.read_levels(raw, &sizes, budget)?;
         if matches!(stored, Stored::Bgra8) {
@@ -577,6 +603,12 @@ impl Header {
                 .get(..size)
                 .ok_or_else(|| malformed(WHAT, "extra data runs past the end"))?;
             match kind {
+                EXTRA_FALLBACK_BITS => {
+                    if payload.len() > 1 << 20 {
+                        return Err(malformed(WHAT, "fallback bitmap exceeds one MiB"));
+                    }
+                    self.meta.fallback_bits = Some(budget.bytes_of(payload)?);
+                }
                 EXTRA_SHEET => self.meta.sheet = sheet::read(payload, budget)?,
                 EXTRA_METADATA => {
                     let mut metadata = Cursor::new(payload, WHAT);
@@ -587,7 +619,12 @@ impl Header {
                     }
                 }
                 EXTRA_COMPRESSED_MIPS => {
+                    budget.slots::<u32>(usize::from(self.meta.mip_count))?;
                     self.compressed = Some(self.compressed_mips(payload, extra)?);
+                }
+                EXTRA_CUBEMAP_RADIANCE_SH => {
+                    self.meta.radiance_coefficients =
+                        Some(radiance_coefficients(payload, extra, budget)?);
                 }
                 _ => {}
             }
@@ -696,6 +733,47 @@ impl Header {
         }
         Ok(levels)
     }
+}
+
+fn dimensions(c: &mut Cursor<'_>) -> Result<[u32; 3]> {
+    Ok([
+        u32::from(c.u16()?),
+        u32::from(c.u16()?),
+        u32::from(c.u16()?),
+    ])
+}
+
+/// The declared extra may contain only the offset/count pair. Coefficients follow within DATA.
+fn radiance_coefficients(
+    header: &[u8],
+    from_extra: &[u8],
+    budget: &mut Budget,
+) -> Result<Vec<f32>> {
+    let mut c = Cursor::new(header, WHAT);
+    let at = c.offset32()?;
+    let count = c.u32()? as usize;
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let data = from_extra
+        .get(at..)
+        .filter(|bytes| at >= c.pos() && count <= bytes.len() / 4)
+        .ok_or_else(|| malformed(WHAT, "cubemap radiance coefficients outside DATA"))?;
+    // Nine coefficients per colour, for at most one layer per supported depth slice.
+    if count > 27 * MAX_SIDE as usize {
+        return Err(malformed(WHAT, "too many cubemap radiance coefficients"));
+    }
+    budget.slots::<f32>(count)?;
+    let mut c = Cursor::new(data, WHAT);
+    (0..count)
+        .map(|_| {
+            let value = f32::from_bits(c.u32()?);
+            if !value.is_finite() {
+                return Err(malformed(WHAT, "non-finite cubemap radiance coefficient"));
+            }
+            Ok(value)
+        })
+        .collect()
 }
 
 /// The bytes of a level `width` x `height` as RGBA8, refused past [`MAX_BYTES`].

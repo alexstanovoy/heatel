@@ -159,7 +159,16 @@ fn layout(format: PixelFormat, srgb: bool) -> Layout {
         P::Rg16f => (83, RGBSDA, float(16, &RGBA[..2])),
         P::Rgba16f => (97, RGBSDA, float(16, &RGBA)),
         P::R32f => (100, RGBSDA, float(32, &[RED])),
+        P::R32Uint => (
+            98,
+            RGBSDA,
+            vec![Sample {
+                upper: 1,
+                ..block_sample(0, 32, RED)
+            }],
+        ),
         P::Rg32f => (103, RGBSDA, float(32, &RGBA[..2])),
+        P::Rgb32f => (106, RGBSDA, float(32, &RGBA[..3])),
         P::Rgba32f => (109, RGBSDA, float(32, &RGBA)),
     };
     Layout { vk, model, samples }
@@ -207,7 +216,7 @@ fn type_size(format: PixelFormat) -> u32 {
     use PixelFormat as P;
     match format {
         P::R16 | P::Rg16 | P::Rgba16 | P::R16f | P::Rg16f | P::Rgba16f => 2,
-        P::R32f | P::Rg32f | P::Rgba32f => 4,
+        P::R32f | P::R32Uint | P::Rg32f | P::Rgb32f | P::Rgba32f => 4,
         _ => 1,
     }
 }
@@ -267,7 +276,7 @@ fn write_levels(
     let index = HEADER + 24 * levels;
     let dfd_at = index;
     // The smallest level goes first. Each level starts on lcm(block bytes, 4),
-    // which is the larger value for the power-of-two block sizes used here.
+    // which is the larger value for these sizes (each divides or is a multiple of four).
     let alignment = block_bytes.max(4);
     let mut offsets = vec![0; levels];
     let mut at = dfd_at + dfd.len();

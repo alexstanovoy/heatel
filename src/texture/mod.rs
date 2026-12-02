@@ -19,6 +19,31 @@ pub use native::{
 pub use sheet::{Frame, FrameImage, Sequence, Sheet, VTexFrame, VTexSequence, VTexSheet};
 pub use vtex::Texture;
 
+const MAX_NAME_BYTES: usize = 4096;
+
+/// A signed, field-relative UTF-8 string in a texture table. Zero denotes the empty name.
+fn offset_string<'a>(
+    data: &'a [u8],
+    field: usize,
+    delta: i32,
+    what: &'static str,
+) -> crate::Result<&'a str> {
+    use crate::error::malformed;
+    if delta == 0 {
+        return Ok("");
+    }
+    let bytes = field
+        .checked_add_signed(delta as isize)
+        .and_then(|at| data.get(at..))
+        .ok_or_else(|| malformed(what, "string offset outside block"))?;
+    let end = bytes
+        .iter()
+        .take(MAX_NAME_BYTES + 1)
+        .position(|&b| b == 0)
+        .ok_or_else(|| malformed(what, "unterminated or oversized string"))?;
+    std::str::from_utf8(&bytes[..end]).map_err(|_| malformed(what, "invalid UTF-8 string"))
+}
+
 /// What a material reads a texture as, which decides its encoding and the block format an image
 /// made from it is compressed to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

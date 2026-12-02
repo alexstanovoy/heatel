@@ -63,6 +63,10 @@ pub struct TextureMeta {
     pub flags: TextureFlags,
     /// Valid display rectangle dimensions, when present in the metadata extra.
     pub display_rect: Option<[u32; 2]>,
+    /// The compiler's fallback bitmap, in its original byte layout.
+    pub fallback_bits: Option<Vec<u8>>,
+    /// Cubemap radiance spherical-harmonic coefficients in source order.
+    pub radiance_coefficients: Option<Vec<f32>>,
     /// The sprite sheet, including each frame's full set of UV rectangles.
     pub sheet: Option<VTexSheet>,
 }
@@ -71,10 +75,11 @@ impl TextureMeta {
     /// Reads the header and extras without copying or decoding the mip payloads.
     /// Formats outside the decoder's support still have readable metadata.
     pub fn read(bytes: &[u8]) -> Result<Self> {
-        Self::from_resource_in(&Resource::parse(bytes)?, &mut Budget::named(WHAT))
+        let mut budget = Budget::named(WHAT);
+        Self::from_resource_in(&Resource::parse_in(bytes, &mut budget)?, &mut budget)
     }
 
-    /// Reads metadata from an already parsed resource, charging sheet allocation to `budget`.
+    /// Reads metadata from an already parsed resource, charging copied extras to `budget`.
     pub fn from_resource_in(resource: &Resource<'_>, budget: &mut Budget) -> Result<Self> {
         Ok(Header::from_resource(resource, budget)?.meta)
     }
@@ -133,8 +138,9 @@ pub enum EmbeddedImage<'a> {
 
 /// Borrows an embedded PNG, JPEG or WebP stream. A native mip format returns None.
 pub fn embedded_image(bytes: &[u8]) -> Result<Option<EmbeddedImage<'_>>> {
-    let resource = Resource::parse(bytes)?;
-    let meta = TextureMeta::from_resource_in(&resource, &mut Budget::named(WHAT))?;
+    let mut budget = Budget::named(WHAT);
+    let resource = Resource::parse_in(bytes, &mut budget)?;
+    let meta = TextureMeta::from_resource_in(&resource, &mut budget)?;
     let data = resource.trailing();
     use VTexFormat as V;
     let (image, valid) = match meta.format {
@@ -169,7 +175,8 @@ impl VTex {
     /// Reads a compiled texture, including cube faces, volume slices and array layers.
     /// JPEG and WebP streams are available through [`embedded_image`].
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        Self::from_resource_in(&Resource::parse(bytes)?, &mut Budget::named(WHAT))
+        let mut budget = Budget::named(WHAT);
+        Self::from_resource_in(&Resource::parse_in(bytes, &mut budget)?, &mut budget)
     }
 
     /// Reads a texture from an already parsed resource with bounded allocations.
@@ -177,10 +184,7 @@ impl VTex {
         let header = Header::from_resource(resource, budget)?;
         let stored = Stored::from_format(header.meta.format)?;
         let (format, levels) = header.load_levels(resource.trailing(), stored, true, budget)?;
-        let content = match stored {
-            Stored::Plain(PixelFormat::Bc3) => Content::of(resource, budget)?,
-            _ => Content::Colour,
-        };
+        let content = Content::of(resource, stored, budget)?;
         Ok(Self {
             meta: header.meta,
             format,
@@ -328,7 +332,7 @@ impl<'a> TextureMip<'a> {
             return Ok(|v| v);
         };
         let source = source.or_else(|| {
-            if self.texture.content == Content::Normal {
+            if self.texture.content.is_normal() {
                 Some(Encoding::Linear)
             } else {
                 self.texture.meta.encoding_hint()
@@ -345,8 +349,16 @@ impl<'a> TextureMip<'a> {
     fn plain_pixels(&self, data: &'a [u8]) -> impl Iterator<Item = [f32; 4]> {
         let format = self.texture.format;
         let source = self.texture.meta.format;
-        data.chunks_exact(format.block().2)
-            .map(move |pixel| plain_pixel(format, source, pixel))
+        let content = self.texture.content;
+        data.chunks_exact(format.block().2).map(move |pixel| {
+            if format == PixelFormat::Rgba8 && content != Content::Colour {
+                content
+                    .unpack([pixel[0], pixel[1], pixel[2], pixel[3]])
+                    .map(|v| f32::from(v) / 255.0)
+            } else {
+                plain_pixel(format, source, pixel)
+            }
+        })
     }
 }
 
@@ -377,6 +389,7 @@ pub(super) fn rgba8(
         if format == PixelFormat::Rgba8 {
             let mut pixels = data.to_vec();
             for pixel in pixels.as_chunks_mut::<4>().0 {
+                *pixel = content.unpack(*pixel);
                 for channel in &mut pixel[..3] {
                     *channel = lookup[*channel as usize];
                 }
@@ -385,7 +398,7 @@ pub(super) fn rgba8(
         }
         let convert = |pixel: [u8; 4]| {
             let [r, g, mut b, a] = content.unpack(pixel);
-            if normal && format == PixelFormat::Bc5 {
+            if normal && format == PixelFormat::Bc5 && content == Content::Colour {
                 b = bc5_normal_z(r, g);
             }
             [
@@ -400,7 +413,11 @@ pub(super) fn rgba8(
     Ok(data
         .chunks_exact(format.block().2)
         .flat_map(|pixel| {
-            let [r, g, b, a] = plain_pixel(format, source, pixel);
+            let [mut r, g, b, a] = plain_pixel(format, source, pixel);
+            if format == PixelFormat::R32Uint {
+                // IDs are shown as byte intensities, saturating at 255.
+                r = r.min(255.0) / 255.0;
+            }
             [transfer(r), transfer(g), transfer(b), a].map(unorm8)
         })
         .collect())
@@ -439,7 +456,11 @@ fn plain_pixel(format: PixelFormat, source: VTexFormat, bytes: &[u8]) -> [f32; 4
         P::Rg16f => (2, &|i| half(word(i))),
         P::Rgba16f => (4, &|i| half(word(i))),
         P::R32f => (1, &wide),
+        P::R32Uint => (1, &|_| {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
+        }),
         P::Rg32f => (2, &wide),
+        P::Rgb32f => (3, &wide),
         P::Rgba32f => (4, &wide),
         _ => unreachable!("plain format"),
     };
