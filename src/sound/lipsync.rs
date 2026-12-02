@@ -125,9 +125,11 @@ impl Lipsync {
             "emphasis samples",
         )?
         .iter()
-        .map(|s| match (float(s, "time"), float(s, "value")) {
-            (Some(t), Some(v)) => Ok((t, v)),
-            _ => Err(malformed(WHAT, "an emphasis sample without time or value")),
+        .map(|s| {
+            let time = float(s, "time").or_else(|| float(s, "m_flTime"));
+            let value = float(s, "value").or_else(|| float(s, "m_flValue"));
+            time.zip(value)
+                .ok_or_else(|| malformed(WHAT, "an emphasis sample without time or value"))
         })
         .collect::<Result<Vec<_>>>()?;
         let morph = match sentence.get("m_morphData") {
