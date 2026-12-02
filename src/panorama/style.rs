@@ -274,7 +274,7 @@ pub fn read_style(bytes: &[u8]) -> Result<Stylesheet> {
 
 /// Decodes a compiled `.vcss_c` file into a [`Stylesheet`] within `budget`.
 pub fn read_style_in(bytes: &[u8], budget: &mut Budget) -> Result<Stylesheet> {
-    let resource = Resource::parse(bytes)?;
+    let resource = Resource::parse_in(bytes, budget)?;
     style_from_resource(&resource, budget)
 }
 

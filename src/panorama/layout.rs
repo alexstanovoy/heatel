@@ -103,7 +103,7 @@ pub fn read_layout(bytes: &[u8]) -> Result<Layout> {
 
 /// Decodes a compiled `.vxml_c` file into a [`Layout`] within `budget`.
 pub fn read_layout_in(bytes: &[u8], budget: &mut Budget) -> Result<Layout> {
-    let resource = Resource::parse(bytes)?;
+    let resource = Resource::parse_in(bytes, budget)?;
     layout_from_resource(&resource, budget)
 }
 

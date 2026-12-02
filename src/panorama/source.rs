@@ -141,6 +141,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audit_panorama_entry_points_charge_the_resource_table() {
+        use crate::panorama::{read_layout_in, read_style_in};
+        use crate::resource::Block;
+        for layout in [false, true] {
+            let mut data = vec![0; 6];
+            if layout {
+                data.extend_from_slice(b"<root/>");
+            }
+            let mut file = ((28 + data.len()) as u32).to_le_bytes().to_vec();
+            file.extend([12, 0, 2, 0]);
+            file.extend([8u32, 1].into_iter().flat_map(u32::to_le_bytes));
+            file.extend(b"DATA");
+            file.extend(
+                [8, data.len() as u32]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes),
+            );
+            file.extend(data);
+            let resource = Resource::parse(&file).unwrap();
+            let mut parsed = Budget::default();
+            let mut whole = Budget::default();
+            if layout {
+                crate::panorama::layout_from_resource(&resource, &mut parsed).unwrap();
+                read_layout_in(&file, &mut whole).unwrap();
+            } else {
+                crate::panorama::style_from_resource(&resource, &mut parsed).unwrap();
+                read_style_in(&file, &mut whole).unwrap();
+            }
+            assert_eq!(whole.spent(), parsed.spent() + size_of::<Block>());
+        }
+    }
+
+    #[test]
     fn image_table_ends_before_source_in_each_envelope_version() {
         for version in [2, 3] {
             let mut data = vec![0; 4];
