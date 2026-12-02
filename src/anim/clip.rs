@@ -767,28 +767,38 @@ fn frame_rate(desc: &Value) -> Result<f32> {
 fn frame_blocks(data: Option<&Value>, budget: &mut Budget) -> Result<Vec<FrameBlock>> {
     let list = data.map_or(&[][..], |d| d.array("m_frameblockArray"));
     Budget::spend(&mut budget.work, list.len(), "frame blocks")?;
-    list.iter()
-        .map(|b| {
-            let raw_segments = b.array("m_segmentIndexArray");
-            Budget::spend(&mut budget.work, raw_segments.len(), "frame block segments")?;
-            let segments = raw_segments
-                .iter()
-                .map(Value::as_usize)
-                .collect::<Option<Vec<_>>>();
-            match (
-                b.usize_field("m_nStartFrame"),
-                b.usize_field("m_nEndFrame"),
-                segments,
-            ) {
-                (Some(start), Some(end), Some(segments)) => Ok(FrameBlock {
-                    start,
-                    end,
-                    segments,
-                }),
-                _ => Err(malformed("animation", "a frame block without its range")),
-            }
-        })
-        .collect()
+    let mut blocks = Vec::new();
+    for block in list {
+        let start = block.get("m_nStartFrame");
+        let end = block.get("m_nEndFrame");
+        let raw_segments = block.array("m_segmentIndexArray");
+        Budget::spend(&mut budget.work, raw_segments.len(), "frame block segments")?;
+        // A placeholder can omit its range or store the empty inclusive range [0, -1].
+        if raw_segments.is_empty()
+            && ((start.is_none() && end.is_none())
+                || (start.and_then(Value::as_usize) == Some(0)
+                    && end.and_then(Value::as_i64) == Some(-1)))
+        {
+            continue;
+        }
+        let segments = raw_segments
+            .iter()
+            .map(Value::as_usize)
+            .collect::<Option<Vec<_>>>();
+        let (Some(start), Some(end), Some(segments)) = (
+            start.and_then(Value::as_usize),
+            end.and_then(Value::as_usize),
+            segments,
+        ) else {
+            return Err(malformed("animation", "a frame block without its range"));
+        };
+        blocks.push(FrameBlock {
+            start,
+            end,
+            segments,
+        });
+    }
+    Ok(blocks)
 }
 
 fn movements(desc: &Value, budget: &mut Budget, source: bool) -> Result<Vec<RootMovement>> {
