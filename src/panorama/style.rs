@@ -1,12 +1,14 @@
+use super::source::{MAX_SOURCE_BYTES, SourceKind, source_from_resource};
 use crate::budget::Budget;
-use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
+use crate::kv3::Value;
 use crate::resource::Resource;
 
 /// Most image references in one `.vcss_c` header.
 pub const MAX_IMAGES: usize = 16_384;
 /// Largest CSS payload accepted by the parser.
-const MAX_CSS_BYTES: usize = 16 << 20;
+const MAX_CSS_BYTES: usize = MAX_SOURCE_BYTES;
+const MAX_SOURCE_LOCATIONS: usize = 1 << 20;
 /// Most style rules in one stylesheet.
 pub const MAX_RULES: usize = 65_536;
 /// Most `@import` directives in one stylesheet.
@@ -59,6 +61,8 @@ fn skip_block_comment(s: &str, mut pos: usize) -> usize {
 pub struct Stylesheet {
     /// CRC32 stored in the `.vcss_c` `DATA` header (`0` when parsed from raw CSS text).
     pub crc32: u32,
+    /// Source locations from the optional SrMa block, in compiler order.
+    pub source_map: Vec<SourceLocation>,
     /// Referenced image paths and dimensions from the `.vcss_c` `DATA` header.
     pub images: Vec<ImageRef>,
     /// Paths named by `@import` directives, in document order.
@@ -71,6 +75,18 @@ pub struct Stylesheet {
     pub keyframes: Vec<Keyframes>,
 }
 
+/// A DBITSLC entry relating compiled stylesheet bytes to their source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct SourceLocation {
+    /// Byte offset in the stored CSS.
+    pub offset: u32,
+    /// Line recorded by the compiler.
+    pub line: u32,
+    /// Column recorded by the compiler.
+    pub column: u32,
+}
+
 /// One image entry from a `.vcss_c` `DATA` block header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -81,7 +97,7 @@ pub struct ImageRef {
     pub width: u16,
     /// Authored height in pixels.
     pub height: u16,
-    /// Image CRC32 recorded by Valve's resource compiler.
+    /// Image CRC32 recorded by Valve's resource compiler, or zero for a CRC-free entry.
     pub crc32: u32,
 }
 
@@ -264,49 +280,58 @@ pub fn read_style_in(bytes: &[u8], budget: &mut Budget) -> Result<Stylesheet> {
 
 /// Decodes the `DATA` block of an already-parsed `.vcss_c` [`Resource`].
 pub fn style_from_resource(resource: &Resource<'_>, budget: &mut Budget) -> Result<Stylesheet> {
-    let data = resource
-        .block(b"DATA")
-        .ok_or_else(|| malformed("vcss", "missing DATA block"))?;
-    let mut c = Cursor::new(data, "vcss");
-    let crc32 = c.u32()?;
-    let image_count = usize::from(c.u16()?);
-    if image_count > MAX_IMAGES {
-        return Err(malformed(
-            "vcss",
-            format!("{image_count} images exceeds limit {MAX_IMAGES}"),
-        ));
+    let source = source_from_resource(resource, SourceKind::Style, budget)?;
+    let mut sheet = parse_css_in(source.text, budget)?;
+    sheet.crc32 = source.crc32.unwrap_or_default();
+    sheet.images = source.images;
+    if let Some(map) = resource.kv3_in(b"SrMa", budget) {
+        sheet.source_map = source_locations(&map?.root, source.text.len(), budget)?;
     }
-    budget.slots::<ImageRef>(image_count)?;
-    let mut images = Vec::with_capacity(image_count);
-    for _ in 0..image_count {
-        let path_bytes = c.cstr()?;
-        let path = budget.text(path_bytes)?;
-        let width = c.u16()?;
-        let height = c.u16()?;
-        let image_crc32 = c.u32()?;
-        images.push(ImageRef {
-            path,
-            width,
-            height,
-            crc32: image_crc32,
-        });
-    }
-    let css_bytes = c.rest();
-    if css_bytes.len() > MAX_CSS_BYTES {
-        return Err(malformed(
-            "vcss",
-            format!(
-                "CSS payload {} bytes exceeds {MAX_CSS_BYTES}",
-                css_bytes.len()
-            ),
-        ));
-    }
-    let css_text = std::str::from_utf8(css_bytes)
-        .map_err(|_| malformed("vcss", "CSS payload is not valid UTF-8"))?;
-    let mut sheet = parse_css_in(css_text, budget)?;
-    sheet.crc32 = crc32;
-    sheet.images = images;
     Ok(sheet)
+}
+
+fn source_locations(
+    root: &Value,
+    text_len: usize,
+    budget: &mut Budget,
+) -> Result<Vec<SourceLocation>> {
+    let Some(table) = root.get("DBITSLC") else {
+        return Ok(Vec::new());
+    };
+    let rows = table
+        .as_array()
+        .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
+        .ok_or_else(|| malformed("vcss", "invalid source map table"))?;
+    budget.slots::<SourceLocation>(rows.len())?;
+    let mut output = Vec::with_capacity(rows.len());
+    let mut previous = 0;
+    for row in rows {
+        let Some([offset, line, column]) = row.as_array() else {
+            return Err(malformed(
+                "vcss",
+                "source location must have three integers",
+            ));
+        };
+        let number = |v: &Value| {
+            v.as_u64()
+                .and_then(|i| u32::try_from(i).ok())
+                .ok_or_else(|| malformed("vcss", "invalid source location"))
+        };
+        let offset = number(offset)?;
+        if offset < previous || offset as usize > text_len {
+            return Err(malformed(
+                "vcss",
+                "source location outside the compiled CSS",
+            ));
+        }
+        output.push(SourceLocation {
+            offset,
+            line: number(line)?,
+            column: number(column)?,
+        });
+        previous = offset;
+    }
+    Ok(output)
 }
 
 /// Parses raw Panorama CSS text into a [`Stylesheet`].
@@ -1026,5 +1051,48 @@ fn classify_pseudo(name: &str, budget: &mut Budget) -> Result<PseudoClass> {
         let lower = name.to_ascii_lowercase();
         budget.string_of(lower.len())?;
         Ok(PseudoClass::Other(lower))
+    }
+}
+
+#[cfg(test)]
+mod source_map_tests {
+    use super::*;
+
+    #[test]
+    fn source_rows_keep_compiled_byte_offsets_and_original_line_breaks() {
+        let table = |rows: Vec<Vec<i32>>| {
+            Value::object([(
+                "DBITSLC",
+                Value::from_array(rows.into_iter().map(Value::from_array)),
+            )])
+        };
+        let read =
+            |rows: Vec<Vec<i32>>, budget: &mut Budget| source_locations(&table(rows), 8, budget);
+        let rows = vec![vec![0, 4, 12], vec![8, 2, 0]];
+        let mapped = read(rows.clone(), &mut Budget::default()).unwrap();
+        assert_eq!(
+            mapped,
+            [
+                SourceLocation {
+                    offset: 0,
+                    line: 4,
+                    column: 12
+                },
+                SourceLocation {
+                    offset: 8,
+                    line: 2,
+                    column: 0
+                }
+            ]
+        );
+        assert!(read(rows, &mut Budget::new(2)).is_err());
+        for rows in [
+            vec![vec![1, 1]],
+            vec![vec![0, -1, 0]],
+            vec![vec![9, 1, 0]],
+            vec![vec![7, 1, 0], vec![2, 2, 0]],
+        ] {
+            assert!(read(rows, &mut Budget::default()).is_err());
+        }
     }
 }

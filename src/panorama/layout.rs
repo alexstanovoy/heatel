@@ -1,3 +1,4 @@
+use super::{SourceKind, source_from_resource};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
@@ -10,9 +11,9 @@ pub const MAX_PANELS: usize = 65_536;
 /// Most attributes or classes allowed on one panel.
 pub const MAX_ATTRIBUTES_PER_PANEL: usize = 256;
 /// Most stylesheet or script includes allowed in one layout file.
-const MAX_INCLUDES: usize = 1024;
+pub(super) const MAX_INCLUDES: usize = 1024;
 /// Most snippets allowed in one layout file.
-const MAX_SNIPPETS: usize = 4096;
+pub(super) const MAX_SNIPPETS: usize = 4096;
 
 /// A compiled Panorama layout (`.vxml_c`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,19 +21,32 @@ const MAX_SNIPPETS: usize = 4096;
 pub struct Layout {
     /// Stylesheets referenced from `<styles><include .../></styles>`, in document order.
     pub styles: Vec<StyleInclude>,
-    /// Scripts referenced from `<scripts><include .../></scripts>`, in document order.
-    pub scripts: Vec<String>,
+    /// Script includes and inline `<script>` bodies in document order.
+    pub scripts: Vec<Script>,
     /// Reusable `<snippets><snippet name="...">...</snippet></snippets>` definitions.
     pub snippets: Vec<Snippet>,
     /// Top-level panel tree, when the layout declares one.
     pub root: Option<Panel>,
 }
 
+/// An included or inline layout script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(untagged))]
+pub enum Script {
+    /// An include path, with the same resolution rules as [`StyleInclude::path`].
+    Include(String),
+    /// Code authored directly in the layout.
+    Inline {
+        /// The script body, including its original whitespace.
+        body: String,
+    },
+}
+
 /// A `<include src="..."/>` entry inside `<styles>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 pub struct StyleInclude {
-    /// Compiled or passthrough resource path (e.g. `panorama/styles/dashboard.vcss`).
+    /// A compiled resource path (e.g. `panorama/styles/dashboard.vcss`) or a `file://` passthrough URI.
     pub path: String,
 }
 
@@ -93,12 +107,13 @@ pub fn read_layout_in(bytes: &[u8], budget: &mut Budget) -> Result<Layout> {
     layout_from_resource(&resource, budget)
 }
 
-/// Decodes the `LaCo` AST block of an already-parsed `.vxml_c` [`Resource`].
+/// Decodes the `LaCo` AST or legacy XML DATA of an already-parsed `.vxml_c` [`Resource`].
 pub fn layout_from_resource(resource: &Resource<'_>, budget: &mut Budget) -> Result<Layout> {
-    let doc = resource
-        .kv3_in(b"LaCo", budget)
-        .ok_or_else(|| malformed("vxml", "missing LaCo block"))??;
-    layout_from_kv3(&doc.root, budget)
+    if let Some(doc) = resource.kv3_in(b"LaCo", budget) {
+        return layout_from_kv3(&doc?.root, budget);
+    }
+    let source = source_from_resource(resource, SourceKind::Layout, budget)?;
+    super::xml::layout(source.text, budget)
 }
 
 /// Walks a decoded `LaCo` KV3 root value (`m_AST.m_pRoot`) into a [`Layout`].
@@ -119,13 +134,18 @@ pub fn layout_from_kv3(root: &Value, budget: &mut Budget) -> Result<Layout> {
 
     let mut layout = Layout::default();
     let mut panel_count = 0usize;
-    for child in node_children(ast_root) {
+    for child in node_children(ast_root, budget)? {
         let Some(node_type) = child.str_field("eType") else {
             continue;
         };
         match node_type {
             "STYLES" => read_style_includes(child, &mut layout.styles, budget)?,
-            "SCRIPTS" => read_script_includes(child, &mut layout.scripts, budget)?,
+            "SCRIPTS" => {
+                for script in node_children(child, budget)? {
+                    read_script(script, &mut layout.scripts, budget)?;
+                }
+            }
+            "SCRIPT_BODY" => read_script(child, &mut layout.scripts, budget)?,
             "SNIPPETS" => read_snippets(child, &mut layout.snippets, &mut panel_count, budget)?,
             "PANEL" => {
                 let panel = read_panel(child, 0, &mut panel_count, budget)?;
@@ -137,21 +157,36 @@ pub fn layout_from_kv3(root: &Value, budget: &mut Budget) -> Result<Layout> {
     Ok(layout)
 }
 
-fn node_children(node: &Value) -> impl Iterator<Item = &Value> {
+fn node_children<'a>(
+    node: &'a Value,
+    budget: &mut Budget,
+) -> Result<impl Iterator<Item = &'a Value> + use<'a>> {
     let single = node.get("child").into_iter();
-    let many = node.array("vecChildren").iter();
-    single.chain(many)
+    let many = node.array("vecChildren");
+    let count = many.len().saturating_add(single.len());
+    if count > MAX_PANELS {
+        return Err(malformed("vxml", "too many children in a layout node"));
+    }
+    budget.bytes(count)?;
+    Ok(single.chain(many.iter()))
 }
 
-fn read_include_path(node: &Value) -> Option<&str> {
-    for child in node_children(node) {
-        if let Some(name) = child.str_field("name")
-            && !name.is_empty()
-        {
-            return Some(name);
-        }
+fn reference_value(node: &Value, budget: &mut Budget) -> Result<String> {
+    let name = node.str_field("name").unwrap_or_default();
+    if node.str_field("eType") == Some("REFERENCE_PASSTHROUGH") {
+        budget.string_of(name.len().saturating_add(7))?;
+        Ok(format!("file://{name}"))
+    } else {
+        budget.copy(name)
     }
-    node.str_field("name").filter(|s| !s.is_empty())
+}
+
+fn read_include_path(node: &Value, budget: &mut Budget) -> Result<Option<String>> {
+    node_children(node, budget)?
+        .chain(std::iter::once(node))
+        .find(|n| n.str_field("name").is_some_and(|s| !s.is_empty()))
+        .map(|n| reference_value(n, budget))
+        .transpose()
 }
 
 fn read_style_includes(
@@ -159,11 +194,11 @@ fn read_style_includes(
     out: &mut Vec<StyleInclude>,
     budget: &mut Budget,
 ) -> Result<()> {
-    for child in node_children(styles_node) {
+    for child in node_children(styles_node, budget)? {
         if child.str_field("eType") != Some("INCLUDE") {
             continue;
         }
-        let Some(path) = read_include_path(child) else {
+        let Some(path) = read_include_path(child, budget)? else {
             continue;
         };
         if out.len() >= MAX_INCLUDES {
@@ -173,34 +208,29 @@ fn read_style_includes(
             ));
         }
         budget.slots::<StyleInclude>(1)?;
-        out.push(StyleInclude {
-            path: budget.copy(path)?,
-        });
+        out.push(StyleInclude { path });
     }
     Ok(())
 }
 
-fn read_script_includes(
-    scripts_node: &Value,
-    out: &mut Vec<String>,
-    budget: &mut Budget,
-) -> Result<()> {
-    for child in node_children(scripts_node) {
-        if child.str_field("eType") != Some("INCLUDE") {
-            continue;
+fn read_script(node: &Value, out: &mut Vec<Script>, budget: &mut Budget) -> Result<()> {
+    let script = match node.str_field("eType") {
+        Some("INCLUDE") => {
+            let Some(path) = read_include_path(node, budget)? else {
+                return Ok(());
+            };
+            Script::Include(path)
         }
-        let Some(path) = read_include_path(child) else {
-            continue;
-        };
-        if out.len() >= MAX_INCLUDES {
-            return Err(malformed(
-                "vxml",
-                format!("more than {MAX_INCLUDES} script includes"),
-            ));
-        }
-        budget.slots::<String>(1)?;
-        out.push(budget.copy(path)?);
+        Some("SCRIPT_BODY") => Script::Inline {
+            body: budget.copy(node.str_field("name").unwrap_or_default())?,
+        },
+        _ => return Ok(()),
+    };
+    if out.len() >= MAX_INCLUDES {
+        return Err(malformed("vxml", "too many layout scripts"));
     }
+    budget.slots::<Script>(1)?;
+    out.push(script);
     Ok(())
 }
 
@@ -210,7 +240,7 @@ fn read_snippets(
     panel_count: &mut usize,
     budget: &mut Budget,
 ) -> Result<()> {
-    for child in node_children(snippets_node) {
+    for child in node_children(snippets_node, budget)? {
         if child.str_field("eType") != Some("SNIPPET") {
             continue;
         }
@@ -221,7 +251,8 @@ fn read_snippets(
             ));
         }
         let name = child.str_field("name").unwrap_or_default();
-        let Some(panel_node) = node_children(child).find(|n| n.str_field("eType") == Some("PANEL"))
+        let Some(panel_node) =
+            node_children(child, budget)?.find(|n| n.str_field("eType") == Some("PANEL"))
         else {
             continue;
         };
@@ -265,7 +296,7 @@ fn read_panel(
         children: Vec::new(),
     };
 
-    for child in node_children(node) {
+    for child in node_children(node, budget)? {
         let Some(node_type) = child.str_field("eType") else {
             continue;
         };
@@ -274,38 +305,12 @@ fn read_panel(
                 let Some(attr_name) = child.str_field("name").filter(|s| !s.is_empty()) else {
                     continue;
                 };
-                let attr_val = child
+                let value = child
                     .get("child")
-                    .and_then(|v| v.str_field("name"))
+                    .map(|n| reference_value(n, budget))
+                    .transpose()?
                     .unwrap_or_default();
-                if attr_name == "id" {
-                    if !attr_val.is_empty() {
-                        panel.id = Some(budget.copy(attr_val)?);
-                    }
-                } else if attr_name == "class" {
-                    for class_name in attr_val.split_ascii_whitespace() {
-                        if panel.classes.len() >= MAX_ATTRIBUTES_PER_PANEL {
-                            return Err(malformed(
-                                "vxml",
-                                format!("panel has more than {MAX_ATTRIBUTES_PER_PANEL} classes"),
-                            ));
-                        }
-                        budget.slots::<String>(1)?;
-                        panel.classes.push(budget.copy(class_name)?);
-                    }
-                } else {
-                    if panel.attributes.len() >= MAX_ATTRIBUTES_PER_PANEL {
-                        return Err(malformed(
-                            "vxml",
-                            format!("panel has more than {MAX_ATTRIBUTES_PER_PANEL} attributes"),
-                        ));
-                    }
-                    budget.slots::<Attribute>(1)?;
-                    panel.attributes.push(Attribute {
-                        name: budget.copy(attr_name)?,
-                        value: budget.copy(attr_val)?,
-                    });
-                }
+                set_attribute(&mut panel, attr_name, value, budget)?;
             }
             "PANEL" => {
                 panel
@@ -316,4 +321,39 @@ fn read_panel(
         }
     }
     Ok(panel)
+}
+
+pub(super) fn set_attribute(
+    panel: &mut Panel,
+    name: &str,
+    value: String,
+    budget: &mut Budget,
+) -> Result<()> {
+    match name {
+        "id" => {
+            if !value.is_empty() {
+                panel.id = Some(value);
+            }
+        }
+        "class" => {
+            for class in value.split_ascii_whitespace() {
+                if panel.classes.len() >= MAX_ATTRIBUTES_PER_PANEL {
+                    return Err(malformed("vxml", "too many panel classes"));
+                }
+                budget.slots::<String>(1)?;
+                panel.classes.push(budget.copy(class)?);
+            }
+        }
+        _ => {
+            if panel.attributes.len() >= MAX_ATTRIBUTES_PER_PANEL {
+                return Err(malformed("vxml", "too many panel attributes"));
+            }
+            budget.slots::<Attribute>(1)?;
+            panel.attributes.push(Attribute {
+                name: budget.copy(name)?,
+                value,
+            });
+        }
+    }
+    Ok(())
 }

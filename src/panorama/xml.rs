@@ -1,0 +1,385 @@
+//! Legacy VXML stores UTF-8 markup in DATA. Parse the layout vocabulary directly;
+//! external entities and DTDs are outside the resource format.
+use crate::{
+    Budget,
+    error::{Result, malformed},
+};
+
+use super::{
+    Layout, MAX_ATTRIBUTES_PER_PANEL, MAX_LAYOUT_DEPTH, MAX_PANELS, Panel, Script, Snippet,
+    StyleInclude,
+    layout::{MAX_INCLUDES, MAX_SNIPPETS, set_attribute},
+};
+
+struct Element<'a> {
+    name: &'a str,
+    attributes: Vec<(&'a str, String)>,
+    children: Vec<Element<'a>>,
+    body: String,
+}
+
+impl Element<'_> {
+    fn take_attribute(&mut self, key: &str) -> Option<String> {
+        let i = self.attributes.iter().position(|(name, _)| *name == key)?;
+        Some(self.attributes.swap_remove(i).1)
+    }
+
+    fn include(mut self) -> Result<String> {
+        let mut path = self
+            .take_attribute("src")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| malformed("vxml", "include missing src"))?;
+        if path.starts_with("s2r://") {
+            path.drain(..6);
+        }
+        Ok(path)
+    }
+
+    fn panel(self, budget: &mut Budget) -> Result<Panel> {
+        budget.slots::<Panel>(self.children.len())?;
+        let mut panel = Panel {
+            kind: budget.copy(self.name)?,
+            children: Vec::with_capacity(self.children.len()),
+            ..Panel::default()
+        };
+        for (name, value) in self.attributes {
+            set_attribute(&mut panel, name, value, budget)?;
+        }
+        for child in self.children {
+            panel.children.push(child.panel(budget)?);
+        }
+        Ok(panel)
+    }
+}
+
+struct Parser<'a, 'b> {
+    rest: &'a str,
+    budget: &'b mut Budget,
+    nodes: usize,
+}
+
+impl<'a> Parser<'a, '_> {
+    fn eat(&mut self, prefix: &str) -> bool {
+        let Some(rest) = self.rest.strip_prefix(prefix) else {
+            return false;
+        };
+        self.rest = rest;
+        true
+    }
+
+    fn require(&mut self, token: &str) -> Result<()> {
+        if !self.eat(token) {
+            return Err(malformed("vxml", format!("expected {token}")));
+        }
+        Ok(())
+    }
+
+    fn until(&mut self, end: &str) -> Result<&'a str> {
+        let (part, rest) = self
+            .rest
+            .split_once(end)
+            .ok_or_else(|| malformed("vxml", "unterminated XML construct"))?;
+        self.rest = rest;
+        Ok(part)
+    }
+
+    fn whitespace(&mut self) {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\r', '\n']);
+    }
+
+    fn misc(&mut self) -> Result<bool> {
+        if self.eat("<!--") {
+            let comment = self.until("-->")?;
+            if comment.contains("--") {
+                return Err(malformed("vxml", "invalid XML comment"));
+            }
+        } else if self.eat("<?") {
+            self.until("?>")?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn name(&mut self) -> Result<&'a str> {
+        let len = self
+            .rest
+            .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.')))
+            .unwrap_or(self.rest.len());
+        let (name, rest) = self.rest.split_at(len);
+        if !name.starts_with(|ch: char| ch.is_alphabetic() || matches!(ch, '_' | ':')) {
+            return Err(malformed("vxml", "invalid XML name"));
+        }
+        self.rest = rest;
+        Ok(name)
+    }
+
+    fn attributes(&mut self) -> Result<Vec<(&'a str, String)>> {
+        let mut attributes = Vec::new();
+        loop {
+            let before = self.rest.len();
+            self.whitespace();
+            if self.rest.starts_with(['/', '>']) {
+                break;
+            }
+            if self.rest.len() == before || attributes.len() >= MAX_ATTRIBUTES_PER_PANEL {
+                return Err(malformed("vxml", "invalid or excessive XML attributes"));
+            }
+            let name = self.name()?;
+            if attributes.iter().any(|(prior, _)| *prior == name) {
+                return Err(malformed("vxml", "duplicate XML attribute"));
+            }
+            self.whitespace();
+            self.require("=")?;
+            self.whitespace();
+            let quote = if self.eat("\"") {
+                "\""
+            } else {
+                self.require("'")?;
+                "'"
+            };
+            let raw = self.until(quote)?;
+            if raw.contains('<') {
+                return Err(malformed("vxml", "unescaped < in attribute"));
+            }
+            self.budget.slots::<(&str, String)>(1)?;
+            attributes.push((name, unescape(raw, self.budget)?));
+        }
+        Ok(attributes)
+    }
+
+    fn element(&mut self, depth: usize) -> Result<Element<'a>> {
+        if depth > MAX_LAYOUT_DEPTH || self.nodes >= MAX_PANELS {
+            return Err(malformed("vxml", "too many XML elements or nesting levels"));
+        }
+        self.nodes += 1;
+        self.budget.slots::<Element>(1)?;
+        self.require("<")?;
+        let name = self.name()?;
+        let attributes = self.attributes()?;
+        let mut element = Element {
+            name,
+            attributes,
+            children: Vec::new(),
+            body: String::new(),
+        };
+        if self.eat("/>") {
+            return Ok(element);
+        }
+        self.require(">")?;
+        loop {
+            if self.eat("</") {
+                if self.name()? != name {
+                    return Err(malformed("vxml", "mismatched XML close tag"));
+                }
+                self.whitespace();
+                self.require(">")?;
+                return Ok(element);
+            }
+            if self.misc()? {
+                continue;
+            }
+            if self.eat("<![CDATA[") {
+                let text = self.until("]]>")?;
+                if name != "script" {
+                    return Err(malformed("vxml", "CDATA outside a script"));
+                }
+                self.budget.bytes(text.len())?;
+                element.body.push_str(text);
+            } else if self.rest.starts_with('<') {
+                if name == "script" {
+                    return Err(malformed("vxml", "element inside a script"));
+                }
+                element.children.push(self.element(depth + 1)?);
+            } else {
+                let end = self
+                    .rest
+                    .find('<')
+                    .ok_or_else(|| malformed("vxml", "missing XML close tag"))?;
+                let (part, rest) = self.rest.split_at(end);
+                self.rest = rest;
+                if name == "script" {
+                    let text = unescape(part, self.budget)?;
+                    self.budget.bytes(text.len())?;
+                    element.body.push_str(&text);
+                } else if !part.trim().is_empty() {
+                    return Err(malformed("vxml", "unexpected text in a layout element"));
+                }
+            }
+        }
+    }
+
+    fn skip_prolog(&mut self) -> Result<()> {
+        self.whitespace();
+        while self.misc()? {
+            self.whitespace();
+        }
+        Ok(())
+    }
+}
+
+fn unescape(raw: &str, budget: &mut Budget) -> Result<String> {
+    if !raw.contains('&') {
+        return budget.copy(raw);
+    }
+    budget.string_of(raw.len())?;
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((plain, entity)) = rest.split_once('&') {
+        out.push_str(plain);
+        let (name, tail) = entity
+            .split_once(';')
+            .ok_or_else(|| malformed("vxml", "unterminated entity"))?;
+        let character = match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let n = if let Some(hex) = name.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    name.strip_prefix('#').and_then(|v| v.parse::<u32>().ok())
+                };
+                n.and_then(char::from_u32)
+                    .filter(|ch| {
+                        matches!(*ch, '\t' | '\r' | '\n')
+                            || *ch >= ' ' && !matches!(*ch, '\u{fffe}' | '\u{ffff}')
+                    })
+                    .ok_or_else(|| malformed("vxml", "invalid XML character reference"))?
+            }
+        };
+        out.push(character);
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn push<T>(out: &mut Vec<T>, value: T, max: usize, budget: &mut Budget) -> Result<()> {
+    if out.len() >= max {
+        return Err(malformed("vxml", "too many layout entries"));
+    }
+    budget.slots::<T>(1)?;
+    out.push(value);
+    Ok(())
+}
+
+pub(super) fn layout(text: &str, budget: &mut Budget) -> Result<Layout> {
+    let mut parser = Parser {
+        rest: text.trim_start_matches('\u{feff}'),
+        budget,
+        nodes: 0,
+    };
+    parser.skip_prolog()?;
+    let root = parser.element(0)?;
+    parser.skip_prolog()?;
+    if root.name != "root" || !parser.rest.is_empty() {
+        return Err(malformed("vxml", "expected one layout root"));
+    }
+    let mut layout = Layout::default();
+    for element in root.children {
+        match element.name {
+            "styles" => {
+                for include in element.children.into_iter().filter(|e| e.name == "include") {
+                    push(
+                        &mut layout.styles,
+                        StyleInclude {
+                            path: include.include()?,
+                        },
+                        MAX_INCLUDES,
+                        budget,
+                    )?;
+                }
+            }
+            "scripts" => {
+                for child in element.children {
+                    let script = match child.name {
+                        "include" => Script::Include(child.include()?),
+                        "script" => Script::Inline { body: child.body },
+                        _ => continue,
+                    };
+                    push(&mut layout.scripts, script, MAX_INCLUDES, budget)?;
+                }
+            }
+            "script" => push(
+                &mut layout.scripts,
+                Script::Inline { body: element.body },
+                MAX_INCLUDES,
+                budget,
+            )?,
+            "snippets" => {
+                for mut snippet in element.children.into_iter().filter(|e| e.name == "snippet") {
+                    let name = snippet.take_attribute("name").unwrap_or_default();
+                    if let Some(child) = snippet.children.into_iter().next() {
+                        let panel = child.panel(budget)?;
+                        push(
+                            &mut layout.snippets,
+                            Snippet { name, panel },
+                            MAX_SNIPPETS,
+                            budget,
+                        )?;
+                    }
+                }
+            }
+            _ => layout.root = Some(element.panel(budget)?),
+        }
+    }
+    Ok(layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_xml_preserves_panel_hierarchy_resource_schemes_and_script_bodies() {
+        let text = r#"<?xml version="1.0"?><root><!-- ok -->
+            <styles><include src="s2r://base.vcss"/><include src="file://plain.css"/></styles>
+            <scripts><include src="s2r://menu.vjs"/><script><![CDATA[a < b && c]]></script></scripts>
+            <snippets><snippet name="one"><Label class="part"/></snippet></snippets>
+            <Panel id="p" class="a b"><Label text="&#x3bb; &amp; &#65;"/></Panel></root>"#;
+        let parsed = layout(text, &mut Budget::default()).unwrap();
+        assert_eq!(parsed.styles[0].path, "base.vcss");
+        assert_eq!(parsed.styles[1].path, "file://plain.css");
+        assert_eq!(
+            parsed.scripts,
+            [
+                Script::Include("menu.vjs".into()),
+                Script::Inline {
+                    body: "a < b && c".into()
+                }
+            ]
+        );
+        assert_eq!(parsed.snippets[0].panel.classes, ["part"]);
+        let panel = parsed.root.unwrap();
+        assert_eq!(panel.id.as_deref(), Some("p"));
+        assert_eq!(panel.classes, ["a", "b"]);
+        assert_eq!(panel.children[0].attr("text"), Some("λ & A"));
+        assert!(layout(text, &mut Budget::new(10)).is_err());
+    }
+
+    #[test]
+    fn xml_rejects_truncation_invalid_entities_duplicate_attributes_and_excessive_depth() {
+        let text = "<root><styles><include src='s2r://a'/></styles></root>";
+        for end in 0..text.len() {
+            assert!(layout(&text[..end], &mut Budget::default()).is_err());
+        }
+        for text in [
+            "<root><P></root></P>",
+            "<root><P a='&xx;'/></root>",
+            "<root><P a='1' a='2'/></root>",
+            "<!DOCTYPE root><root/>",
+            "<root/><root/>",
+        ] {
+            assert!(layout(text, &mut Budget::default()).is_err(), "{text}");
+        }
+        let deep = format!(
+            "<root>{}{}</root>",
+            "<P>".repeat(MAX_LAYOUT_DEPTH + 1),
+            "</P>".repeat(MAX_LAYOUT_DEPTH + 1)
+        );
+        assert!(layout(&deep, &mut Budget::default()).is_err());
+    }
+}
