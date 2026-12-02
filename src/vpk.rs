@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::hash::BuildHasher;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 use foldhash::fast::RandomState;
 use hashbrown::HashTable;
@@ -8,6 +8,12 @@ use crate::budget::Budget;
 use crate::bytes::Cursor;
 use crate::error::{Error, Result, malformed};
 use crate::source::Source;
+
+mod digest;
+mod integrity;
+mod rsa;
+
+use integrity::{Integrity, Sections};
 
 const SIGNATURE: u32 = 0x55AA_1234;
 /// `archive_index` of an entry whose bytes follow the directory tree in the directory file itself.
@@ -28,12 +34,13 @@ const MAX_ENTRY_LEN: usize = 512 << 20;
 /// 388 000 entries cost no allocation each.
 pub struct Vpk {
     dir_path: String,
-    /// `pak01` of `pak01_dir.vpk`: the parts are `pak01_000.vpk`, ...; `None` for a single file.
-    part_prefix: Option<String>,
+    /// Length of the package basename with `.vpk` and `_dir` removed.
+    part_prefix_len: usize,
     /// Where entries stored in the directory file start: right after the tree.
     data_start: u64,
     /// Declared length of the inline archive data section for VPK v2 (`None` for v1).
     inline_data_len: Option<u64>,
+    integrity: Integrity,
     tree: Box<[u8]>,
     files: Vec<Record>,
     index: Index,
@@ -60,7 +67,7 @@ pub struct Entry<'a> {
 }
 
 impl Vpk {
-    /// Reads the header and directory tree of the package at `dir_path` in `src`.
+    /// Reads the package directory at `dir_path` in `src` and checks its v2 footer.
     pub fn open(src: &(impl Source + ?Sized), dir_path: &str) -> Result<Self> {
         Self::open_in(
             src,
@@ -69,26 +76,35 @@ impl Vpk {
         )
     }
 
-    /// Like [`open`](Self::open), charging the directory tree and index to `budget` before
-    /// allocating.
+    /// Like [`open`](Self::open), charging the directory, index, and integrity data to `budget`.
+    /// Unsigned packages without chunk hashes retain the directory MD5 result for inspection
+    /// with [`Self::verify_directory_md5`].
     pub fn open_in(
         src: &(impl Source + ?Sized),
         dir_path: &str,
         budget: &mut Budget,
     ) -> Result<Self> {
         let size = src.size(dir_path)?;
-        let head = src.read_at(dir_path, 0, size.min(28) as usize)?;
-        let (header_len, tree_len, inline_data_len) = parse_header(&head, size, dir_path)?;
+        let head_len = size.min(28) as usize;
+        budget.bytes(head_len)?;
+        let head = src.read_at(dir_path, 0, head_len)?;
+        let (header_len, tree_len, sections) = parse_header(&head, size, dir_path)?;
         budget.bytes(tree_len)?;
         let tree = src.read_at(dir_path, header_len, tree_len)?;
-        let part_prefix = dir_path.strip_suffix("_dir.vpk").map(str::to_owned);
+        let integrity = match &sections {
+            Some(sections) => Integrity::read(src, dir_path, &head, &tree, sections, budget)?,
+            None => Integrity::default(),
+        };
         let hasher = RandomState::default();
         let (files, index) = index_tree(&tree, &hasher, budget)?;
+        let prefix = strip_ascii_suffix(dir_path, ".vpk");
+        let part_prefix_len = strip_ascii_suffix(prefix, "_dir").len();
         Ok(Self {
-            dir_path: dir_path.to_owned(),
-            part_prefix,
+            dir_path: budget.copy(dir_path)?,
+            part_prefix_len,
             data_start: header_len + tree_len as u64,
-            inline_data_len,
+            inline_data_len: sections.map(|s| s.inline.end - s.inline.start),
+            integrity,
             tree: tree.into_boxed_slice(),
             files,
             index,
@@ -111,21 +127,17 @@ impl Vpk {
         self.files.is_empty()
     }
 
-    /// The entry at `path` (`models/heroes/pudge/pudge.vmdl_c`), compared byte for byte; a `\`
-    /// separates directories too, as in the world's node references.
+    /// The entry at `path` (`models/heroes/pudge/pudge.vmdl_c`). ASCII case and the choice of
+    /// slash or backslash are ignored, as are leading separators.
     pub fn get(&self, path: &str) -> Option<Entry<'_>> {
-        let path: Cow<str> = if path.contains('\\') {
-            path.replace('\\', "/").into()
-        } else {
-            path.into()
-        };
-        let path = path.as_ref();
-        let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+        let path = path.trim_start_matches(['/', '\\']);
+        let (dir, file) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
         let (name, ext) = file.rsplit_once('.').unwrap_or((file, ""));
-        let hash = self.hasher.hash_one((dir, name, ext));
+        let key = path_key(dir, name, ext);
+        let hash = self.hasher.hash_one(key);
         let &(_, i) = self.index.find(hash, |&(h, i)| {
             let entry = self.entry(i);
-            h == hash && entry.name() == name && entry.dir() == dir && entry.ext() == ext
+            h == hash && path_key(entry.dir(), entry.name(), entry.ext()) == key
         })?;
         Some(self.entry(i))
     }
@@ -180,6 +192,9 @@ impl Vpk {
         entry: Entry<'_>,
         budget: &mut Budget,
     ) -> Result<Vec<u8>> {
+        if !std::ptr::eq(self, entry.vpk) {
+            return Err(malformed("VPK entry", "entry belongs to another package"));
+        }
         let len = entry.archive_len() as usize;
         let preload = entry.preload();
         let Some(total) = len
@@ -200,6 +215,9 @@ impl Vpk {
         let tail = if len == 0 {
             Vec::new()
         } else {
+            if !preload.is_empty() {
+                budget.check_peak(len)?;
+            }
             let (part, offset) = self.location(entry, len)?;
             src.read_at(&part, offset, len)?
         };
@@ -216,11 +234,37 @@ impl Vpk {
                 actual,
             });
         }
+        if self.inline_data_len.is_some_and(|len| len != 0) {
+            self.verify_directory_md5()?;
+        }
         Ok(data)
     }
 
+    /// Reports any directory checksum error recorded when opening an unsigned v2 package
+    /// without chunk hashes. For inline payloads, reads report this error after the member CRC.
+    pub fn verify_directory_md5(&self) -> Result<()> {
+        self.integrity.check_directory_checksum(&self.dir_path)
+    }
+
+    /// Checks the MD5 records for a numbered archive using bounded scratch space. Regular package
+    /// reads use member CRCs, which allow a single range request per numbered member.
+    pub fn verify_numbered_md5_in(
+        &self,
+        src: &(impl Source + ?Sized),
+        archive: u16,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        if archive == IN_DIR_FILE {
+            return Err(malformed("VPK", "expected a numbered archive index"));
+        }
+        let path = self.part_path(archive);
+        let size = src.size(&path)?;
+        self.integrity
+            .verify_archive(src, &path, archive, 0..size, budget)
+    }
+
     /// The file and offset holding the entry's archive bytes.
-    fn location(&self, entry: Entry<'_>, len: usize) -> Result<(String, u64)> {
+    fn location(&self, entry: Entry<'_>, len: usize) -> Result<(Cow<'_, str>, u64)> {
         let archive = entry.archive_index();
         if archive == IN_DIR_FILE {
             let rel = u64::from(entry.archive_offset());
@@ -247,22 +291,21 @@ impl Vpk {
                     format!("{}: inline offset overflows", entry.path()),
                 )
             })?;
-            return Ok((self.dir_path.clone(), abs));
+            return Ok((Cow::Borrowed(&self.dir_path), abs));
         }
-        let prefix = self.part_prefix.as_ref().ok_or_else(|| {
-            malformed(
-                "VPK entry",
-                format!("{}: part {archive} of a single-file package", entry.path()),
-            )
-        })?;
         Ok((
-            format!("{prefix}_{archive:03}.vpk"),
+            Cow::Owned(self.part_path(archive)),
             u64::from(entry.archive_offset()),
         ))
     }
+
+    fn part_path(&self, archive: u16) -> String {
+        let prefix = &self.dir_path[..self.part_prefix_len];
+        format!("{prefix}_{archive:03}.vpk")
+    }
 }
 
-fn parse_header(head: &[u8], size: u64, dir_path: &str) -> Result<(u64, usize, Option<u64>)> {
+fn parse_header(head: &[u8], size: u64, dir_path: &str) -> Result<(u64, usize, Option<Sections>)> {
     let mut header = Cursor::new(head, "VPK header");
     let signature = header.u32()?;
     let version = header.u32()?;
@@ -279,45 +322,84 @@ fn parse_header(head: &[u8], size: u64, dir_path: &str) -> Result<(u64, usize, O
             format!("{dir_path}: directory tree of {tree_len} bytes exceeds {MAX_TREE_LEN}"),
         ));
     }
-    match version {
-        1 => {
-            let end = 12u64.checked_add(tree_len as u64);
-            if end.is_none_or(|end| end > size) {
-                return Err(malformed(
-                    "VPK header",
-                    format!("{dir_path}: directory tree extends past EOF ({size})"),
-                ));
-            }
-            Ok((12, tree_len, None))
+    let header_len = match version {
+        1 => 12u64,
+        2 => 28,
+        _ => {
+            return Err(malformed(
+                "VPK header",
+                format!("{dir_path}: version {version}"),
+            ));
         }
-        2 => {
-            let file_data_len = u64::from(header.u32()?);
-            let archive_md5_len = u64::from(header.u32()?);
-            let other_md5_len = u64::from(header.u32()?);
-            let signature_len = u64::from(header.u32()?);
-            let total = [
-                28u64,
-                tree_len as u64,
-                file_data_len,
-                archive_md5_len,
-                other_md5_len,
-                signature_len,
-            ]
-            .into_iter()
-            .try_fold(0u64, u64::checked_add);
-            if total.is_none_or(|end| end > size) {
-                return Err(malformed(
-                    "VPK header",
-                    format!("{dir_path}: v2 sections extend past EOF ({size})"),
-                ));
+    };
+    let data_start = header_len
+        .checked_add(tree_len as u64)
+        .filter(|&end| end <= size)
+        .ok_or_else(|| {
+            malformed(
+                "VPK header",
+                format!("{dir_path}: directory tree extends past EOF"),
+            )
+        })?;
+    let sections = (version == 2)
+        .then(|| Sections::read(&mut header, data_start, size))
+        .transpose()?;
+    Ok((header_len, tree_len, sections))
+}
+
+fn strip_ascii_suffix<'a>(name: &'a str, suffix: &str) -> &'a str {
+    name.split_at_checked(name.len().saturating_sub(suffix.len()))
+        .filter(|(_, end)| end.eq_ignore_ascii_case(suffix))
+        .map_or(name, |(start, _)| start)
+}
+
+/// Hash the same normalized bytes for directory insertion and lookup without making path copies.
+#[derive(Clone, Copy)]
+struct PathPart<'a>(&'a str);
+
+impl<'a> PathPart<'a> {
+    fn bytes(self) -> impl Iterator<Item = u8> + 'a {
+        self.0.bytes().map(|byte| {
+            if byte == b'\\' {
+                b'/'
+            } else {
+                byte.to_ascii_lowercase()
             }
-            Ok((28, tree_len, Some(file_data_len)))
-        }
-        _ => Err(malformed(
-            "VPK header",
-            format!("{dir_path}: version {version}"),
-        )),
+        })
     }
+}
+
+impl PartialEq for PathPart<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && (self.0 == other.0 || self.bytes().eq(other.bytes()))
+    }
+}
+
+impl Hash for PathPart<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.len());
+        let mut buffer = [0; 64];
+        let mut bytes = self.bytes();
+        for chunk in self.0.as_bytes().chunks(64) {
+            let folded = &mut buffer[..chunk.len()];
+            for (slot, byte) in folded.iter_mut().zip(&mut bytes) {
+                *slot = byte;
+            }
+            state.write(folded);
+        }
+    }
+}
+
+fn path_key<'a>(
+    dir: &'a str,
+    name: &'a str,
+    ext: &'a str,
+) -> (PathPart<'a>, PathPart<'a>, PathPart<'a>) {
+    (
+        PathPart(dir.trim_start_matches(['/', '\\'])),
+        PathPart(name),
+        PathPart(ext),
+    )
 }
 
 /// Walks the tree (extension → directory → name → record), checking every bound.
@@ -366,14 +448,17 @@ fn index_tree(
                 }
                 c.take(preload)?;
                 let name = text(name)?;
-                let hash = hasher.hash_one((dir, name, ext));
+                let key = path_key(dir, name, ext);
+                let hash = hasher.hash_one(key);
                 // Copies of one path share a hash and would make every insert walk all of them.
                 let listed = index.find(hash, |&(h, i)| {
                     let r = files[i as usize];
                     h == hash
-                        && string_at(tree, r.name) == name
-                        && string_at(tree, r.dir) == dir
-                        && string_at(tree, r.ext) == ext
+                        && path_key(
+                            string_at(tree, r.dir),
+                            string_at(tree, r.name),
+                            string_at(tree, r.ext),
+                        ) == key
                 });
                 if listed.is_some() {
                     return Err(malformed(
