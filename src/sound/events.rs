@@ -462,12 +462,17 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_that_is_a_range_string_is_refused_rather_than_played_at_full() {
-        let err = event_of("Test.Event", &[("volume", Value::String("0.8,1.0".into()))])
+    fn a_volume_range_preserves_both_endpoints() {
+        let event = event_of("Test.Event", &[("volume", Value::from("0.8,1.0"))])
+            .expect("authored volume range");
+        assert_eq!(event.volume, None);
+        assert_eq!(event.volume_range, Some((0.8, 1.0)));
+
+        let err = event_of("Test.Event", &[("volume", Value::from("0.8,invalid"))])
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("Test.Event") && err.contains("volume is not a number"),
+            err.contains("Test.Event") && err.contains("invalid volume or volume range"),
             "{err}"
         );
     }

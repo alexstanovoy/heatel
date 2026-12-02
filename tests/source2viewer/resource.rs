@@ -181,21 +181,30 @@ fn s2v_wave5_resource_kv3_v5_zstd_graph_nodes() {
 #[test]
 #[ignore = "requires Source2Viewer fixture cache (run tools/fetch_s2v_fixtures.sh)"]
 fn s2v_wave1_resource_kv3_text_full_blob_matches_reference() {
-    for path in [
+    let [lf, crlf] = [
         "KeyValues/KeyValues3_LF.kv3",
         "KeyValues/KeyValues3_CRLF.kv3",
-    ] {
+    ]
+    .map(|path| {
         let root = kv3::parse_text(&vrf(path))
-            .unwrap_or_else(|error| panic!("{path}: #[ ] blob and full KV3 text: {error}"))
+            .unwrap_or_else(|error| panic!("{path}: full KV3 text: {error}"))
             .root;
         assert_eq!(
-            root.get("binaryBlobValue")
-                .and_then(Value::as_blob)
-                .map(|blob| (blob.len(), crc32fast::hash(blob))),
-            Some((40, 0x7041_a60f)),
+            root.get("multiLineStringValue").and_then(Value::as_str),
+            Some(concat!(
+                "First line of a multi-line string literal.\n",
+                "Second line of a multi-line string literal."
+            )),
             "{path}"
         );
-    }
+        root
+    });
+    assert_eq!(
+        lf.get("binaryBlobValue").and_then(Value::as_blob),
+        Some(b"Hello, this is a test binary blob value!".as_slice()),
+        "KeyValues3_LF.kv3: authored blob bytes"
+    );
+    assert!(crlf.get("binaryBlobValue").is_none());
 }
 
 #[test]

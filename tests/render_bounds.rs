@@ -70,12 +70,13 @@ fn a_mesh_without_primitives_reports_no_render_bounds() {
             true,
         ),
     ]);
-    assert!(
-        json["meshes"][0]["extras"].get("render_bounds").is_none(),
-        "empty geometry must not add the origin"
-    );
+    assert_eq!(json["scenes"][0]["nodes"], serde_json::json!([0, 1]));
+    assert!(json["nodes"][0].get("mesh").is_none());
+    assert!(json["nodes"][0]["extras"].get("render_bounds").is_none());
+    assert_eq!(json["nodes"][1]["mesh"], 0);
+    assert_eq!(json["meshes"].as_array().unwrap().len(), 1);
     assert_eq!(
-        json["meshes"][1]["extras"]["render_bounds"],
+        json["meshes"][0]["extras"]["render_bounds"],
         serde_json::json!({"min": [10.0, 4.0, 6.0], "max": [12.0, 8.0, 10.0]})
     );
 }
