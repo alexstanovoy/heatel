@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::budget::Budget;
 use crate::error::Result;
-use crate::keyvalues::{Kv, ordered_localization_table, parse_kv, parse_kv_in, text};
+use crate::keyvalues::{Kv, decode_text, ordered_localization_table, parse_kv, parse_kv_in, text};
 
 const LOCALIZATION: &str = "resource/localization/abilities_english.txt";
 const PREFIX: &str = "dota_tooltip_ability_";
@@ -90,7 +90,7 @@ pub fn tooltips(
     localization: &[u8],
     scripts: &[&[u8]],
 ) -> Result<BTreeMap<String, Tooltip>> {
-    let loc = ordered_localization_table(text(localization)?);
+    let loc = ordered_localization_table(&decode_text(localization)?);
     let variables: HashMap<&str, &str> = loc
         .iter()
         .filter_map(|(k, v)| Some((k.strip_prefix(VARIABLE)?, v.as_str())))
@@ -1181,8 +1181,8 @@ impl TooltipCatalog {
     /// individual hero scripts. Ability localization and the first definition win on duplicates.
     /// Hero files can be loaded directly from the VPK's `scripts/npc/heroes` directory.
     pub fn read(abilities: &[u8], dota: &[u8], scripts: &[&[u8]]) -> Result<Self> {
-        let mut localization = ordered_localization_table(text(dota)?);
-        localization.extend(ordered_localization_table(text(abilities)?));
+        let mut localization = ordered_localization_table(&decode_text(dota)?);
+        localization.extend(ordered_localization_table(&decode_text(abilities)?));
         let mut output = Self {
             localization,
             ..Self::default()
@@ -1756,5 +1756,31 @@ mod tests {
         let before = inherited.clone();
         inherit_value(&mut inherited, &ScalingValue::default());
         assert_eq!(inherited, before);
+    }
+
+    #[test]
+    fn tooltip_readers_accept_utf16_localization() {
+        let bytes: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain(
+                r#""dota_tooltip_ability_item_test" "Test Item""#
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes),
+            )
+            .collect();
+        let wanted = Wanted {
+            names: vec!["item_test".into()],
+            heroes: Vec::new(),
+        };
+        assert_eq!(
+            tooltips(&wanted, &bytes, &[]).unwrap()["item_test"].name,
+            "Test Item"
+        );
+        assert!(
+            TooltipCatalog::read(&bytes, &[], &[])
+                .unwrap()
+                .localized("dota_tooltip_ability_item_test")
+                .is_some()
+        );
     }
 }

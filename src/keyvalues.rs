@@ -408,7 +408,7 @@ fn read_localization(text: &str, mut insert: impl FnMut(String, String)) {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
-        let line_end = bytes[at..]
+        let mut line_end = bytes[at..]
             .iter()
             .position(|&b| b == b'\n')
             .map_or(bytes.len(), |n| at + n);
@@ -426,13 +426,10 @@ fn read_localization(text: &str, mut insert: impl FnMut(String, String)) {
                 let value = value.replace("\\\"", "\"").replace("\\n", "\n");
                 insert(key.to_lowercase(), value);
                 if end > line_end {
-                    // Multi-line quoted value: jump past the line where the closing quote ended.
-                    at = bytes[end..]
+                    line_end = bytes[end..]
                         .iter()
                         .position(|&b| b == b'\n')
-                        .map_or(bytes.len(), |n| end + n + 1);
-                    cur = at;
-                    break;
+                        .map_or(bytes.len(), |n| end + n);
                 }
                 cur = end;
             } else {
@@ -454,13 +451,7 @@ fn read_localization(text: &str, mut insert: impl FnMut(String, String)) {
                 break;
             }
         }
-        if cur <= line_end {
-            at = if line_end < bytes.len() {
-                line_end + 1
-            } else {
-                bytes.len()
-            };
-        }
+        at = line_end + 1;
     }
 }
 
@@ -588,6 +579,20 @@ mod tests {
             utf16be.extend_from_slice(&unit.to_be_bytes());
         }
         assert_eq!(decode_text(&utf16be).unwrap(), "hello");
+    }
+
+    #[test]
+    fn localization_reads_later_pairs_after_a_multiline_value() {
+        let table = ordered_localization_table(
+            r#""lang" { "Tokens" {
+"first" "line one
+line two" "next" "still on this line"
+} }"#,
+        );
+        assert_eq!(
+            table.get("next").map(String::as_str),
+            Some("still on this line")
+        );
     }
 
     #[test]
