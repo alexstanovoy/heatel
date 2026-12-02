@@ -173,7 +173,8 @@ fn read_md5_chunks(table: &[u8], budget: &mut Budget) -> Result<Vec<ChunkMd5>> {
             digest,
         });
     }
-    chunks.sort_unstable_by_key(|chunk| (chunk.archive, chunk.offset, chunk.len));
+    // Conflicting digests for one range must select the same failure across sorts.
+    chunks.sort_unstable_by_key(|chunk| (chunk.archive, chunk.offset, chunk.len, chunk.digest));
     Ok(chunks)
 }
 
@@ -344,4 +345,21 @@ fn stream(
 
 fn bad_digest(path: &str, kind: &str) -> crate::error::Error {
     malformed("VPK", format!("{path}: invalid {kind}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_checksum_order_breaks_equal_ranges_by_digest() {
+        let mut table = Vec::new();
+        for digest in [[2; 16], [1; 16]] {
+            table.extend_from_slice(&[0; 8]); // Archive 0, algorithm MD5, offset 0.
+            table.extend_from_slice(&1u32.to_le_bytes());
+            table.extend_from_slice(&digest);
+        }
+        let chunks = read_md5_chunks(&table, &mut Budget::default()).unwrap();
+        assert_eq!([chunks[0].digest, chunks[1].digest], [[1; 16], [2; 16]]);
+    }
 }
