@@ -168,7 +168,14 @@ fn convert_with_color(
 /// Decode an authored tint's RGB. Alpha is already a linear coverage factor.
 pub(crate) fn linear_tint([red, green, blue, alpha]: [f32; 4]) -> [f32; 4] {
     let [red, green, blue] = srgb_to_linear([red, green, blue]);
-    [red, green, blue, alpha]
+    // World placements expose this tint even when material export falls back to white.
+    [red, green, blue, alpha].map(|channel| {
+        if channel.is_nan() {
+            f32::from_bits(0x7fc0_0000)
+        } else {
+            channel
+        }
+    })
 }
 
 fn clamp_color(color: [f32; 4]) -> [f32; 4] {
@@ -431,6 +438,20 @@ pub(crate) fn extensions_used(materials: &[Json]) -> Vec<String> {
 mod tint_tests {
     use super::*;
     use crate::kv3::{Object, Value};
+
+    #[test]
+    fn linear_tint_canonicalizes_nan_channels() {
+        let tint = std::hint::black_box([
+            f32::from_bits(0xff80_0123),
+            f32::from_bits(0x7fc0_4321),
+            -0.0,
+            f32::from_bits(0xffc0_4567),
+        ]);
+        assert_eq!(
+            linear_tint(tint).map(f32::to_bits),
+            [0x7fc0_0000, 0x7fc0_0000, 0x8000_0000, 0x7fc0_0000]
+        );
+    }
 
     #[test]
     fn enabled_self_illumination_exports_its_authored_factor() {
