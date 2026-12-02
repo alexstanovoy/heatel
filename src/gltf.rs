@@ -178,11 +178,10 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
     let animations = b.animations(options);
     let mut root = json!({
         "asset": { "version": "2.0", "generator": options.generator },
-        "scene": 0,
-        "scenes": [ {} ],
     });
     if !scene.is_empty() {
-        root["scenes"][0]["nodes"] = json!(scene);
+        root["scene"] = json!(0);
+        root["scenes"] = json!([{ "nodes": scene }]);
     }
     if !b.nodes.is_empty() {
         root["nodes"] = json!(b.nodes);

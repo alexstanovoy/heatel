@@ -48,6 +48,15 @@ fn export(meshes: Vec<Mesh>) -> serde_json::Value {
     let length = u32::from_le_bytes(glb[12..16].try_into().expect("JSON length")) as usize;
     serde_json::from_slice(&glb[20..20 + length]).expect("JSON")
 }
+
+#[test]
+fn an_empty_model_omits_scene_tables() {
+    let json = export(Vec::new());
+    for field in ["scene", "scenes", "nodes"] {
+        assert!(json.get(field).is_none(), "empty model emitted {field}");
+    }
+}
+
 #[test]
 fn exported_mesh_bounds_remain_available_without_retaining_vertex_buffers() {
     let mut mesh = mesh(vec![[-2.0, -1.0, -3.0], [2.0, 1.0, 3.0], [0.0; 3]], true);
