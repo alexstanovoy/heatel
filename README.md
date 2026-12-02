@@ -9,13 +9,15 @@ Sibling projects: `gemdota` uses `heatel` to load and cook Dota 2 assets, and `b
 | Source 2 / Dota 2 format | Read as | Export / output |
 |---|---|---|
 | `*.vpk`, compiled `*_c`, KV3/NTRO, KV1/localization | [`Vpk`], [`Resource`], [`kv3::Value`], [`keyvalues::Kv`] | extracted bytes, JSON (`serde`) |
-| `vtex_c` textures | [`Texture`] (all mip levels, block formats) | PNG, KTX2 (`encode`, default) |
+| `vtex_c` textures | [`Texture`] (all mip levels, block formats) | PNG, native KTX2 |
 | `vsnd_c` sounds, `vsndevts_c`, `vrr_c` | [`Sound`], [`Lipsync`], [`read_sound_events`], [`read_response_rules`] | WAV, MP3 |
 | `vmdl_c`, `vmat_c`, animations, sequences, `MRPH`, `vcd_c` | [`Model`], [`Material`], [`Clip`], [`read_sequences`], [`MorphSet`], [`Scene`] | `.glb` with PNG/KTX2 & morphs |
 | `vpcf_c` particles, `vwrld_c`/`vents_c` worlds, `PHYS` | [`System`], [`EntityLump`], [`placements`], [`Physics`] | JSON (`serde`), `.gltf` + `.bin` |
 | Dota 2 helpers (Steam install, scripts, tooltips, shops, portraits, `items_game.txt`, `GridNav`, lighting) | [`find_game_dir`], [`scripts::entries`], [`tooltips`], [`shops::categories`], [`portraits::framings`], [`items_game::read_hero_items`], [`world::GridNav`], [`world::lighting`] | typed structs |
 
-Cargo features: `encode` (default, BC1/BC3/BC4/BC5 compression via [`Texture::compressed`] and [`ExportedTexture::to_ktx2`]) and `serde` (KV3 and particle JSON).
+Cargo features include `encode`, enabled by default for BC1/BC3/BC4/BC5 compression via [`Texture::compressed`] and [`ExportedTexture::to_native_ktx2`], and `serde` for KV3 and particle JSON.
+
+For glTF texture URIs ending in `.ktx2`, write the companion images with [`ExportedTexture::to_ktx2`] for Basis Universal UASTC.
 
 ## What is missing
 
@@ -102,3 +104,4 @@ MIT, see the `LICENSE` file.
 [`System::unsupported_classes`]: https://docs.rs/heatel/latest/heatel/particle/struct.System.html#method.unsupported_classes
 [`Texture::compressed`]: https://docs.rs/heatel/latest/heatel/texture/struct.Texture.html#method.compressed
 [`ExportedTexture::to_ktx2`]: https://docs.rs/heatel/latest/heatel/export/struct.ExportedTexture.html#method.to_ktx2
+[`ExportedTexture::to_native_ktx2`]: https://docs.rs/heatel/latest/heatel/export/struct.ExportedTexture.html#method.to_native_ktx2

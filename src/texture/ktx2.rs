@@ -177,8 +177,12 @@ fn has_srgb(format: PixelFormat) -> bool {
 }
 
 /// The basic data format descriptor, with its leading total size.
-fn descriptor(format: PixelFormat, layout: &Layout, srgb: bool) -> Vec<u8> {
-    let (bw, bh, bytes) = format.block();
+fn descriptor(
+    (bw, bh, bytes): (u32, u32, usize),
+    layout: &Layout,
+    srgb: bool,
+    primaries: u32,
+) -> Vec<u8> {
     let size = 24 + 16 * layout.samples.len() as u32;
     let mut out = Vec::new();
     let mut word = |v: u32| out.extend_from_slice(&v.to_le_bytes());
@@ -186,7 +190,7 @@ fn descriptor(format: PixelFormat, layout: &Layout, srgb: bool) -> Vec<u8> {
     word(0); // vendor Khronos, type basic
     word(2 | size << 16); // descriptor version 2 (KTX2's), block size
     let transfer = if srgb { 2 } else { 1 };
-    word(layout.model | 1 << 8 | transfer << 16); // primaries BT.709
+    word(layout.model | primaries << 8 | transfer << 16);
     word((bw - 1) | (bh - 1) << 8);
     word(bytes as u32);
     word(0);
@@ -225,7 +229,36 @@ pub(super) fn write(
 ) -> Vec<u8> {
     let srgb = encoding == Encoding::Srgb && has_srgb(format);
     let layout = layout(format, srgb);
-    let dfd = descriptor(format, &layout, srgb);
+    let dfd = descriptor(format.block(), &layout, srgb, 1); // BT.709
+    write_levels(width, height, layout.vk, type_size(format), &dfd, mips)
+}
+
+pub(super) fn write_uastc(
+    width: u32,
+    height: u32,
+    encoding: Encoding,
+    alpha: bool,
+    mips: &[Vec<u8>],
+) -> Vec<u8> {
+    let srgb = encoding == Encoding::Srgb;
+    let layout = Layout {
+        vk: 0,                                                          // VK_FORMAT_UNDEFINED
+        model: 166,                                                     // KHR_DF_MODEL_UASTC
+        samples: vec![block_sample(0, 128, if alpha { 3 } else { 0 })], // RGBA or RGB
+    };
+    // KHR_texture_basisu uses BT.709 for sRGB and unspecified primaries for linear data.
+    let dfd = descriptor((4, 4, 16), &layout, srgb, u32::from(srgb));
+    write_levels(width, height, layout.vk, 1, &dfd, mips)
+}
+
+fn write_levels(
+    width: u32,
+    height: u32,
+    vk_format: u32,
+    type_size: u32,
+    dfd: &[u8],
+    mips: &[Vec<u8>],
+) -> Vec<u8> {
     let levels = mips.len();
     let index = HEADER + 24 * levels;
     let dfd_at = index;
@@ -239,8 +272,8 @@ pub(super) fn write(
     let mut out = Vec::with_capacity(at);
     out.extend_from_slice(&IDENTIFIER);
     let word = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
-    word(&mut out, layout.vk);
-    word(&mut out, type_size(format));
+    word(&mut out, vk_format);
+    word(&mut out, type_size);
     word(&mut out, width);
     word(&mut out, height);
     word(&mut out, 0); // depth
@@ -260,7 +293,7 @@ pub(super) fn write(
             out.extend_from_slice(&(v as u64).to_le_bytes());
         }
     }
-    out.extend_from_slice(&dfd);
+    out.extend_from_slice(dfd);
     for (offset, mip) in offsets.iter().zip(mips).rev() {
         out.resize(*offset, 0);
         out.extend_from_slice(mip);
@@ -269,7 +302,7 @@ pub(super) fn write(
     out
 }
 
-/// The KTX2 file of plain channels a KTX2 file this crate wrote (`bytes`) decodes to, for a GPU that
+/// The KTX2 file of plain channels a native-format KTX2 file (`bytes`) decodes to, for a GPU that
 /// samples no block format: every level decoded (BC1, BC3, BC7 and RGBA8 to RGBA8; BC4 to its
 /// one channel, BC5 to its two, which a normal map is read as), sRGB where the file is. Any
 /// other file is an error.

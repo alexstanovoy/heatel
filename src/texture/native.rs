@@ -261,49 +261,15 @@ impl<'a> TextureMip<'a> {
     pub fn decode_rgba8(&self, layer: u32, face: u32, options: Rgba8Options) -> Result<Vec<u8>> {
         let data = self.image_or_error(layer, face)?;
         let [w, h, _] = self.dimensions;
-        let size = rgba8_size(w, h)?;
         let transfer = self.transfer(options.source_encoding, options.output_encoding)?;
-        let format = self.texture.format;
-        if let Some(decode) = float_blocks(format) {
-            let mut pixels = vec![0; size];
-            copy_blocks(
-                data,
-                (w, h),
-                format.block().2,
-                pixels.as_chunks_mut::<4>().0,
-                decode,
-                |[r, g, b]| [transfer(r), transfer(g), transfer(b), 1.0].map(unorm8),
-            );
-            return Ok(pixels);
-        }
-        if format == PixelFormat::Rgba8 || format.block().0 > 1 {
-            let lookup: [u8; 256] = std::array::from_fn(|i| unorm8(transfer(i as f32 / 255.0)));
-            if format == PixelFormat::Rgba8 {
-                let mut pixels = data.to_vec();
-                for pixel in pixels.as_chunks_mut::<4>().0 {
-                    for channel in &mut pixel[..3] {
-                        *channel = lookup[*channel as usize];
-                    }
-                }
-                return Ok(pixels);
-            }
-            let convert = |pixel: [u8; 4]| {
-                let [r, g, mut b, a] = self.texture.content.unpack(pixel);
-                if options.reconstruct_normal_z && format == PixelFormat::Bc5 {
-                    b = bc5_normal_z(r, g);
-                }
-                [
-                    lookup[r as usize],
-                    lookup[g as usize],
-                    lookup[b as usize],
-                    a,
-                ]
-            };
-            return Ok(decode_blocks(format, data, w, h, convert));
-        }
-        let convert =
-            |[r, g, b, a]: [f32; 4]| [transfer(r), transfer(g), transfer(b), a].map(unorm8);
-        Ok(self.plain_pixels(data).flat_map(convert).collect())
+        rgba8(
+            data,
+            (w, h),
+            (self.texture.format, self.texture.meta.format),
+            self.texture.content,
+            options.reconstruct_normal_z,
+            transfer,
+        )
     }
 
     /// Decodes plain, unsigned BC6H or EAC texels to linear floats. Half-floats expand exactly and
@@ -382,6 +348,62 @@ impl<'a> TextureMip<'a> {
         data.chunks_exact(format.block().2)
             .map(move |pixel| plain_pixel(format, source, pixel))
     }
+}
+
+/// Decode one validated image, optionally interpreting BC5 as a tangent-space normal.
+pub(super) fn rgba8(
+    data: &[u8],
+    (w, h): (u32, u32),
+    (format, source): (PixelFormat, VTexFormat),
+    content: Content,
+    normal: bool,
+    transfer: fn(f32) -> f32,
+) -> Result<Vec<u8>> {
+    let size = rgba8_size(w, h)?;
+    if let Some(decode) = float_blocks(format) {
+        let mut pixels = vec![0; size];
+        copy_blocks(
+            data,
+            (w, h),
+            format.block().2,
+            pixels.as_chunks_mut::<4>().0,
+            decode,
+            |[r, g, b]| [transfer(r), transfer(g), transfer(b), 1.0].map(unorm8),
+        );
+        return Ok(pixels);
+    }
+    if format == PixelFormat::Rgba8 || format.block().0 > 1 {
+        let lookup: [u8; 256] = std::array::from_fn(|i| unorm8(transfer(i as f32 / 255.0)));
+        if format == PixelFormat::Rgba8 {
+            let mut pixels = data.to_vec();
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                for channel in &mut pixel[..3] {
+                    *channel = lookup[*channel as usize];
+                }
+            }
+            return Ok(pixels);
+        }
+        let convert = |pixel: [u8; 4]| {
+            let [r, g, mut b, a] = content.unpack(pixel);
+            if normal && format == PixelFormat::Bc5 {
+                b = bc5_normal_z(r, g);
+            }
+            [
+                lookup[r as usize],
+                lookup[g as usize],
+                lookup[b as usize],
+                a,
+            ]
+        };
+        return Ok(decode_blocks(format, data, w, h, convert));
+    }
+    Ok(data
+        .chunks_exact(format.block().2)
+        .flat_map(|pixel| {
+            let [r, g, b, a] = plain_pixel(format, source, pixel);
+            [transfer(r), transfer(g), transfer(b), a].map(unorm8)
+        })
+        .collect())
 }
 
 type FloatBlockDecoder = fn(&[u8]) -> [[f32; 3]; 16];

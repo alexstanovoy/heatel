@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pack: None,
             role: Role::Colour,
         };
-        image.to_ktx2(&texture)?
+        image.to_native_ktx2(&texture)?
     } else {
         texture.first_frame_png()?
     };

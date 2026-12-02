@@ -11,8 +11,7 @@ use serde_json::{Value as Json, json};
 use super::scene::{Bounds, Scene, SceneMesh, overlay_positions};
 use crate::coords::SCALE;
 use crate::error::{Result, malformed};
-use crate::gltf::{ARRAY_BUFFER, GltfBuffer, images, sampler, textures};
-use crate::material::extensions_used;
+use crate::gltf::{ARRAY_BUFFER, GltfBuffer, write_material_bindings};
 use crate::model::{Mesh, Model};
 use crate::vertices::Vertices;
 
@@ -134,15 +133,7 @@ pub(super) fn crop(
         "buffers": [{ "byteLength": w.buf.bin.len().next_multiple_of(4), "uri": cut.bin_uri }],
         "materials": materials,
     });
-    if !list.is_empty() {
-        doc["textures"] = json!(textures(&list));
-        doc["images"] = json!(images(&list));
-        doc["samplers"] = json!([sampler()]);
-    }
-    let used = extensions_used(doc["materials"].as_array().map_or(&[], Vec::as_slice));
-    if !used.is_empty() {
-        doc["extensionsUsed"] = json!(used);
-    }
+    write_material_bindings(&mut doc, &list);
     let mut bin = w.buf.bin;
     bin.resize(bin.len().next_multiple_of(4), 0);
     Ok(Cropped {

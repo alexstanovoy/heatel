@@ -204,35 +204,43 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
         let joints: Vec<usize> = (1..=model.bones.len()).collect();
         root["skins"] = json!([{ "joints": joints, "inverseBindMatrices": ibm }]);
     }
-    if !b.images.list.is_empty() {
-        root["textures"] = json!(textures(&b.images.list));
-        root["images"] = json!(images(&b.images.list));
-        root["samplers"] = json!([sampler()]);
-    }
-    let extensions = extensions_used(&b.materials);
-    if !extensions.is_empty() {
-        root["extensionsUsed"] = json!(extensions);
-    }
+    write_material_bindings(&mut root, &b.images.list);
     Ok((container(&root, &b.buf.bin), b.images.list))
 }
 
-/// The one sampler: linear, mipmapped, repeating.
-pub(crate) fn sampler() -> Json {
-    json!({ "magFilter": 9729, "minFilter": 9987 })
-}
-
-/// glTF textures, one per image, in the same order.
-pub(crate) fn textures(list: &[ExportedTexture]) -> Vec<Json> {
-    (0..list.len())
-        .map(|i| json!({ "sampler": 0, "source": i }))
-        .collect()
-}
-
-/// glTF images: each named after its file.
-pub(crate) fn images(list: &[ExportedTexture]) -> Vec<Json> {
-    list.iter()
-        .map(|t| json!({ "name": t.uri, "uri": t.uri }))
-        .collect()
+/// Write the one-to-one texture and image tables and the extensions they and materials use.
+pub(crate) fn write_material_bindings(root: &mut Json, list: &[ExportedTexture]) {
+    const BASISU: &str = "KHR_texture_basisu";
+    let mut extensions = extensions_used(root["materials"].as_array().map_or(&[], Vec::as_slice));
+    if !list.is_empty() {
+        let mut uses_basisu = false;
+        let textures: Vec<_> = list
+            .iter()
+            .enumerate()
+            .map(|(index, texture)| {
+                if texture.uses_basisu() {
+                    uses_basisu = true;
+                    json!({ "sampler": 0, "extensions": { (BASISU): { "source": index } } })
+                } else {
+                    json!({ "sampler": 0, "source": index })
+                }
+            })
+            .collect();
+        let images: Vec<_> = list
+            .iter()
+            .map(|texture| json!({ "name": texture.uri, "uri": texture.uri }))
+            .collect();
+        root["textures"] = Json::Array(textures);
+        root["images"] = Json::Array(images);
+        root["samplers"] = json!([{ "magFilter": 9729, "minFilter": 9987 }]);
+        if uses_basisu {
+            extensions.push(BASISU.to_owned());
+            root["extensionsRequired"] = json!([BASISU]);
+        }
+    }
+    if !extensions.is_empty() {
+        root["extensionsUsed"] = json!(extensions);
+    }
 }
 
 fn push_child(node: &mut Json, child: usize) {

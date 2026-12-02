@@ -3,7 +3,7 @@ use std::io::Cursor as IoCursor;
 use super::convert::{Content, bc5_normal_z};
 use super::format::{PixelFormat, Stored, VTexFormat};
 use super::ktx2::{self, Encoding};
-use super::native::{TextureFlags, TextureMeta};
+use super::native::{self, TextureFlags, TextureMeta};
 use super::rgba;
 use super::sheet::{self, Sheet};
 use crate::budget::Budget;
@@ -32,6 +32,8 @@ pub struct Texture {
     width: u32,
     height: u32,
     format: PixelFormat,
+    /// Source channel semantics, such as intensity vs. alpha in an R8 buffer.
+    source_format: VTexFormat,
     /// Largest level first; level `i` is `max(1, size >> i)` texels square.
     mips: Vec<Vec<u8>>,
     /// The file's sprite sheet, if it has one.
@@ -66,6 +68,7 @@ impl Texture {
             width: meta.width,
             height: meta.height,
             format,
+            source_format: meta.format,
             mips,
             sheet: header
                 .meta
@@ -187,6 +190,7 @@ impl Texture {
             width: x1 - x0,
             height: y1 - y0,
             format: self.format,
+            source_format: self.source_format,
             mips,
             sheet: None,
         }
@@ -229,6 +233,7 @@ impl Texture {
             width,
             height,
             format: PixelFormat::Rgba8,
+            source_format: VTexFormat::Rgba8888,
             mips: vec![pixels],
             sheet: None,
         })
@@ -280,6 +285,18 @@ impl Texture {
             ));
         }
         rgba::decode(self.format, mip, w, h)
+    }
+
+    pub(super) fn basisu_pixels(&self, level: usize, normal: bool) -> Result<Vec<u8>> {
+        let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
+        native::rgba8(
+            &self.mips[level],
+            (w, h),
+            (self.format, self.source_format),
+            Content::Colour, // The 2D reader already converted special DXT5 content.
+            normal,
+            |component| component,
+        )
     }
 
     /// Whether a GPU samples the texture as it is stored: a block format of the desktop's (BC1

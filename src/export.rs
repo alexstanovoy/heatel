@@ -243,6 +243,14 @@ pub fn export_model_in_group(
 }
 
 impl ExportedTexture {
+    pub(crate) fn uses_basisu(&self) -> bool {
+        self.uri
+            .split(['?', '#'])
+            .next()
+            .and_then(|path| path.rsplit_once('.'))
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("ktx2"))
+    }
+
     /// The image as a PNG of its largest level: `source` (the decoded [`vtex`](Self::vtex))
     /// with its channels [packed](Pack::apply) when the image is made of them. BC5 normal maps
     /// get their positive Z channel reconstructed.
@@ -254,14 +262,29 @@ impl ExportedTexture {
         source.encode_png(&pixels)
     }
 
-    /// The image as a KTX2 file with every mip level, block-compressed: `source` (the decoded
+    /// The glTF companion image as Basis Universal UASTC in KTX2, with a full mip pyramid.
+    /// Its base dimensions are rounded up to multiples of four, resampling as needed.
+    pub fn to_ktx2(&self, source: &Texture) -> Result<Vec<u8>> {
+        crate::texture::uastc::encode(
+            source,
+            self.role.encoding(),
+            self.role == Role::Normal,
+            |pixels| {
+                if let Some(pack) = self.pack {
+                    pack.apply(pixels);
+                }
+            },
+        )
+    }
+
+    /// A standalone KTX2 file with native Vulkan formats: `source` (the decoded
     /// [`vtex`](Self::vtex)) as Dota stores it where a GPU samples it so (its block format, its
     /// levels); a DXT5 colour without its alpha as BC1, exactly; an image made from the texture
     /// (packed channels, a normal Dota keeps in DXT5's alpha and green, a PNG it stores)
     /// compressed from its decoded levels to BC5 for a normal, BC3 for an image with alpha, BC1
     /// otherwise.
     #[cfg(feature = "encode")]
-    pub fn to_ktx2(&self, source: &Texture) -> Result<Vec<u8>> {
+    pub fn to_native_ktx2(&self, source: &Texture) -> Result<Vec<u8>> {
         let encoding = self.role.encoding();
         let image = match self.pack {
             None if source.gpu_ready() && source.format() != PixelFormat::Rgba8 => source.clone(),

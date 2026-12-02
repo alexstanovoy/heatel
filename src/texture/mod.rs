@@ -8,6 +8,7 @@ mod ktx2;
 mod native;
 mod rgba;
 mod sheet;
+pub(crate) mod uastc;
 mod vtex;
 
 pub use format::{PixelFormat, VTexFormat};

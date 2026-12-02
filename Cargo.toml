@@ -17,7 +17,7 @@ include = [
 [features]
 default = ["encode"]
 # Block compression (BC1, BC3, BC4, BC5) of RGBA8 textures: `Texture::compressed` and
-# `ExportedTexture::to_ktx2`.
+# `ExportedTexture::to_native_ktx2`.
 encode = ["dep:texpresso"]
 # `serde::Serialize` for KV3 documents and values, e.g. to write them as JSON.
 serde = ["dep:serde", "serde/derive"]
