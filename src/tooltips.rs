@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::budget::Budget;
 use crate::error::Result;
-use crate::keyvalues::{Kv, localization_table, parse_kv, parse_kv_in, text};
+use crate::keyvalues::{Kv, ordered_localization_table, parse_kv, parse_kv_in, text};
 
 const LOCALIZATION: &str = "resource/localization/abilities_english.txt";
 const PREFIX: &str = "dota_tooltip_ability_";
@@ -90,7 +90,7 @@ pub fn tooltips(
     localization: &[u8],
     scripts: &[&[u8]],
 ) -> Result<BTreeMap<String, Tooltip>> {
-    let loc = localization_table(text(localization)?);
+    let loc = ordered_localization_table(text(localization)?);
     let variables: HashMap<&str, &str> = loc
         .iter()
         .filter_map(|(k, v)| Some((k.strip_prefix(VARIABLE)?, v.as_str())))
@@ -1181,8 +1181,8 @@ impl TooltipCatalog {
     /// individual hero scripts. Ability localization and the first definition win on duplicates.
     /// Hero files can be loaded directly from the VPK's `scripts/npc/heroes` directory.
     pub fn read(abilities: &[u8], dota: &[u8], scripts: &[&[u8]]) -> Result<Self> {
-        let mut localization = localization_table(text(dota)?);
-        localization.extend(localization_table(text(abilities)?));
+        let mut localization = ordered_localization_table(text(dota)?);
+        localization.extend(ordered_localization_table(text(abilities)?));
         let mut output = Self {
             localization,
             ..Self::default()

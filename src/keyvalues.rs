@@ -357,17 +357,34 @@ fn close(stack: &mut Vec<Open>, budget: &mut Budget) -> Result<()> {
 }
 
 /// The localization's `"key" "value"` lines (`resource/localization/*_english.txt`), keys
-/// lower-cased and returned in key order, the first of a key kept, `\"` and `\n` in values unescaped.
-pub fn localization_table(text: &str) -> BTreeMap<String, String> {
-    let bytes = text.as_bytes();
+/// lower-cased, the first of a key kept, `\"` and `\n` in values unescaped.
+/// Use [`ordered_localization_table`] to iterate in key order.
+pub fn localization_table(text: &str) -> HashMap<String, String> {
+    let mut table = HashMap::new();
+    read_localization(text, |key, value| {
+        table.entry(key).or_insert(value);
+    });
+    table
+}
+
+/// The entries of [`localization_table`] in key order.
+pub fn ordered_localization_table(text: &str) -> BTreeMap<String, String> {
     let mut table = BTreeMap::new();
+    read_localization(text, |key, value| {
+        table.entry(key).or_insert(value);
+    });
+    table
+}
+
+fn read_localization(text: &str, mut insert: impl FnMut(String, String)) {
+    let bytes = text.as_bytes();
     // Each try starts at a line start.
     let mut at = 0;
     while at < bytes.len() {
         let from = match localization_pair(text, at) {
             Some((key, value, end)) => {
                 let value = value.replace("\\\"", "\"").replace("\\n", "\n");
-                table.entry(key.to_lowercase()).or_insert(value);
+                insert(key.to_lowercase(), value);
                 end
             }
             None => at,
@@ -377,7 +394,6 @@ pub fn localization_table(text: &str) -> BTreeMap<String, String> {
             None => break,
         }
     }
-    table
 }
 
 /// A `"key" "value"` pair starting at line start `at` (whitespace may come first): the key, the
@@ -412,6 +428,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn localization_table_preserves_its_hash_map_return_type() {
+        let table: HashMap<String, String> =
+            localization_table("\"ALFA\" \"first\"\n\"alfa\" \"later\"");
+        assert_eq!(table["alfa"], "first");
+    }
+
+    #[test]
     fn parsed_kv_debug_lists_authored_items_and_conditions() {
         let node = parse_ordered(r#""z" "last" [$WIN32] "a" "first" "z" "again""#).unwrap();
         assert_eq!(
@@ -424,7 +447,7 @@ mod tests {
     fn localization_iteration_is_sorted_and_retains_first_spelling() {
         let input = "\"zulu\" \"z\"\n\"ALFA\" \"first\"\n\"bravo\" \"b\"\n\"alfa\" \"later\"\n\"charlie\" \"c\"\n\"delta\" \"d\"\n\"echo\" \"e\"\n\"foxtrot\" \"f\"\n\"golf\" \"g\"";
         for _ in 0..4 {
-            let table = localization_table(input);
+            let table = ordered_localization_table(input);
             let keys: Vec<_> = table.keys().map(String::as_str).collect();
             assert_eq!(
                 keys,
