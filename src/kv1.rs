@@ -79,7 +79,7 @@ impl<'a> OrderedTokens<'a> {
         Self { text, at: 0 }
     }
 
-    pub(crate) fn next_token(&mut self) -> Result<Option<Token<'a>>> {
+    pub(crate) fn next_token(&mut self, expecting_key: bool) -> Result<Option<Token<'a>>> {
         let bytes = self.text.as_bytes();
         while self.at < bytes.len() {
             let i = self.at;
@@ -102,13 +102,16 @@ impl<'a> OrderedTokens<'a> {
                     self.at += 1;
                     return Ok(Some(Token::Close));
                 }
-                b'"' => match ordered_quoted_end(bytes, i + 1) {
-                    Ok(end) => {
-                        self.at = end + 1;
-                        return Ok(Some(Token::Text(&self.text[i + 1..end])));
+                b'"' => {
+                    let end = if expecting_key {
+                        ordered_key_end(bytes, i + 1)
+                    } else {
+                        quoted_end(bytes, i + 1)
                     }
-                    Err(_) => return Err(malformed("keyvalues", "unterminated string")),
-                },
+                    .map_err(|_| malformed("keyvalues", "unterminated string"))?;
+                    self.at = end + 1;
+                    return Ok(Some(Token::Text(&self.text[i + 1..end])));
+                }
                 _ => {
                     let start = i;
                     self.at += 1;
@@ -128,13 +131,12 @@ impl<'a> OrderedTokens<'a> {
     }
 }
 
-fn ordered_quoted_end(bytes: &[u8], from: usize) -> std::result::Result<usize, usize> {
-    // Bindings use a single backslash between quotes. Longer strings can still contain
-    // escaped quotes, as in the league names in items_game.txt.
+fn ordered_key_end(bytes: &[u8], from: usize) -> std::result::Result<usize, usize> {
+    // A VCFG binding can use a single backslash as its key before a quoted value.
+    // An escaped quote followed by text still belongs to the current key.
     if let [b'\\', b'"', following @ ..] = &bytes[from..]
-        && following
-            .first()
-            .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}'))
+        && following.first().is_some_and(u8::is_ascii_whitespace)
+        && following.trim_ascii_start().starts_with(b"\"")
     {
         return Ok(from + 1);
     }

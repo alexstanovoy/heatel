@@ -137,7 +137,7 @@ pub fn parse_ordered_in(text: &str, budget: &mut Budget) -> Result<Kv> {
     let mut key: Option<String> = None;
     let mut lexer = OrderedTokens::new(text);
     let mut count = 0usize;
-    while let Some(token) = lexer.next_token()? {
+    while let Some(token) = lexer.next_token(key.is_none())? {
         count += 1;
         if count > MAX_ORDERED_NODES {
             return Err(malformed(
@@ -353,6 +353,14 @@ fn localization_pair(text: &str, at: usize) -> Option<(&str, &str, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_kv1_keeps_a_leading_escaped_quote_in_text() {
+        let text = r#""note" "\" hello" "\" title" "value""#;
+        let tree = parse_ordered(text).expect("escaped leading quotes");
+        assert_eq!(tree.get("note").and_then(Kv::as_str), Some(r#"\" hello"#));
+        assert_eq!(tree.get(r#"\" title"#).and_then(Kv::as_str), Some("value"));
+    }
 
     #[test]
     fn localization_handles_adjacent_quotes_escaped_quotes_and_empty_values() {
