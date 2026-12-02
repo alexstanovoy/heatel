@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::anim::read_clips_with_ctrl;
 use crate::budget::Budget;
 use crate::error::{Error, Result, malformed};
-use crate::gltf::{GltfOptions, write_glb};
+use crate::gltf::{GltfOptions, write_glb_in};
 use crate::material::{Material, Pack};
 use crate::model::Model;
 use crate::resource::Resource;
@@ -237,7 +237,7 @@ pub fn export_model_in_group(
         clips: &clips,
         generator,
     };
-    let (glb, mut textures) = write_glb(&model, &options)?;
+    let (glb, mut textures) = write_glb_in(&model, &options, &mut budget)?;
     textures.sort();
     Ok(ExportedModel {
         glb,

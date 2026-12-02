@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use heatel::Model;
-use heatel::anim::{Clip, Keys, Track};
+use heatel::anim::{Clip, ClipTracks, Keys, MorphTrack, Track};
 use heatel::face::Target;
 use heatel::gltf::{GltfOptions, write_glb};
 use heatel::material::Material;
@@ -164,13 +164,21 @@ fn keys<const N: usize>(u: &mut Unstructured) -> Result<Keys<N>> {
 fn clip(u: &mut Unstructured) -> Result<Clip> {
     Ok(Clip {
         name: String::arbitrary(u)?,
-        tracks: list(u, 26, |u| {
-            Ok(Track {
-                rotation: keys(u)?,
-                translation: keys(u)?,
-                scale: keys(u)?,
-            })
-        })?,
+        tracks: ClipTracks {
+            bones: list(u, 26, |u| {
+                Ok(Track {
+                    rotation: keys(u)?,
+                    translation: keys(u)?,
+                    scale: keys(u)?,
+                })
+            })?,
+            morphs: list(u, 4, |u| {
+                Ok(MorphTrack {
+                    name: String::arbitrary(u)?,
+                    keys: keys(u)?,
+                })
+            })?,
+        },
     })
 }
 

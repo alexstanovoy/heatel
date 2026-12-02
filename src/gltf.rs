@@ -13,6 +13,8 @@
 //! not finite, attributes of unequal lengths) or one past 1 GiB is an error, never a
 //! panic or a file a glTF loader refuses.
 
+mod morph;
+
 use std::collections::HashMap;
 
 use serde_json::{Value as Json, json};
@@ -148,9 +150,18 @@ struct Builder {
 /// The model as a `.glb` file, and the images its materials use (to be written next to it,
 /// each under the name `options.texture_uri` gave it).
 pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<ExportedTexture>)> {
-    check(model, options)?;
+    write_glb_in(model, options, &mut Budget::with_limit("glTF", MAX_GLB))
+}
+
+pub(crate) fn write_glb_in(
+    model: &Model,
+    options: &GltfOptions,
+    budget: &mut Budget,
+) -> Result<(Vec<u8>, Vec<ExportedTexture>)> {
+    check(model, options, budget)?;
     let mut b = Builder::default();
     let mut scene = Vec::new();
+    let mut face_meshes = Vec::new();
     if options.skeleton {
         b.skeleton(model, options.name);
         scene.push(0);
@@ -178,8 +189,21 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
         }
         let node = b.mesh_node(mesh, options, skin)?;
         scene.push(node);
+        if options.skeleton
+            && !options.clips.is_empty()
+            && !mesh.targets.is_empty()
+            && mesh.draws().next().is_some()
+            && let Some(set) = &mesh.morph
+        {
+            budget.slots::<morph::FaceMesh>(1)?;
+            face_meshes.push(morph::FaceMesh {
+                node,
+                flex: &set.flex,
+                targets: &mesh.targets,
+            });
+        }
     }
-    let animations = b.animations(options);
+    let animations = b.animations(options, &face_meshes, budget)?;
     let mut root = json!({
         "asset": { "version": "2.0", "generator": options.generator },
     });
@@ -457,16 +481,33 @@ impl Builder {
     }
 
     /// The clips, with the skeleton they animate.
-    fn animations(&mut self, options: &GltfOptions) -> Vec<Json> {
+    fn animations(
+        &mut self,
+        options: &GltfOptions,
+        faces: &[morph::FaceMesh],
+        budget: &mut Budget,
+    ) -> Result<Vec<Json>> {
         if !options.skeleton {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        options.clips.iter().map(|c| self.animation(c)).collect()
+        // Bounds rule execution across every clip and every selected mesh.
+        let mut work = Budget::with_limit("glTF morph evaluations", 1 << 27);
+        options
+            .clips
+            .iter()
+            .map(|clip| self.animation(clip, faces, budget, &mut work))
+            .collect()
     }
 
     /// A clip as a glTF animation: per bone (node `bone + 1`), its rotation, translation and
     /// scale channels.
-    fn animation(&mut self, clip: &Clip) -> Json {
+    fn animation(
+        &mut self,
+        clip: &Clip,
+        faces: &[morph::FaceMesh],
+        budget: &mut Budget,
+        work: &mut Budget,
+    ) -> Result<Json> {
         let mut channels = Vec::new();
         let mut samplers = Vec::new();
         for (bone, track) in clip.tracks.iter().enumerate() {
@@ -483,24 +524,40 @@ impl Builder {
                 samplers.push(sampler);
             }
         }
-        json!({ "name": clip.name, "channels": channels, "samplers": samplers })
+        if !faces.is_empty() && !clip.tracks.morphs.is_empty() {
+            let lookup = morph::controller_tracks(&clip.tracks.morphs, budget)?;
+            for face in faces {
+                if let Some((times, weights)) = face.sample(&lookup, budget, work)? {
+                    let input = self.times(&times);
+                    let output = self
+                        .buf
+                        .push_f32_slice(&weights, weights.len(), "SCALAR", None);
+                    channels.push(json!({ "sampler": samplers.len(), "target": { "node": face.node, "path": "weights" } }));
+                    samplers.push(
+                        json!({ "input": input, "output": output, "interpolation": "LINEAR" }),
+                    );
+                }
+            }
+        }
+        Ok(json!({ "name": clip.name, "channels": channels, "samplers": samplers }))
     }
 
-    fn sampler<const N: usize>(&mut self, keys: &Keys<N>, kind: &str) -> Json {
-        let bits: Vec<u32> = keys.times.iter().map(|t| t.to_bits()).collect();
-        let input = match self.time_index.get(&bits) {
+    fn times(&mut self, times: &[f32]) -> usize {
+        let bits: Vec<u32> = times.iter().map(|t| t.to_bits()).collect();
+        match self.time_index.get(&bits) {
             Some(&i) => i,
             None => {
-                let i = self
-                    .buf
-                    .push_f32_slice(&keys.times, keys.times.len(), "SCALAR", None);
-                let first = keys.times.first().copied().unwrap_or(0.0);
-                self.buf.accessors[i]["min"] = json!([first]);
-                self.buf.accessors[i]["max"] = json!([keys.times.last().copied().unwrap_or(0.0)]);
+                let i = self.buf.push_f32_slice(times, times.len(), "SCALAR", None);
+                self.buf.accessors[i]["min"] = json!([times[0]]);
+                self.buf.accessors[i]["max"] = json!([times[times.len() - 1]]);
                 self.time_index.insert(bits, i);
                 i
             }
-        };
+        }
+    }
+
+    fn sampler<const N: usize>(&mut self, keys: &Keys<N>, kind: &str) -> Json {
+        let input = self.times(&keys.times);
         let output = self.floats_for(&keys.values, kind, None);
         json!({ "input": input, "output": output, "interpolation": "LINEAR" })
     }
@@ -621,8 +678,7 @@ fn finite<const N: usize>(values: &[[f32; N]]) -> bool {
 }
 
 /// Whether the model and options hold only what glTF can say, within [`MAX_GLB`].
-fn check(model: &Model, options: &GltfOptions) -> Result<()> {
-    let mut budget = Budget::with_limit("glTF", MAX_GLB);
+fn check(model: &Model, options: &GltfOptions, budget: &mut Budget) -> Result<()> {
     budget.bytes(options.name.len() + JSON_ITEM)?;
     for (i, bone) in model.bones.iter().enumerate() {
         if bone.parent.is_some_and(|p| p >= i) {
@@ -855,6 +911,11 @@ fn check_clip(clip: &crate::anim::Clip, bones: usize) -> Result<usize> {
                 s.ok_or_else(|| bad(format!("clip {}: its keyframes", clip.name)))?,
             );
         }
+    }
+    for track in &clip.tracks.morphs {
+        let bytes = keys(&track.keys)
+            .ok_or_else(|| bad(format!("clip {}: its morph keyframes", clip.name)))?;
+        size = size.saturating_add(bytes).saturating_add(track.name.len());
     }
     Ok(size)
 }

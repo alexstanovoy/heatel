@@ -7,7 +7,8 @@ mod tests;
 
 pub(crate) use clip::read_clips_with_ctrl;
 pub use clip::{
-    Clip, Keys, MorphTrack, RootMovement, SourceTracks, Track, read_clips, read_clips_in_place,
+    Clip, ClipTracks, Keys, MorphTrack, RootMovement, SourceTracks, Track, read_clips,
+    read_clips_in_place,
 };
 pub use layers::{
     ActivityEntry, AnimationFlags, AnimationInfo, AnimationSet, AutoLayer, AutoLayerFlags,

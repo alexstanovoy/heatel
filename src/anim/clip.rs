@@ -31,8 +31,73 @@ const MIN_FPS: f32 = 1e-3;
 pub struct Clip {
     /// The clip's name in the model (`attack`, `idle`).
     pub name: String,
-    /// One per bone, in skeleton order.
-    pub tracks: Vec<Track>,
+    /// Bone tracks in skeleton order and named morph-controller tracks.
+    pub tracks: ClipTracks,
+}
+
+/// Decoded interchange channels. Indexing and iteration over the bone slice follow skeleton order.
+#[derive(Default)]
+pub struct ClipTracks {
+    /// One local transform track per bone.
+    pub bones: Vec<Track>,
+    /// Controller channels in the decode key's order.
+    pub morphs: Vec<MorphTrack>,
+}
+
+impl std::ops::Deref for ClipTracks {
+    type Target = Vec<Track>;
+
+    fn deref(&self) -> &Vec<Track> {
+        &self.bones
+    }
+}
+
+impl std::ops::DerefMut for ClipTracks {
+    fn deref_mut(&mut self) -> &mut Vec<Track> {
+        &mut self.bones
+    }
+}
+
+impl From<Vec<Track>> for ClipTracks {
+    fn from(bones: Vec<Track>) -> Self {
+        Self {
+            bones,
+            morphs: Vec::new(),
+        }
+    }
+}
+
+impl FromIterator<Track> for ClipTracks {
+    fn from_iter<I: IntoIterator<Item = Track>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl<'a> IntoIterator for &'a ClipTracks {
+    type Item = &'a Track;
+    type IntoIter = std::slice::Iter<'a, Track>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.bones.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ClipTracks {
+    type Item = &'a mut Track;
+    type IntoIter = std::slice::IterMut<'a, Track>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.bones.iter_mut()
+    }
+}
+
+impl IntoIterator for ClipTracks {
+    type Item = Track;
+    type IntoIter = std::vec::IntoIter<Track>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.bones.into_iter()
+    }
 }
 
 /// A bone's keyframes in the coordinate frame of its reader. A run of equal samples
@@ -85,6 +150,12 @@ impl Clip {
                     .max(last(&t.translation.times))
                     .max(last(&t.scale.times))
             })
+            .chain(
+                self.tracks
+                    .morphs
+                    .iter()
+                    .map(|track| last(&track.keys.times)),
+            )
             .fold(0.0, f32::max)
     }
 }
@@ -193,7 +264,7 @@ impl ClipSelection<'_> {
         if descs.is_empty() {
             return Ok(());
         }
-        let mut decoder = Decoder::new_in(animation, group, bones, false, memory)?;
+        let mut decoder = Decoder::new_in(animation, group, bones, true, memory)?;
         decoder.budget = self.work;
         for (name, desc, sequence) in listing(sequences, descs, memory)? {
             Budget::spend(
@@ -214,17 +285,21 @@ impl ClipSelection<'_> {
             )?;
             memory.slots::<Clip>(1)?;
             let name = memory.copy(name)?;
-            let tracks = decoder
-                .decode(
-                    desc,
-                    Output::Gltf {
-                        trajectory: !in_place,
-                        delta: is_additive(desc, sequence),
-                    },
-                    memory,
-                )?
-                .bones;
-            self.clips.push(Clip { name, tracks });
+            let decoded = decoder.decode(
+                desc,
+                Output::Gltf {
+                    trajectory: !in_place,
+                    delta: is_additive(desc, sequence),
+                },
+                memory,
+            )?;
+            self.clips.push(Clip {
+                name,
+                tracks: ClipTracks {
+                    bones: decoded.bones,
+                    morphs: decoded.morphs,
+                },
+            });
         }
         self.work = decoder.budget;
         Ok(())
