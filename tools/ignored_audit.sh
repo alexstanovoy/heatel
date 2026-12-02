@@ -9,7 +9,7 @@ cd "$here"
 bad=0
 while IFS= read -r file; do
     case "$file" in
-        tests/*.rs) ;;   # gate step install-tests: cargo test -- --ignored
+        src/*.rs | tests/*.rs) ;;   # cargo test -- --ignored runs library and integration tests
         *) echo "ignored_audit: $file has ignored tests that no gate step runs"; bad=1 ;;
     esac
 done < <(git ls-files '*.rs' | xargs grep -l '#\[ignore')
