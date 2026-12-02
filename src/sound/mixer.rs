@@ -308,20 +308,20 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
     }
 
     let mut section = Section::None;
-    let mut pending_header: Option<String> = None;
+    let mut pending_header: Option<&str> = None;
     let mut depth: usize = 0;
 
     for raw_line in text.lines() {
-        let tokens = tokenize_legacy_line(raw_line)?;
+        let tokens = tokenize_legacy_line(raw_line, budget)?;
         if tokens.is_empty() {
             continue;
         }
         let mut idx = 0usize;
         while idx < tokens.len() {
-            match tokens[idx].as_str() {
+            match tokens[idx] {
                 "{" => {
                     if depth == 0 {
-                        section = match pending_header.take().as_deref() {
+                        section = match pending_header.take() {
                             Some(s) if s.eq_ignore_ascii_case("MixGroups") => Section::MixGroups,
                             Some(s) if s.eq_ignore_ascii_case("SoundMixers") => {
                                 Section::SoundMixers
@@ -344,7 +344,7 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                                 }
                                 budget.slots::<Mix>(1)?;
                                 mixes.push(Mix {
-                                    name: budget.copy(&name)?,
+                                    name: budget.copy(name)?,
                                     levels: Vec::new(),
                                 });
                             }
@@ -357,7 +357,7 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                                 }
                                 budget.slots::<MixLayer>(1)?;
                                 layers.push(MixLayer {
-                                    name: budget.copy(&name)?,
+                                    name: budget.copy(name)?,
                                     levels: Vec::new(),
                                     triggers: Vec::new(),
                                 });
@@ -385,14 +385,14 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                         || (depth == 1
                             && matches!(section, Section::SoundMixers | Section::MixLayers))
                     {
-                        pending_header = Some(row[0].clone());
+                        pending_header = Some(legacy_value(row[0]));
                         idx += 1;
                         continue;
                     }
                     // Consume the rest of this line as a tabular row (stop before any inline brace).
                     let end = row
                         .iter()
-                        .position(|t| t == "{" || t == "}")
+                        .position(|token| matches!(*token, "{" | "}"))
                         .unwrap_or(row.len());
                     let cols = &row[..end];
                     match (depth, &section) {
@@ -406,25 +406,24 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                                     "more MixGroups than any file has",
                                 ));
                             }
-                            if cols[0].is_empty() {
+                            if legacy_value(cols[0]).is_empty() {
                                 return Err(malformed("soundmixers", "a mix group has no name"));
                             }
                             budget.slots::<MixGroup>(1)?;
                             groups.push(MixGroup {
-                                name: budget.copy(&cols[0])?,
-                                path_substring: budget.copy(&cols[1])?,
-                                class_substring: budget.copy(&cols[2])?,
-                                sound_level_min: if cols[4].is_empty() {
+                                name: budget.copy(legacy_value(cols[0]))?,
+                                path_substring: budget.copy(legacy_value(cols[1]))?,
+                                class_substring: budget.copy(legacy_value(cols[2]))?,
+                                sound_level_min: if legacy_value(cols[4]).is_empty() {
                                     None
                                 } else {
-                                    Some(parse_legacy_f32(&cols[4], "sndlvl_min")?)
+                                    Some(parse_legacy_f32(cols[4], "sndlvl_min")?)
                                 },
-                                priority: parse_legacy_f32(&cols[6], "priority")? as i32,
-                                is_ducked: parse_legacy_f32(&cols[7], "is_ducked")? != 0.0,
-                                causes_ducking: parse_legacy_f32(&cols[8], "causes_ducking")?
-                                    != 0.0,
-                                duck_to_percent: parse_legacy_f32(&cols[9], "duck_to_percent")?,
-                                ducker_threshold: parse_legacy_f32(&cols[10], "ducker_threshold")?,
+                                priority: parse_legacy_f32(cols[6], "priority")? as i32,
+                                is_ducked: parse_legacy_f32(cols[7], "is_ducked")? != 0.0,
+                                causes_ducking: parse_legacy_f32(cols[8], "causes_ducking")? != 0.0,
+                                duck_to_percent: parse_legacy_f32(cols[9], "duck_to_percent")?,
+                                ducker_threshold: parse_legacy_f32(cols[10], "ducker_threshold")?,
                             });
                         }
                         (2, Section::SoundMixers) => {
@@ -458,10 +457,9 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                                     "incomplete LayerTriggers row",
                                 ));
                             }
-                            if let Some(layer) = layers
-                                .iter_mut()
-                                .find(|layer| layer.name.eq_ignore_ascii_case(&cols[0]))
-                            {
+                            if let Some(layer) = layers.iter_mut().find(|layer| {
+                                layer.name.eq_ignore_ascii_case(legacy_value(cols[0]))
+                            }) {
                                 if layer.triggers.len() >= MAX_TRIGGERS {
                                     return Err(malformed(
                                         "soundmixers",
@@ -470,12 +468,12 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
                                 }
                                 budget.slots::<LayerTrigger>(1)?;
                                 layer.triggers.push(LayerTrigger {
-                                    trigger: budget.copy(&cols[1])?,
-                                    threshold: parse_legacy_f32(&cols[2], "threshold")?,
-                                    amount: parse_legacy_f32(&cols[3], "mixamount")?,
-                                    attack: max_ordered(parse_legacy_f32(&cols[4], "attack")?, 0.0),
+                                    trigger: budget.copy(legacy_value(cols[1]))?,
+                                    threshold: parse_legacy_f32(cols[2], "threshold")?,
+                                    amount: parse_legacy_f32(cols[3], "mixamount")?,
+                                    attack: max_ordered(parse_legacy_f32(cols[4], "attack")?, 0.0),
                                     release: max_ordered(
-                                        parse_legacy_f32(&cols[5], "release")?,
+                                        parse_legacy_f32(cols[5], "release")?,
                                         0.0,
                                     ),
                                 });
@@ -501,14 +499,14 @@ fn read_legacy_mixer(bytes: &[u8], budget: &mut Budget) -> Result<SoundMixer> {
     })
 }
 
-fn parse_legacy_level(cols: &[String], budget: &mut Budget) -> Result<GroupLevel> {
+fn parse_legacy_level(cols: &[&str], budget: &mut Budget) -> Result<GroupLevel> {
     if cols.len() < 2 {
         return Err(malformed("soundmixers", "incomplete level row"));
     }
     budget.slots::<GroupLevel>(1)?;
     Ok(GroupLevel {
-        group: budget.copy(&cols[0])?,
-        volume: parse_legacy_f32(&cols[1], "vol")?,
+        group: budget.copy(legacy_value(cols[0]))?,
+        volume: parse_legacy_f32(cols[1], "vol")?,
         level: cols
             .get(2)
             .map_or(Ok(1.0), |v| parse_legacy_f32(v, "lvl"))?,
@@ -519,7 +517,7 @@ fn parse_legacy_level(cols: &[String], budget: &mut Budget) -> Result<GroupLevel
 }
 
 fn parse_legacy_f32(text: &str, key: &str) -> Result<f32> {
-    let value: f64 = text
+    let value: f64 = legacy_value(text)
         .trim()
         .parse()
         .map_err(|_| malformed("soundmixers", format!("{key} is not a number")))?;
@@ -536,32 +534,32 @@ fn parse_legacy_f32(text: &str, key: &str) -> Result<f32> {
     Ok(narrowed)
 }
 
-fn tokenize_legacy_line(line: &str) -> Result<Vec<String>> {
+fn legacy_value(token: &str) -> &str {
+    token
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(token)
+}
+
+fn tokenize_legacy_line<'a>(line: &'a str, budget: &mut Budget) -> Result<Vec<&'a str>> {
     let bytes = line.as_bytes();
-    let mut out = Vec::new();
+    let mut tokens = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        let start = i;
         match bytes[i] {
-            b if b.is_ascii_whitespace() => i += 1,
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+                continue;
+            }
             b'/' if bytes.get(i + 1) == Some(&b'/') => break,
-            b'{' => {
-                out.push("{".to_owned());
-                i += 1;
-            }
-            b'}' => {
-                out.push("}".to_owned());
-                i += 1;
-            }
+            b'{' | b'}' => i += 1,
             b'"' => {
-                let start = i + 1;
-                let end = line[start..]
-                    .find('"')
-                    .ok_or_else(|| malformed("soundmixers", "unterminated string"))?;
-                out.push(line[start..start + end].to_owned());
-                i = start + end + 1;
+                i = crate::kv1::quoted_end(bytes, i + 1)
+                    .map_err(|_| malformed("soundmixers", "unterminated string"))?
+                    + 1;
             }
             _ => {
-                let start = i;
                 while i < bytes.len()
                     && !bytes[i].is_ascii_whitespace()
                     && !matches!(bytes[i], b'{' | b'}' | b'"')
@@ -569,16 +567,38 @@ fn tokenize_legacy_line(line: &str) -> Result<Vec<String>> {
                 {
                     i += 1;
                 }
-                out.push(line[start..i].to_owned());
             }
         }
+        if tokens.len() == tokens.capacity() {
+            let growth = tokens.len().max(4);
+            budget.slots::<&str>(growth)?;
+            tokens.reserve_exact(growth);
+        }
+        tokens.push(&line[start..i]);
     }
-    Ok(out)
+    Ok(tokens)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_mixer_charges_tokens_in_skipped_sections() {
+        let ignored = r#""" "#.repeat(2048);
+        let input =
+            format!("Unused {{\n{ignored}\n}}\nMixGroups {{\nall fx class ch 1 2 3 0 0 20 50\n}}");
+        let error =
+            read_sound_mixer(input.as_bytes(), &mut Budget::new(input.len() + 512)).unwrap_err();
+        assert!(error.to_string().contains("bytes more than it may"));
+    }
+
+    #[test]
+    fn legacy_mixer_keeps_quoted_braces_as_column_values() {
+        let input = b"MixGroups {\nall \"{\" class ch 1 2 3 0 0 20 50\n}";
+        let mixer = read_sound_mixer(input, &mut Budget::default()).unwrap();
+        assert_eq!(mixer.groups[0].path_substring, "{");
+    }
 
     const FILE: &str = r#"<!-- kv3 -->
 {
