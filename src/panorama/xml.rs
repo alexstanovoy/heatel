@@ -9,6 +9,7 @@ use super::{
     Layout, MAX_ATTRIBUTES_PER_PANEL, MAX_LAYOUT_DEPTH, MAX_PANELS, Panel, Script, Snippet,
     StyleInclude,
     layout::{MAX_INCLUDES, MAX_SNIPPETS, set_attribute},
+    push_bounded,
 };
 
 struct Element<'a> {
@@ -366,12 +367,7 @@ fn entity_character(name: &str) -> Option<char> {
 }
 
 fn push<T>(out: &mut Vec<T>, value: T, max: usize, budget: &mut Budget) -> Result<()> {
-    if out.len() >= max {
-        return Err(malformed("vxml", "too many layout entries"));
-    }
-    budget.slots::<T>(1)?;
-    out.push(value);
-    Ok(())
+    push_bounded(out, value, max, "vxml", "too many layout entries", budget)
 }
 
 pub(super) fn layout(text: &str, budget: &mut Budget) -> Result<Layout> {

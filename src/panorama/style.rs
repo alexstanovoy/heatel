@@ -1,3 +1,4 @@
+use super::push_bounded;
 use super::source::{MAX_SOURCE_BYTES, SourceKind, source_from_resource};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
@@ -30,16 +31,23 @@ pub const MAX_NOT_DEPTH: usize = 4;
 
 /// Advances `pos` past one UTF-8 character in `s`, staying on a valid char boundary.
 fn advance_char(s: &str, pos: usize) -> usize {
-    match s.get(pos..).and_then(|tail| tail.chars().next()) {
-        Some(ch) => pos + ch.len_utf8(),
-        None => s.len(),
-    }
+    s.get(pos..)
+        .and_then(|tail| tail.chars().next())
+        .map_or(s.len(), |ch| pos + ch.len_utf8())
 }
 
-/// Advances past an ASCII backslash `\` and the full UTF-8 character that follows it (if any).
-fn advance_escape(s: &str, pos: usize) -> usize {
-    let after_slash = (pos + 1).min(s.len());
-    advance_char(s, after_slash)
+/// Advances one step inside a single- or double-quoted CSS string, clearing `*quote` on close.
+fn step_quoted(s: &str, pos: usize, quote: &mut u8) -> usize {
+    let b = s.as_bytes()[pos];
+    if b == b'\\' {
+        return advance_char(s, (pos + 1).min(s.len()));
+    }
+    if b == *quote {
+        *quote = 0;
+        pos + 1
+    } else {
+        advance_char(s, pos)
+    }
 }
 
 /// Skips from the opening `/*` at `pos` to just after the closing `*/`, or to `s.len()`.
@@ -290,22 +298,26 @@ pub fn style_from_resource(resource: &Resource<'_>, budget: &mut Budget) -> Resu
     Ok(sheet)
 }
 
+fn non_null<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    root.get(key)
+        .filter(|v| !matches!(v.unflagged(), Value::Null))
+}
+
 fn source_locations(
     root: &Value,
     text_len: usize,
     budget: &mut Budget,
 ) -> Result<Vec<SourceLocation>> {
-    if let Some(table) = root.get("DBITSLC") {
-        if matches!(table.unflagged(), Value::Null) {
-            return Ok(Vec::new());
-        }
+    if let Some(table) = non_null(root, "DBITSLC") {
         return dbitslc_locations(table, text_len, budget);
     }
-    if let Some(ranges) = root.get("SourceByteRangeToDestByteRange") {
-        if matches!(ranges.unflagged(), Value::Null) {
-            return Ok(Vec::new());
-        }
-        return legacy_range_locations(root.get("SourceLineByteIndexes"), ranges, text_len, budget);
+    if let Some(ranges) = non_null(root, "SourceByteRangeToDestByteRange") {
+        return legacy_range_locations(
+            non_null(root, "SourceLineByteIndexes"),
+            ranges,
+            text_len,
+            budget,
+        );
     }
     Ok(Vec::new())
 }
@@ -316,15 +328,30 @@ fn source_u32(v: &Value) -> Result<u32> {
         .ok_or_else(|| malformed("vcss", "invalid source location"))
 }
 
+fn bounded_rows<'a>(table: &'a Value, reason: &str) -> Result<&'a [Value]> {
+    table
+        .as_array()
+        .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
+        .ok_or_else(|| malformed("vcss", reason))
+}
+
+fn check_offset(offset: u32, previous: &mut u32, text_len: usize) -> Result<u32> {
+    if offset < *previous || offset as usize > text_len {
+        return Err(malformed(
+            "vcss",
+            "source location outside the compiled CSS",
+        ));
+    }
+    *previous = offset;
+    Ok(offset)
+}
+
 fn dbitslc_locations(
     table: &Value,
     text_len: usize,
     budget: &mut Budget,
 ) -> Result<Vec<SourceLocation>> {
-    let rows = table
-        .as_array()
-        .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
-        .ok_or_else(|| malformed("vcss", "invalid source map table"))?;
+    let rows = bounded_rows(table, "invalid source map table")?;
     budget.slots::<SourceLocation>(rows.len())?;
     let mut output = Vec::with_capacity(rows.len());
     let mut previous = 0;
@@ -335,19 +362,11 @@ fn dbitslc_locations(
                 "source location must have three integers",
             ));
         };
-        let offset = source_u32(offset)?;
-        if offset < previous || offset as usize > text_len {
-            return Err(malformed(
-                "vcss",
-                "source location outside the compiled CSS",
-            ));
-        }
         output.push(SourceLocation {
-            offset,
+            offset: check_offset(source_u32(offset)?, &mut previous, text_len)?,
             line: source_u32(line)?,
             column: source_u32(column)?,
         });
-        previous = offset;
     }
     Ok(output)
 }
@@ -359,13 +378,8 @@ fn legacy_range_locations(
     budget: &mut Budget,
 ) -> Result<Vec<SourceLocation>> {
     let mut line_starts = Vec::new();
-    if let Some(lines) = line_indexes
-        && !matches!(lines.unflagged(), Value::Null)
-    {
-        let rows = lines
-            .as_array()
-            .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
-            .ok_or_else(|| malformed("vcss", "invalid legacy source line table"))?;
+    if let Some(lines) = line_indexes {
+        let rows = bounded_rows(lines, "invalid legacy source line table")?;
         budget.slots::<u32>(rows.len())?;
         line_starts.reserve(rows.len());
         let mut prev_line = 0u32;
@@ -379,10 +393,7 @@ fn legacy_range_locations(
         }
     }
 
-    let rows = ranges
-        .as_array()
-        .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
-        .ok_or_else(|| malformed("vcss", "invalid legacy source range table"))?;
+    let rows = bounded_rows(ranges, "invalid legacy source range table")?;
     budget.slots::<SourceLocation>(rows.len())?;
     let mut output = Vec::with_capacity(rows.len());
     let mut previous = 0u32;
@@ -393,36 +404,30 @@ fn legacy_range_locations(
                 "legacy source range must pair source and destination spans",
             ));
         };
-        let Some([src_start, _src_end]) = src.as_array() else {
+        let Some([src_start, _]) = src.as_array() else {
             return Err(malformed("vcss", "invalid legacy source span"));
         };
-        let Some([dst_start, _dst_end]) = dst.as_array() else {
+        let Some([dst_start, _]) = dst.as_array() else {
             return Err(malformed("vcss", "invalid legacy destination span"));
         };
         let src_start = source_u32(src_start)?;
-        let offset = source_u32(dst_start)?;
-        if offset < previous || offset as usize > text_len {
-            return Err(malformed(
-                "vcss",
-                "source location outside the compiled CSS",
-            ));
-        }
+        let offset = check_offset(source_u32(dst_start)?, &mut previous, text_len)?;
         let (line, column) = if line_starts.is_empty() {
             (1, src_start.saturating_add(1))
         } else {
             let idx = line_starts
                 .partition_point(|&start| start <= src_start)
                 .saturating_sub(1);
-            let line = u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1);
-            let column = src_start.saturating_sub(line_starts[idx]).saturating_add(1);
-            (line, column)
+            (
+                u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1),
+                src_start.saturating_sub(line_starts[idx]).saturating_add(1),
+            )
         };
         output.push(SourceLocation {
             offset,
             line,
             column,
         });
-        previous = offset;
     }
     Ok(output)
 }
@@ -465,6 +470,12 @@ impl<'a> CssParser<'a> {
         self.src.as_bytes().get(self.pos).copied()
     }
 
+    fn eat(&mut self, byte: u8) -> bool {
+        let matched = self.peek() == Some(byte);
+        self.pos += usize::from(matched);
+        matched
+    }
+
     fn skip_ws_and_comments(&mut self) {
         let bytes = self.src.as_bytes();
         while self.pos < bytes.len() {
@@ -491,80 +502,61 @@ impl<'a> CssParser<'a> {
         }
         loop {
             self.skip_ws_and_comments();
-            let Some(b) = self.peek() else {
-                break;
-            };
-            if b == b';' || b == b'}' {
-                self.pos += 1;
-                continue;
-            }
-            if b == b'@' {
-                self.parse_at_rule(sheet)?;
-            } else {
-                self.parse_rule(sheet)?;
+            match self.peek() {
+                None => break,
+                Some(b';' | b'}') => self.pos += 1,
+                Some(b'@') => self.parse_at_rule(sheet)?,
+                Some(_) => self.parse_rule(sheet)?,
             }
         }
         Ok(())
     }
 
+    fn push<T>(&mut self, out: &mut Vec<T>, value: T, max: usize, reason: &str) -> Result<()> {
+        push_bounded(out, value, max, "vcss", reason, self.budget)
+    }
+
     fn parse_at_rule(&mut self, sheet: &mut Stylesheet) -> Result<()> {
         self.pos += 1; // consume '@'
-        let kw_start = self.pos;
-        while let Some(b) = self.peek() {
-            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let keyword = &self.src[kw_start..self.pos];
+        let keyword = take_ident(self.src, &mut self.pos);
         self.skip_ws_and_comments();
         if keyword.eq_ignore_ascii_case("define") {
-            let line = self.read_until_semicolon_or_brace();
-            if self.peek() == Some(b';') {
-                self.pos += 1;
-            }
+            let line = self.read_until(true);
+            self.eat(b';');
             if let Some((name, value)) = line.split_once(':') {
-                let name = name.trim();
-                let value = value.trim();
+                let (name, value) = (name.trim(), value.trim());
                 if !name.is_empty() {
-                    if sheet.defines.len() >= MAX_DEFINES {
-                        return Err(malformed(
-                            "vcss",
-                            format!("more than {MAX_DEFINES} @define entries"),
-                        ));
-                    }
-                    self.budget.slots::<Define>(1)?;
-                    sheet.defines.push(Define {
+                    let define = Define {
                         name: self.budget.copy(name)?,
                         value: self.budget.copy(value)?,
-                    });
+                    };
+                    self.push(
+                        &mut sheet.defines,
+                        define,
+                        MAX_DEFINES,
+                        "too many @define entries",
+                    )?;
                 }
             }
         } else if keyword.eq_ignore_ascii_case("import") {
-            let line = self.read_until_semicolon_or_brace();
-            if self.peek() == Some(b';') {
-                self.pos += 1;
-            }
+            let line = self.read_until(true);
+            self.eat(b';');
             let target = unwrap_import_target(line.trim());
             if !target.is_empty() {
-                if sheet.imports.len() >= MAX_IMPORTS {
-                    return Err(malformed(
-                        "vcss",
-                        format!("more than {MAX_IMPORTS} @import directives"),
-                    ));
-                }
-                self.budget.slots::<String>(1)?;
-                sheet.imports.push(self.budget.copy(target)?);
+                let path = self.budget.copy(target)?;
+                self.push(
+                    &mut sheet.imports,
+                    path,
+                    MAX_IMPORTS,
+                    "too many @import directives",
+                )?;
             }
         } else if keyword.eq_ignore_ascii_case("keyframes") {
             self.parse_keyframes(sheet)?;
         } else {
             // Skip unknown at-rule safely: either up to ';' or balanced '{ ... }'.
-            let _ = self.read_until_semicolon_or_brace();
-            if self.peek() == Some(b';') {
-                self.pos += 1;
-            } else if self.peek() == Some(b'{') {
+            let _ = self.read_until(true);
+            if !self.eat(b';') && self.peek() == Some(b'{') {
                 self.skip_balanced_block();
             }
         }
@@ -572,15 +564,11 @@ impl<'a> CssParser<'a> {
     }
 
     fn parse_keyframes(&mut self, sheet: &mut Stylesheet) -> Result<()> {
-        let name_raw = self.read_until_semicolon_or_brace().trim();
-        let name_str = unquote(name_raw);
-        if self.peek() != Some(b'{') {
-            if self.peek() == Some(b';') {
-                self.pos += 1;
-            }
+        let name_str = unquote(self.read_until(true).trim());
+        if !self.eat(b'{') {
+            self.eat(b';');
             return Ok(());
         }
-        self.pos += 1; // consume '{'
         let mut stops = Vec::new();
         loop {
             self.skip_ws_and_comments();
@@ -591,9 +579,8 @@ impl<'a> CssParser<'a> {
                     break;
                 }
                 Some(_) => {
-                    let offset_raw = self.read_until_semicolon_or_brace().trim();
-                    if self.peek() == Some(b'{') {
-                        self.pos += 1;
+                    let offset_raw = self.read_until(true).trim();
+                    if self.eat(b'{') {
                         let declarations = self.parse_declarations()?;
                         if !offset_raw.is_empty() && stops.len() < MAX_DECLARATIONS_PER_RULE {
                             self.budget.slots::<KeyframeStop>(1)?;
@@ -602,57 +589,41 @@ impl<'a> CssParser<'a> {
                                 declarations,
                             });
                         }
-                    } else if self.peek() == Some(b';') {
-                        self.pos += 1;
-                    } else if self.peek() == Some(b'}') {
-                        self.pos += 1;
+                    } else if !self.eat(b';') && self.eat(b'}') {
                         break;
                     }
                 }
             }
         }
         if !name_str.is_empty() {
-            if sheet.keyframes.len() >= MAX_KEYFRAMES {
-                return Err(malformed(
-                    "vcss",
-                    format!("more than {MAX_KEYFRAMES} @keyframes blocks"),
-                ));
-            }
-            self.budget.slots::<Keyframes>(1)?;
-            sheet.keyframes.push(Keyframes {
+            let kf = Keyframes {
                 name: self.budget.copy(name_str)?,
                 stops,
-            });
+            };
+            self.push(
+                &mut sheet.keyframes,
+                kf,
+                MAX_KEYFRAMES,
+                "too many @keyframes blocks",
+            )?;
         }
         Ok(())
     }
 
     fn parse_rule(&mut self, sheet: &mut Stylesheet) -> Result<()> {
-        let header = self.read_until_semicolon_or_brace();
-        match self.peek() {
-            Some(b'{') => {
-                self.pos += 1;
-            }
-            Some(b';') => {
-                self.pos += 1;
-                return Ok(());
-            }
-            _ => return Ok(()),
+        let header = self.read_until(true);
+        if !self.eat(b'{') {
+            self.eat(b';');
+            return Ok(());
         }
         let declarations = self.parse_declarations()?;
         let selectors = parse_selector_list(header.trim(), self.budget)?;
         if !selectors.is_empty() {
-            if sheet.rules.len() >= MAX_RULES {
-                return Err(malformed(
-                    "vcss",
-                    format!("more than {MAX_RULES} style rules"),
-                ));
-            }
-            self.budget.slots::<Rule>(1)?;
-            sheet.rules.push(Rule {
+            let rule = Rule {
                 selectors,
                 declarations,
-            });
+            };
+            self.push(&mut sheet.rules, rule, MAX_RULES, "too many style rules")?;
         }
         Ok(())
     }
@@ -667,36 +638,28 @@ impl<'a> CssParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                Some(b';') => {
-                    self.pos += 1;
-                    continue;
-                }
+                Some(b';') => self.pos += 1,
                 Some(_) => {
-                    let raw = self.read_declaration_chunk();
-                    if self.peek() == Some(b';') {
-                        self.pos += 1;
-                    }
-                    let trimmed = raw.trim();
-                    if let Some((prop, val)) = trimmed.split_once(':') {
+                    // Tolerates unmatched `(` in Valve stylesheets so a single typo never
+                    // swallows subsequent declarations.
+                    let raw = self.read_until(false);
+                    self.eat(b';');
+                    if let Some((prop, val)) = raw.trim().split_once(':') {
                         let prop = prop.trim();
                         let val = strip_inline_comments(val.trim());
                         let val = val.trim();
                         if !prop.is_empty() && !val.is_empty() {
-                            if out.len() >= MAX_DECLARATIONS_PER_RULE {
-                                return Err(malformed(
-                                    "vcss",
-                                    format!(
-                                        "more than {MAX_DECLARATIONS_PER_RULE} declarations in a rule"
-                                    ),
-                                ));
-                            }
-                            self.budget.slots::<Declaration>(1)?;
-                            let prop_lower = prop.to_ascii_lowercase();
-                            self.budget.string_of(prop_lower.len())?;
-                            out.push(Declaration {
-                                property: prop_lower,
+                            self.budget.string_of(prop.len())?;
+                            let decl = Declaration {
+                                property: prop.to_ascii_lowercase(),
                                 value: self.budget.copy(val)?,
-                            });
+                            };
+                            self.push(
+                                &mut out,
+                                decl,
+                                MAX_DECLARATIONS_PER_RULE,
+                                "too many declarations in a rule",
+                            )?;
                         }
                     }
                 }
@@ -705,67 +668,24 @@ impl<'a> CssParser<'a> {
         Ok(out)
     }
 
-    /// Reads raw text up to `;`, `{`, or `}` (outside quotes and comments).
-    fn read_until_semicolon_or_brace(&mut self) -> &'a str {
+    /// Reads raw text up to `;`, `}`, or (when `stop_at_open_brace`) `{`, outside quotes and
+    /// block comments.
+    fn read_until(&mut self, stop_at_open_brace: bool) -> &'a str {
         let start = self.pos;
         let bytes = self.src.as_bytes();
         let mut quote = 0u8;
         while self.pos < bytes.len() {
-            let b = bytes[self.pos];
             if quote != 0 {
-                if b == b'\\' {
-                    self.pos = advance_escape(self.src, self.pos);
-                    continue;
-                }
-                if b == quote {
-                    quote = 0;
-                    self.pos += 1;
-                } else {
-                    self.pos = advance_char(self.src, self.pos);
-                }
+                self.pos = step_quoted(self.src, self.pos, &mut quote);
                 continue;
             }
+            let b = bytes[self.pos];
             if b == b'"' || b == b'\'' {
                 quote = b;
                 self.pos += 1;
             } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
                 self.pos = skip_block_comment(self.src, self.pos);
-            } else if b == b';' || b == b'{' || b == b'}' {
-                break;
-            } else {
-                self.pos = advance_char(self.src, self.pos);
-            }
-        }
-        &self.src[start..self.pos]
-    }
-
-    /// Reads one declaration up to `;` or `}` outside quotes (tolerates unmatched `(` in Valve
-    /// stylesheets so a single typo never swallows subsequent declarations).
-    fn read_declaration_chunk(&mut self) -> &'a str {
-        let start = self.pos;
-        let bytes = self.src.as_bytes();
-        let mut quote = 0u8;
-        while self.pos < bytes.len() {
-            let b = bytes[self.pos];
-            if quote != 0 {
-                if b == b'\\' {
-                    self.pos = advance_escape(self.src, self.pos);
-                    continue;
-                }
-                if b == quote {
-                    quote = 0;
-                    self.pos += 1;
-                } else {
-                    self.pos = advance_char(self.src, self.pos);
-                }
-                continue;
-            }
-            if b == b'"' || b == b'\'' {
-                quote = b;
-                self.pos += 1;
-            } else if b == b'/' && bytes.get(self.pos + 1) == Some(&b'*') {
-                self.pos = skip_block_comment(self.src, self.pos);
-            } else if b == b';' || b == b'}' {
+            } else if b == b';' || b == b'}' || (stop_at_open_brace && b == b'{') {
                 break;
             } else {
                 self.pos = advance_char(self.src, self.pos);
@@ -775,30 +695,19 @@ impl<'a> CssParser<'a> {
     }
 
     fn skip_balanced_block(&mut self) {
-        let bytes = self.src.as_bytes();
-        if self.peek() != Some(b'{') {
+        if !self.eat(b'{') {
             return;
         }
-        self.pos += 1;
+        let bytes = self.src.as_bytes();
         let mut depth = 1usize;
         let mut quote = 0u8;
         while self.pos < bytes.len() && depth > 0 {
-            let b = bytes[self.pos];
             if quote != 0 {
-                if b == b'\\' {
-                    self.pos = advance_escape(self.src, self.pos);
-                    continue;
-                }
-                if b == quote {
-                    quote = 0;
-                    self.pos += 1;
-                } else {
-                    self.pos = advance_char(self.src, self.pos);
-                }
+                self.pos = step_quoted(self.src, self.pos, &mut quote);
                 continue;
             }
-            match b {
-                b'"' | b'\'' => {
+            match bytes[self.pos] {
+                b @ (b'"' | b'\'') => {
                     quote = b;
                     self.pos += 1;
                 }
@@ -810,9 +719,7 @@ impl<'a> CssParser<'a> {
                     depth -= 1;
                     self.pos += 1;
                 }
-                _ => {
-                    self.pos = advance_char(self.src, self.pos);
-                }
+                _ => self.pos = advance_char(self.src, self.pos),
             }
         }
     }
@@ -827,36 +734,19 @@ fn strip_inline_comments(input: &str) -> String {
     let mut i = 0usize;
     let mut quote = 0u8;
     while i < bytes.len() {
-        let b = bytes[i];
-        if quote != 0 {
-            if b == b'\\' {
-                let next = advance_escape(input, i);
-                out.push_str(&input[i..next]);
-                i = next;
-                continue;
-            }
-            if b == quote {
-                quote = 0;
-                out.push(b as char);
-                i += 1;
-            } else {
-                let next = advance_char(input, i);
-                out.push_str(&input[i..next]);
-                i = next;
-            }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = b;
-            out.push(b as char);
-            i += 1;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        let next = if quote != 0 {
+            step_quoted(input, i, &mut quote)
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i = skip_block_comment(input, i);
+            continue;
+        } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = bytes[i];
+            i + 1
         } else {
-            let next = advance_char(input, i);
-            out.push_str(&input[i..next]);
-            i = next;
-        }
+            advance_char(input, i)
+        };
+        out.push_str(&input[i..next]);
+        i = next;
     }
     out
 }
@@ -887,39 +777,33 @@ fn unwrap_import_target(s: &str) -> &str {
 
 fn parse_selector_list(input: &str, budget: &mut Budget) -> Result<Vec<Selector>> {
     let mut selectors = Vec::new();
+    let mut push = |part: &str| -> Result<()> {
+        if let Some(sel) = parse_selector(part.trim(), budget)? {
+            push_bounded(
+                &mut selectors,
+                sel,
+                MAX_SELECTORS_PER_RULE,
+                "vcss",
+                "too many selectors in a rule",
+                budget,
+            )?;
+        }
+        Ok(())
+    };
     let mut start = 0usize;
     let mut paren_depth = 0usize;
-    let bytes = input.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in input.as_bytes().iter().enumerate() {
         match b {
             b'(' => paren_depth += 1,
             b')' => paren_depth = paren_depth.saturating_sub(1),
             b',' if paren_depth == 0 => {
-                if let Some(sel) = parse_selector(input[start..i].trim(), budget)? {
-                    if selectors.len() >= MAX_SELECTORS_PER_RULE {
-                        return Err(malformed(
-                            "vcss",
-                            format!("more than {MAX_SELECTORS_PER_RULE} selectors in a rule"),
-                        ));
-                    }
-                    budget.slots::<Selector>(1)?;
-                    selectors.push(sel);
-                }
+                push(&input[start..i])?;
                 start = i + 1;
             }
             _ => {}
         }
     }
-    if let Some(sel) = parse_selector(input[start..].trim(), budget)? {
-        if selectors.len() >= MAX_SELECTORS_PER_RULE {
-            return Err(malformed(
-                "vcss",
-                format!("more than {MAX_SELECTORS_PER_RULE} selectors in a rule"),
-            ));
-        }
-        budget.slots::<Selector>(1)?;
-        selectors.push(sel);
-    }
+    push(&input[start..])?;
     Ok(selectors)
 }
 
@@ -933,9 +817,8 @@ fn parse_selector(input: &str, budget: &mut Budget) -> Result<Option<Selector>> 
     let mut pending_combinator: Option<Combinator> = None;
 
     while pos < bytes.len() {
-        let mut saw_ws = false;
+        let before_ws = pos;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            saw_ws = true;
             pos += 1;
         }
         if pos >= bytes.len() {
@@ -950,7 +833,7 @@ fn parse_selector(input: &str, budget: &mut Budget) -> Result<Option<Selector>> 
             if pos >= bytes.len() {
                 break;
             }
-        } else if saw_ws && !segments.is_empty() && pending_combinator.is_none() {
+        } else if pos > before_ws && !segments.is_empty() && pending_combinator.is_none() {
             pending_combinator = Some(Combinator::Descendant);
         }
 
@@ -964,34 +847,36 @@ fn parse_selector(input: &str, budget: &mut Budget) -> Result<Option<Selector>> 
         if compound.is_empty() {
             continue;
         }
-        if segments.len() >= MAX_SEGMENTS_PER_SELECTOR {
-            return Err(malformed(
-                "vcss",
-                format!("selector exceeds {MAX_SEGMENTS_PER_SELECTOR} segments"),
-            ));
-        }
-        let combinator = if segments.is_empty() {
-            None
-        } else {
-            Some(pending_combinator.unwrap_or(Combinator::Descendant))
-        };
+        let combinator =
+            (!segments.is_empty()).then(|| pending_combinator.unwrap_or(Combinator::Descendant));
         pending_combinator = None;
-        budget.slots::<SelectorSegment>(1)?;
-        segments.push(SelectorSegment {
-            combinator,
-            compound,
-        });
+        push_bounded(
+            &mut segments,
+            SelectorSegment {
+                combinator,
+                compound,
+            },
+            MAX_SEGMENTS_PER_SELECTOR,
+            "vcss",
+            "selector exceeds segment limit",
+            budget,
+        )?;
     }
 
-    if segments.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(Selector { segments }))
-    }
+    Ok((!segments.is_empty()).then_some(Selector { segments }))
 }
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn take_ident<'a>(input: &'a str, pos: &mut usize) -> &'a str {
+    let bytes = input.as_bytes();
+    let start = *pos;
+    while *pos < bytes.len() && is_ident_byte(bytes[*pos]) {
+        *pos += 1;
+    }
+    &input[start..*pos]
 }
 
 fn parse_compound(
@@ -1003,120 +888,91 @@ fn parse_compound(
     let bytes = input.as_bytes();
     let mut compound = CompoundSelector::default();
     let mut simple_count = 0usize;
+    let mut bump_simple = || -> Result<()> {
+        simple_count += 1;
+        if simple_count > MAX_SIMPLE_SELECTORS {
+            return Err(malformed(
+                "vcss",
+                format!("compound selector exceeds {MAX_SIMPLE_SELECTORS} parts"),
+            ));
+        }
+        Ok(())
+    };
 
     while pos < bytes.len() {
-        let b = bytes[pos];
-        if b.is_ascii_whitespace() || b == b'>' || b == b',' || b == b')' {
-            break;
-        }
-        if b == b'*' {
-            pos += 1;
-            continue;
-        }
-        if b == b'#' {
-            pos += 1;
-            let start = pos;
-            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+        match bytes[pos] {
+            b if b.is_ascii_whitespace() || matches!(b, b'>' | b',' | b')') => break,
+            b'*' => pos += 1,
+            b'#' => {
                 pos += 1;
+                let id = take_ident(input, &mut pos);
+                if !id.is_empty() {
+                    compound.id = Some(budget.copy(id)?);
+                }
             }
-            if pos > start {
-                compound.id = Some(budget.copy(&input[start..pos])?);
-            }
-        } else if b == b'.' {
-            pos += 1;
-            let start = pos;
-            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
+            b'.' => {
                 pos += 1;
-            }
-            if pos > start {
-                simple_count += 1;
-                if simple_count > MAX_SIMPLE_SELECTORS {
-                    return Err(malformed(
-                        "vcss",
-                        format!("compound selector exceeds {MAX_SIMPLE_SELECTORS} parts"),
-                    ));
+                let class = take_ident(input, &mut pos);
+                if !class.is_empty() {
+                    bump_simple()?;
+                    budget.slots::<String>(1)?;
+                    compound.classes.push(budget.copy(class)?);
                 }
-                budget.slots::<String>(1)?;
-                compound.classes.push(budget.copy(&input[start..pos])?);
             }
-        } else if b == b':' {
-            pos += 1;
-            if pos < bytes.len() && bytes[pos] == b':' {
-                pos += 1;
-            }
-            let start = pos;
-            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
-                pos += 1;
-            }
-            let name = &input[start..pos];
-            simple_count += 1;
-            if simple_count > MAX_SIMPLE_SELECTORS {
-                return Err(malformed(
-                    "vcss",
-                    format!("compound selector exceeds {MAX_SIMPLE_SELECTORS} parts"),
-                ));
-            }
-            if name.eq_ignore_ascii_case("not") && bytes.get(pos) == Some(&b'(') {
-                if not_depth >= MAX_NOT_DEPTH {
-                    return Err(malformed(
-                        "vcss",
-                        format!(":not() nesting exceeds {MAX_NOT_DEPTH}"),
-                    ));
-                }
-                pos += 1; // consume '('
-                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-                    pos += 1;
-                }
-                let (inner, after_inner) = parse_compound(input, pos, not_depth + 1, budget)?;
-                pos = after_inner;
-                while pos < bytes.len() && bytes[pos] != b')' {
-                    pos = advance_char(input, pos);
-                }
-                if bytes.get(pos) == Some(&b')') {
-                    pos += 1;
-                }
-                budget.slots::<PseudoClass>(1)?;
-                budget.slots::<CompoundSelector>(1)?;
-                compound.pseudos.push(PseudoClass::Not(Box::new(inner)));
-            } else {
-                // Skip optional functional pseudo-class arguments, e.g. `:nth-child(2n)`.
-                if bytes.get(pos) == Some(&b'(') {
-                    let mut depth = 1usize;
-                    pos += 1;
-                    while pos < bytes.len() && depth > 0 {
-                        match bytes[pos] {
-                            b'(' => {
-                                depth += 1;
-                                pos += 1;
-                            }
-                            b')' => {
-                                depth -= 1;
-                                pos += 1;
-                            }
-                            _ => {
-                                pos = advance_char(input, pos);
+            b':' => {
+                pos += 1 + usize::from(bytes.get(pos + 1) == Some(&b':'));
+                let name = take_ident(input, &mut pos);
+                bump_simple()?;
+                if name.eq_ignore_ascii_case("not") && bytes.get(pos) == Some(&b'(') {
+                    if not_depth >= MAX_NOT_DEPTH {
+                        return Err(malformed(
+                            "vcss",
+                            format!(":not() nesting exceeds {MAX_NOT_DEPTH}"),
+                        ));
+                    }
+                    pos += 1; // consume '('
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    let (inner, after_inner) = parse_compound(input, pos, not_depth + 1, budget)?;
+                    pos = after_inner;
+                    while pos < bytes.len() && bytes[pos] != b')' {
+                        pos = advance_char(input, pos);
+                    }
+                    pos += usize::from(bytes.get(pos) == Some(&b')'));
+                    budget.slots::<PseudoClass>(1)?;
+                    budget.slots::<CompoundSelector>(1)?;
+                    compound.pseudos.push(PseudoClass::Not(Box::new(inner)));
+                } else {
+                    // Skip optional functional pseudo-class arguments, e.g. `:nth-child(2n)`.
+                    if bytes.get(pos) == Some(&b'(') {
+                        let mut depth = 1usize;
+                        pos += 1;
+                        while pos < bytes.len() && depth > 0 {
+                            match bytes[pos] {
+                                b'(' => {
+                                    depth += 1;
+                                    pos += 1;
+                                }
+                                b')' => {
+                                    depth -= 1;
+                                    pos += 1;
+                                }
+                                _ => pos = advance_char(input, pos),
                             }
                         }
                     }
-                }
-                if !name.is_empty() {
-                    budget.slots::<PseudoClass>(1)?;
-                    compound.pseudos.push(classify_pseudo(name, budget)?);
+                    if !name.is_empty() {
+                        budget.slots::<PseudoClass>(1)?;
+                        compound.pseudos.push(classify_pseudo(name, budget)?);
+                    }
                 }
             }
-        } else if is_ident_byte(b)
-            && compound.tag.is_none()
-            && compound.id.is_none()
-            && compound.classes.is_empty()
-            && compound.pseudos.is_empty()
-        {
-            let start = pos;
-            while pos < bytes.len() && is_ident_byte(bytes[pos]) {
-                pos += 1;
+            b if is_ident_byte(b) && compound.is_empty() => {
+                let tag = take_ident(input, &mut pos);
+                compound.tag = Some(budget.copy(tag)?);
             }
-            compound.tag = Some(budget.copy(&input[start..pos])?);
-        } else {
-            break;
+            _ => break,
         }
     }
 
@@ -1124,27 +980,21 @@ fn parse_compound(
 }
 
 fn classify_pseudo(name: &str, budget: &mut Budget) -> Result<PseudoClass> {
-    if name.eq_ignore_ascii_case("hover") {
-        Ok(PseudoClass::Hover)
-    } else if name.eq_ignore_ascii_case("active") {
-        Ok(PseudoClass::Active)
-    } else if name.eq_ignore_ascii_case("selected") {
-        Ok(PseudoClass::Selected)
-    } else if name.eq_ignore_ascii_case("disabled") {
-        Ok(PseudoClass::Disabled)
-    } else if name.eq_ignore_ascii_case("enabled") {
-        Ok(PseudoClass::Enabled)
-    } else if name.eq_ignore_ascii_case("focus") {
-        Ok(PseudoClass::Focus)
-    } else if name.eq_ignore_ascii_case("descendantfocus") {
-        Ok(PseudoClass::DescendantFocus)
-    } else if name.eq_ignore_ascii_case("parentdisabled") {
-        Ok(PseudoClass::ParentDisabled)
-    } else {
-        let lower = name.to_ascii_lowercase();
-        budget.string_of(lower.len())?;
-        Ok(PseudoClass::Other(lower))
+    const KNOWN: &[(&str, PseudoClass)] = &[
+        ("hover", PseudoClass::Hover),
+        ("active", PseudoClass::Active),
+        ("selected", PseudoClass::Selected),
+        ("disabled", PseudoClass::Disabled),
+        ("enabled", PseudoClass::Enabled),
+        ("focus", PseudoClass::Focus),
+        ("descendantfocus", PseudoClass::DescendantFocus),
+        ("parentdisabled", PseudoClass::ParentDisabled),
+    ];
+    if let Some((_, pseudo)) = KNOWN.iter().find(|(k, _)| name.eq_ignore_ascii_case(k)) {
+        return Ok(pseudo.clone());
     }
+    budget.string_of(name.len())?;
+    Ok(PseudoClass::Other(name.to_ascii_lowercase()))
 }
 
 #[cfg(test)]

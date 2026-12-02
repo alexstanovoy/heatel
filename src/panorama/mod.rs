@@ -14,6 +14,25 @@ mod source;
 mod style;
 mod xml;
 
+use crate::budget::Budget;
+use crate::error::{Result, malformed};
+
+pub(super) fn push_bounded<T>(
+    out: &mut Vec<T>,
+    value: T,
+    max: usize,
+    what: &'static str,
+    reason: &str,
+    budget: &mut Budget,
+) -> Result<()> {
+    if out.len() >= max {
+        return Err(malformed(what, reason));
+    }
+    budget.slots::<T>(1)?;
+    out.push(value);
+    Ok(())
+}
+
 pub use source::{PanoramaSource, SourceKind, source_from_resource};
 
 pub use layout::{
