@@ -3,7 +3,7 @@
 //! the attribute formats Dota's meshes use.
 
 use crate::budget::Budget;
-use crate::bytes::Cursor;
+use crate::bytes::{Cursor, half_to_f32};
 use crate::error::{Result, malformed};
 use crate::kv3::{self, Value};
 use crate::meshopt;
@@ -517,18 +517,8 @@ fn f32_at(b: &[u8], at: usize) -> f32 {
     f32::from_bits(u32_at(b, at))
 }
 
-/// An IEEE half float.
 fn half_at(b: &[u8], at: usize) -> f32 {
-    let h = u16_at(b, at);
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((h >> 10) & 0x1F);
-    let mantissa = f32::from(h & 0x3FF);
-    sign * match exponent {
-        0 => mantissa * 2f32.powi(-24),
-        31 if mantissa == 0.0 => f32::INFINITY,
-        31 => f32::NAN,
-        _ => (1.0 + mantissa / 1024.0) * 2f32.powi(exponent - 15),
-    }
+    half_to_f32(u16_at(b, at))
 }
 
 /// The first compressed form: an octahedral-like normal in two bytes.
@@ -591,6 +581,29 @@ pub(crate) fn normalize(v: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_half_floats_preserve_nan_payloads_and_signed_zero() {
+        let buffer = Buffer {
+            count: 1,
+            stride: 8,
+            fields: vec![Field {
+                semantic: "TEXCOORD".into(),
+                index: 0,
+                format: R16G16B16A16_FLOAT,
+                offset: 0,
+            }],
+            data: [0x7c01u16, 0xfe55, 0x8000, 0x0001]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        let values = buffer.floats(&buffer.fields[0]).unwrap();
+        assert_eq!(
+            values[0].map(f32::to_bits),
+            [0x7f80_2000, 0xffca_a000, 0x8000_0000, 0x3380_0000]
+        );
+    }
 
     fn shared_layout_vbib(buffer_count: u32) -> Vec<u8> {
         let mut block = Vec::new();

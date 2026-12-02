@@ -3,6 +3,7 @@
 //! the values into a pose and leaves the bones the segment does not cover alone.
 
 use crate::budget::Budget;
+use crate::bytes::half_to_f32;
 use crate::error::{Result, malformed};
 
 /// What a channel of the decode key animates (`m_szVariableName`).
@@ -271,21 +272,7 @@ fn floats<const N: usize>(bytes: &[u8]) -> [f32; N] {
 }
 
 fn halves(bytes: &[u8]) -> [f32; 3] {
-    std::array::from_fn(|i| half(u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]])))
-}
-
-/// An IEEE 754 half as `f32`, exactly.
-pub(crate) fn half(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exponent = u32::from(bits >> 10 & 0x1f);
-    let mantissa = u32::from(bits & 0x3ff);
-    let magnitude = match exponent {
-        // Subnormal: mantissa × 2^-24, a normal f32.
-        0 => (mantissa as f32 * f32::from_bits(0x3380_0000)).to_bits(),
-        0x1f => 0xff << 23 | mantissa << 13,
-        e => (e + 112) << 23 | mantissa << 13,
-    };
-    f32::from_bits(sign | magnitude)
+    std::array::from_fn(|i| half_to_f32(u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]])))
 }
 
 /// Valve's 48-bit quaternion: three 15-bit components (bit 14 set: no bias) scaled to

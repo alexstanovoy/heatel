@@ -7,6 +7,7 @@ use super::rgba::{copy_blocks, decode_blocks, linear_to_srgb, srgb_to_linear, un
 use super::sheet::VTexSheet;
 use super::vtex::{Header, WHAT, rgba8_size};
 use super::{bc6, eac};
+use crate::bytes::half_to_f32;
 use crate::{Budget, Resource, Result, error::malformed};
 
 /// The raw Source 2 texture flags, including any unrecognized bits.
@@ -435,7 +436,7 @@ type FloatBlockDecoder = fn(&[u8]) -> [[f32; 3]; 16];
 
 fn float_blocks(format: PixelFormat) -> Option<FloatBlockDecoder> {
     Some(match format {
-        PixelFormat::Bc6h => |data| bc6::block(data).map(|rgb| rgb.map(half)),
+        PixelFormat::Bc6h => |data| bc6::block(data).map(|rgb| rgb.map(half_to_f32)),
         PixelFormat::EacR11 => eac::red,
         PixelFormat::EacRg11 => eac::red_green,
         _ => return None,
@@ -460,9 +461,9 @@ fn plain_pixel(format: PixelFormat, source: VTexFormat, bytes: &[u8]) -> [f32; 4
         P::R16 => (1, &|i| f32::from(word(i)) / 65535.0),
         P::Rg16 => (2, &|i| f32::from(word(i)) / 65535.0),
         P::Rgba16 => (4, &|i| f32::from(word(i)) / 65535.0),
-        P::R16f => (1, &|i| half(word(i))),
-        P::Rg16f => (2, &|i| half(word(i))),
-        P::Rgba16f => (4, &|i| half(word(i))),
+        P::R16f => (1, &|i| half_to_f32(word(i))),
+        P::Rg16f => (2, &|i| half_to_f32(word(i))),
+        P::Rgba16f => (4, &|i| half_to_f32(word(i))),
         P::R32f => (1, &wide),
         P::R32Uint => (1, &|_| {
             u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
@@ -477,16 +478,4 @@ fn plain_pixel(format: PixelFormat, source: VTexFormat, bytes: &[u8]) -> [f32; 4
         *channel = sample(i);
     }
     pixel
-}
-
-fn half(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exponent = u32::from((bits >> 10) & 31);
-    let mantissa = u32::from(bits & 1023);
-    match exponent {
-        0 if mantissa == 0 => f32::from_bits(sign),
-        0 => f32::from_bits(sign | (103 << 23)) * mantissa as f32,
-        31 => f32::from_bits(sign | 0x7F80_0000 | mantissa << 13),
-        _ => f32::from_bits(sign | (exponent + 112) << 23 | mantissa << 13),
-    }
 }
