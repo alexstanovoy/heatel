@@ -10,6 +10,8 @@ use super::inputs::{self, RGB, RGBA, Remap, Slot};
 use super::look::GroundLayerLook;
 use super::pack::{Pack, orm_channels_uri, orm_uri};
 use super::vmat::{Alpha, Material};
+use crate::bytes::canonicalize_nan;
+use crate::coords::max_ordered;
 use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
 use crate::texture::Role;
@@ -158,8 +160,7 @@ fn convert_with_color(
         let scale = material
             .float("g_flSelfIllumScale")
             .filter(|scale| scale.is_finite())
-            .unwrap_or(1.0)
-            .max(0.0);
+            .map_or(1.0, |scale| max_ordered(scale, 0.0));
         out.emissive = Some(srgb_to_linear([r, g, b]).map(|channel| channel * scale));
     }
     Ok(out)
@@ -169,13 +170,7 @@ fn convert_with_color(
 pub(crate) fn linear_tint([red, green, blue, alpha]: [f32; 4]) -> [f32; 4] {
     let [red, green, blue] = srgb_to_linear([red, green, blue]);
     // World placements expose this tint even when material export falls back to white.
-    [red, green, blue, alpha].map(|channel| {
-        if channel.is_nan() {
-            f32::from_bits(0x7fc0_0000)
-        } else {
-            channel
-        }
-    })
+    [red, green, blue, alpha].map(canonicalize_nan)
 }
 
 fn clamp_color(color: [f32; 4]) -> [f32; 4] {

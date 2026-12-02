@@ -85,13 +85,17 @@ impl Material {
             name: file.trim_end_matches(".vmat").to_owned(),
             shader: shader.unwrap_or_default().to_owned(),
             ints: dictionary(params(data, "m_intParams", "m_nValue"), Value::as_i64),
-            floats: dictionary(params(data, "m_floatParams", "m_flValue"), |v| {
-                v.as_f64().map(|f| f as f32)
-            }),
+            floats: dictionary(
+                params(data, "m_floatParams", "m_flValue"),
+                Value::as_f32_unfiltered,
+            ),
             vectors: dictionary(params(data, "m_vectorParams", "m_value"), |v| {
                 let items = v.as_array()?;
                 Some(std::array::from_fn(|i| {
-                    items.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32
+                    items
+                        .get(i)
+                        .and_then(Value::as_f32_unfiltered)
+                        .unwrap_or(0.0)
                 }))
             }),
             textures: dictionary(params(data, "m_textureParams", "m_pValue"), |v| {
@@ -212,4 +216,36 @@ fn extras(path: &str, data: &Value) -> Json {
         }
     }
     extras
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn material_parameters_narrow_to_stable_nan_bits() {
+        let nan = Value::Float(f64::from_bits(0xfff8_1234_0000_0000));
+        let data = Value::object([
+            (
+                "m_floatParams",
+                Value::from([Value::object([
+                    ("m_name", Value::from("scalar")),
+                    ("m_flValue", nan.clone()),
+                ])]),
+            ),
+            (
+                "m_vectorParams",
+                Value::from([Value::object([
+                    ("m_name", Value::from("vector")),
+                    ("m_value", Value::from([nan, Value::from(-0.0)])),
+                ])]),
+            ),
+        ]);
+        let material = Material::from_vmat("surface.vmat", &data).unwrap();
+        assert_eq!(material.float("scalar").unwrap().to_bits(), 0x7fc0_0000);
+        assert_eq!(
+            material.vector("vector").unwrap().map(f32::to_bits),
+            [0x7fc0_0000, 0x8000_0000, 0, 0]
+        );
+    }
 }

@@ -1,4 +1,4 @@
-use crate::{budget::Budget, error::Result};
+use crate::{budget::Budget, bytes::canonicalize_nan, error::Result};
 
 /// A decoded KV3 document: the format GUID its writer stamped (generic, modeldoc, ...) and the
 /// root value, usually an object.
@@ -301,6 +301,11 @@ impl Value {
     /// Any finite number as `f32`.
     pub fn finite_f32(&self) -> Option<f32> {
         self.as_f64().map(|f| f as f32).filter(|f| f.is_finite())
+    }
+
+    /// A numeric descriptor field as f32, with a stable NaN if the input is NaN.
+    pub(crate) fn as_f32_unfiltered(&self) -> Option<f32> {
+        self.as_f64().map(|value| canonicalize_nan(value as f32))
     }
 
     /// Any finite number as `f64`.

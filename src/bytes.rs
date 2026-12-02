@@ -1,5 +1,14 @@
 use crate::error::{Result, malformed};
 
+/// Gives an invalid computed number a stable representation.
+pub(crate) fn canonicalize_nan(value: f32) -> f32 {
+    if value.is_nan() {
+        f32::from_bits(0x7fc0_0000)
+    } else {
+        value
+    }
+}
+
 /// An IEEE 754 binary16 as `f32`, preserving the sign and all NaN payload bits.
 pub(crate) fn half_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits >> 15) << 31;

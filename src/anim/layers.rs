@@ -459,7 +459,7 @@ fn blend_grid(value: &Value, budget: &mut Budget) -> Result<BlendGrid> {
         BlendDimensions::Single
     };
     let index = |key, axis| value.array(key).get(axis).and_then(Value::as_usize);
-    let keys = |value: &Value, _: &mut Budget| Ok(value.as_f64().unwrap_or_default() as f32);
+    let keys = |value: &Value, _: &mut Budget| Ok(value.as_f32_unfiltered().unwrap_or_default());
     Ok(BlendGrid {
         dimensions,
         size: [0, 1].map(|axis| index("m_nGroupSize", axis).unwrap_or(0)),
@@ -568,7 +568,7 @@ fn morph_weight(value: &Value, budget: &mut Budget) -> Result<(String, f32)> {
     };
     Ok((
         budget.copy(name.as_str().unwrap_or_default())?,
-        weight.as_f64().unwrap_or_default() as f32,
+        weight.as_f32_unfiltered().unwrap_or_default(),
     ))
 }
 
@@ -599,7 +599,21 @@ fn bone_values(value: &Value, key: &str, budget: &mut Budget) -> Result<Vec<(usi
             let index = bone
                 .as_usize()
                 .ok_or_else(|| malformed("animation", "invalid local bone index"))?;
-            Ok((index, weight.as_f64().unwrap_or_default() as f32))
+            Ok((index, weight.as_f32_unfiltered().unwrap_or_default()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pose_keys_narrow_to_stable_nan_bits() {
+        let keys = [f64::from_bits(0xfff8_1234_0000_0000), -0.0];
+        let fetch = Value::object([("m_poseKeyArray0", Value::from(keys))]);
+        let blend = blend_grid(&fetch, &mut Budget::default()).unwrap();
+        assert_eq!(blend.pose_keys[0][0].to_bits(), 0x7fc0_0000);
+        assert_eq!(blend.pose_keys[0][1].to_bits(), 0x8000_0000);
+    }
 }
