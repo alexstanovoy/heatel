@@ -256,7 +256,7 @@ fn placed_scape(entity: &Value) -> Option<PlacedSoundscape> {
     Some(PlacedSoundscape {
         name: name.to_owned(),
         origin,
-        radius: radius.max(0.0),
+        radius: if radius > 0.0 { radius } else { 0.0 },
     })
 }
 

@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::coords::max_ordered;
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
 
@@ -1334,7 +1335,7 @@ impl Operator {
                 field: obj.field("m_nField", Field::RADIUS)?,
             },
             "C_OP_AlphaDecay" => Self::AlphaDecay {
-                min_alpha: obj.float("m_flMinAlpha", 0.0)?.max(0.0),
+                min_alpha: max_ordered(obj.float("m_flMinAlpha", 0.0)?, 0.0),
             },
             "C_OP_LerpEndCapScalar" => Self::LerpEndCapScalar {
                 field: obj.field("m_nFieldOutput", Field::RADIUS)?,
@@ -1438,8 +1439,8 @@ fn fade_and_kill(obj: &Obj<'_>) -> Result<Operator> {
     let mut end_in = obj.float("m_flEndFadeInTime", 0.5)?;
     let mut start_out = obj.float("m_flStartFadeOutTime", 0.5)?;
     let mut end_out = obj.float("m_flEndFadeOutTime", 1.0)?;
-    end_in = end_in.max(start_in);
-    end_out = end_out.max(start_out);
+    end_in = max_ordered(end_in, start_in);
+    end_out = max_ordered(end_out, start_out);
     if start_in > start_out {
         (start_in, start_out) = (start_out, start_in);
     }

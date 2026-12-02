@@ -777,7 +777,7 @@ impl Curve {
             let (spline, tangent) = (Obj::new(spline)?, Obj::new(tangent)?);
             let mut x = spline.float("x", 0.0)?;
             if let Some(last) = keys.last() {
-                x = x.max(last[0] + 0.0001);
+                x = crate::coords::max_ordered(x, last[0] + 0.0001);
             }
             keys.push([
                 x,

@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::coords::max_ordered;
 use crate::error::{Result, malformed};
 use crate::kv3::{Document, Value};
 use crate::resource::Resource;
@@ -190,10 +191,7 @@ impl System {
             max_time_step: Some(root.float("m_flMaximumTimeStep", 0.1)?)
                 .filter(|t| *t > 0.0)
                 .unwrap_or(0.1),
-            sleep_after: Some(root.float("m_flNoDrawTimeToGoToSleep", SLEEP_AFTER)?)
-                .filter(|t| t.is_finite())
-                .unwrap_or(SLEEP_AFTER)
-                .max(0.0),
+            sleep_after: max_ordered(root.float("m_flNoDrawTimeToGoToSleep", SLEEP_AFTER)?, 0.0),
             bounds: [
                 root.vec3("m_BoundingBoxMin", BOUNDS[0])?,
                 root.vec3("m_BoundingBoxMax", BOUNDS[1])?,
@@ -486,7 +484,7 @@ fn children(root: &Obj<'_>) -> Result<Vec<Child>> {
         out.push(Child {
             path: path.clone(),
             end_cap: child.bool("m_bEndCap", false)?,
-            delay: child.float("m_flDelay", 0.0)?.max(0.0),
+            delay: max_ordered(child.float("m_flDelay", 0.0)?, 0.0),
         });
     }
     Ok(out)

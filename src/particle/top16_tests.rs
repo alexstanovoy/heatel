@@ -94,6 +94,45 @@ fn literal(value: f32) -> Value {
 }
 
 #[test]
+fn decoded_fade_times_order_signed_zero_endpoints() {
+    let Operator::FadeAndKill {
+        fade_in, fade_out, ..
+    } = operator(
+        "C_OP_FadeAndKill",
+        &[
+            ("m_flStartFadeInTime", (-0.0f32).into()),
+            ("m_flEndFadeInTime", 0.0f32.into()),
+            ("m_flStartFadeOutTime", 0.0f32.into()),
+            ("m_flEndFadeOutTime", (-0.0f32).into()),
+        ],
+    )
+    else {
+        panic!("expected fade-and-kill operator");
+    };
+    assert_eq!(fade_in.map(f32::to_bits), [(-0.0f32).to_bits(), 0]);
+    assert_eq!(fade_out.map(f32::to_bits), [0; 2]);
+}
+
+#[test]
+fn decoded_system_durations_floor_negative_zero_to_positive_zero() {
+    let children = [Value::object([
+        ("m_ChildRef", Value::from("particles/child.vpcf")),
+        ("m_flDelay", Value::from(-0.0f32)),
+    ])];
+    let root = Value::object([
+        ("m_flNoDrawTimeToGoToSleep", Value::from(-0.0f32)),
+        ("m_Children", children.into()),
+    ]);
+    let system = System::from_document(&Document {
+        format: [0; 16],
+        root,
+    })
+    .unwrap();
+    assert_eq!(system.sleep_after.to_bits(), 0);
+    assert_eq!(system.children[0].delay.to_bits(), 0);
+}
+
+#[test]
 fn scalar_oscillation_keeps_ranges_phase_and_operator_timing() {
     let system = read(
         OPERATORS,

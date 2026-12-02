@@ -4,6 +4,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::coords::{max_ordered, min_ordered};
 use crate::error::Result;
 
 use super::function::FadeTimeModifiers;
@@ -334,8 +335,10 @@ impl ScalarExpression {
             Self::Mod if b != 0.0 => a % b,
             Self::Divide | Self::Mod => 0.0,
             Self::Input1 => a,
-            Self::Min => a.min(b),
-            Self::Max => a.max(b),
+            Self::Min | Self::Max if b.is_nan() => a,
+            Self::Min | Self::Max if a.is_nan() => b,
+            Self::Min => min_ordered(a, b),
+            Self::Max => max_ordered(a, b),
             Self::Equal => flag(a == b),
             Self::Greater => flag(a > b),
             Self::Less => flag(a < b),
@@ -579,4 +582,24 @@ fn distance_between(obj: &Obj<'_>) -> Result<DistanceBetweenCps> {
         ],
         set_once: obj.bool("m_bSetOnce", false)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScalarExpression;
+
+    #[test]
+    fn scalar_extrema_order_signed_zeros_and_ignore_a_single_nan() {
+        let zeros = [(0.0, -0.0), (-0.0, 0.0)];
+        for (expression, expected) in [
+            (ScalarExpression::Min, -0.0f32),
+            (ScalarExpression::Max, 0.0f32),
+        ] {
+            for (a, b) in std::hint::black_box(zeros) {
+                assert_eq!(expression.evaluate(a, b).to_bits(), expected.to_bits());
+            }
+            assert_eq!(expression.evaluate(f32::NAN, 1.0), 1.0);
+            assert_eq!(expression.evaluate(1.0, f32::NAN), 1.0);
+        }
+    }
 }

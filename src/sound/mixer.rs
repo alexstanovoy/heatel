@@ -3,6 +3,7 @@
 //! while another group sounds (the announcer ducking the world).
 
 use crate::budget::Budget;
+use crate::coords::max_ordered;
 use crate::error::{Result, malformed};
 use crate::kv3::{Value, parse_text_in};
 
@@ -253,8 +254,8 @@ fn layer_of(name: &str, v: &Value) -> Result<MixLayer> {
                 trigger: t.str_field("trigger").unwrap_or_default().to_owned(),
                 threshold: number(t, "threshold", 0.0)?,
                 amount: number(t, "mixamount", 1.0)?,
-                attack: number(t, "attack", 0.0)?.max(0.0),
-                release: number(t, "release", 0.0)?.max(0.0),
+                attack: max_ordered(number(t, "attack", 0.0)?, 0.0),
+                release: max_ordered(number(t, "release", 0.0)?, 0.0),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -327,6 +328,19 @@ mod tests {
         assert_eq!(layer.levels[0].volume, 0.7);
         assert_eq!(layer.triggers[0].attack, 0.3);
         assert_eq!(layer.triggers[0].release, 0.5);
+    }
+
+    #[test]
+    fn trigger_durations_floor_negative_zero_to_positive_zero() {
+        let input = FILE
+            .replace("attack = 0.3", "attack = -0.0")
+            .replace("release = 0.5", "release = -0.0");
+        let mixer = read_sound_mixer(input.as_bytes(), &mut Budget::default()).unwrap();
+        let trigger = &mixer.layers[0].triggers[0];
+        assert_eq!(
+            [trigger.attack.to_bits(), trigger.release.to_bits()],
+            [0; 2]
+        );
     }
 
     #[test]

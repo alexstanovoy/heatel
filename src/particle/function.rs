@@ -162,8 +162,10 @@ impl Timing {
     pub fn time(&self, age: f32) -> f32 {
         if self.oscillate > 0.0 {
             (age / self.oscillate).rem_euclid(1.0)
+        } else if age > 0.0 {
+            age
         } else {
-            age.max(0.0)
+            0.0
         }
     }
 }

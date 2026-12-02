@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::segment::{Attribute, BonePose, Segment};
 use crate::budget::Budget as MemBudget;
-use crate::coords::{bone_to_gltf, finite, multiply, rotate};
+use crate::coords::{bone_to_gltf, finite, max_ordered, multiply, rotate};
 use crate::error::{Error, Result, malformed};
 use crate::kv3::{self, Value};
 use crate::model::{SourceBone, bone_indices, floats, source_skeleton};
@@ -142,21 +142,18 @@ pub struct MorphTrack {
 impl Clip {
     /// The time of its last keyframe.
     pub fn duration(&self) -> f32 {
-        let last = |times: &[f32]| times.last().copied().unwrap_or(0.0);
         self.tracks
             .iter()
-            .map(|t| {
-                last(&t.rotation.times)
-                    .max(last(&t.translation.times))
-                    .max(last(&t.scale.times))
+            .flat_map(|track| {
+                [
+                    &track.rotation.times,
+                    &track.translation.times,
+                    &track.scale.times,
+                ]
             })
-            .chain(
-                self.tracks
-                    .morphs
-                    .iter()
-                    .map(|track| last(&track.keys.times)),
-            )
-            .fold(0.0, f32::max)
+            .chain(self.tracks.morphs.iter().map(|track| &track.keys.times))
+            .filter_map(|times| times.last().copied().filter(|time| !time.is_nan()))
+            .fold(0.0, max_ordered)
     }
 }
 

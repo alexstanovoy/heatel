@@ -3,6 +3,7 @@
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
+use crate::coords::max_ordered;
 use crate::error::Result;
 
 use super::field::Field;
@@ -128,9 +129,9 @@ impl Constraint {
                 Self::DistanceToPath(Box::new(DistanceToPath {
                     min_distance: min,
                     max_distance: [
-                        obj.float("m_flMaxDistance0", 100.0)?.max(min),
-                        obj.float("m_flMaxDistanceMid", -1.0)?.max(min),
-                        obj.float("m_flMaxDistance1", -1.0)?.max(min),
+                        max_ordered(obj.float("m_flMaxDistance0", 100.0)?, min),
+                        max_ordered(obj.float("m_flMaxDistanceMid", -1.0)?, min),
+                        max_ordered(obj.float("m_flMaxDistance1", -1.0)?, min),
                     ],
                     path: Path::read(obj, "m_PathParameters")?,
                     travel_time: obj.float("m_flTravelTime", 10.0)?,
@@ -161,7 +162,7 @@ fn distance(obj: &Obj<'_>) -> Result<Distance> {
         (&min_distance, &mut max_distance)
         && *outer >= 0.0
     {
-        *outer = outer.max(inner.abs());
+        *outer = max_ordered(*outer, inner.abs());
     }
     Ok(Distance {
         min_distance,

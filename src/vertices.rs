@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::budget::Budget;
-use crate::coords::{self, TO_GLTF, finite, rotate};
+use crate::coords::{self, TO_GLTF, finite, max_ordered, rotate};
 use crate::error::{Result, malformed};
 use crate::vbib::{self, Buffer, Field};
 
@@ -287,7 +287,7 @@ fn normalize_skin<const N: usize>(
             .flatten()
             .unwrap_or(0)
     });
-    let mut weights = weights.map(|weight| f64::from(finite(weight).max(0.0)));
+    let mut weights = weights.map(|weight| f64::from(max_ordered(finite(weight), 0.0)));
     for i in 0..N {
         if let Some(previous) = (0..i).find(|&j| joints[j] == joints[i] && weights[j] > 0.0) {
             weights[previous] += weights[i];
@@ -314,6 +314,14 @@ fn normalize_skin<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_skin_writes_positive_zero_for_unused_weights() {
+        let joints = [0, 1, 2, 3];
+        let weights = std::hint::black_box([1.0, -0.0, 0.0, -1.0]);
+        let (_, weights) = normalize_skin(&[Some(0), Some(1), Some(2), Some(3)], joints, weights);
+        assert_eq!(weights.map(f32::to_bits), [1.0f32.to_bits(), 0, 0, 0]);
+    }
 
     #[test]
     fn normalize_skin_zeros_joint_when_extreme_weight_underflows_to_zero() {
