@@ -339,6 +339,14 @@ enum WorldMaterial {
 /// A material path and a tint's bits.
 type MaterialKey = (String, [u32; 4]);
 
+#[derive(PartialEq, Eq, Hash)]
+struct MeshKey {
+    model: usize,
+    mesh: usize,
+    skin: Option<usize>,
+    tint: [u32; 4],
+}
+
 /// Reads the world and what it places.
 pub(super) struct Builder<'a, S: Source + ?Sized> {
     src: &'a S,
@@ -347,7 +355,7 @@ pub(super) struct Builder<'a, S: Source + ?Sized> {
     scene: Scene,
     infos: Vec<ModelInfo>,
     model_index: HashMap<String, Option<usize>>,
-    mesh_index: HashMap<(String, [u32; 4]), Option<usize>>,
+    mesh_index: HashMap<MeshKey, Option<usize>>,
     material_index: HashMap<MaterialKey, usize>,
     /// Materials read so far by path, each read once whatever tints it is drawn with.
     material_files: HashMap<String, WorldMaterial>,
@@ -640,7 +648,12 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
             if let Some(skin) = skin {
                 name = format!("{name}.{}", self.infos[model].groups[skin].0);
             }
-            let key = (name.clone(), tint_key(tint));
+            let key = MeshKey {
+                model,
+                mesh: m,
+                skin,
+                tint: tint_key(tint),
+            };
             let shared = overrides.is_none_or(|overrides| !overrides.affects(m));
             let mesh = match shared.then(|| self.mesh_index.get(&key)).flatten() {
                 Some(&mesh) => mesh,
@@ -1207,6 +1220,36 @@ mod tests {
         );
         assert_eq!(builder.scene.materials.len(), 1);
         assert_eq!(builder.scene.materials[0].gltf.base_color[0], 1.0);
+    }
+
+    #[test]
+    fn world_mesh_cache_keeps_distinct_models_with_the_same_stem() {
+        let source = SliceSource::<Vec<u8>>::default();
+        let mut builder = Builder::new(&source, &[], &str::to_owned);
+        for (model, path) in ["models/a/surface.vmdl", "models/b/surface.vmdl"]
+            .into_iter()
+            .enumerate()
+        {
+            builder.scene.models.push(path.into());
+            builder.infos.push(mesh_info(
+                "surface",
+                vec![DrawCall {
+                    vertices: 0,
+                    material: "surface.vmat".into(),
+                    tint: None,
+                }],
+            ));
+            builder
+                .place_model(model, &IDENTITY, [f32::NAN, 0.5, 0.25, 1.0], None, None)
+                .unwrap();
+        }
+        let models: Vec<_> = builder
+            .scene
+            .nodes
+            .iter()
+            .map(|node| builder.scene.meshes[node.mesh].model)
+            .collect();
+        assert_eq!(models, [0, 1]);
     }
 
     #[test]
