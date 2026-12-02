@@ -86,10 +86,15 @@ fn decode(
     stored: &[u8],
     (count, stride): (usize, usize),
     vertex: bool,
+    has_layout: bool,
     packing: Packing,
     budget: &mut Budget,
 ) -> Result<Vec<u8>> {
     if stride == 0 && count != 0 {
+        // Compiled placeholder vertex streams can retain an element count for their draws.
+        if vertex && !has_layout && stored.is_empty() && !packing.meshopt && !packing.zstd {
+            return Ok(Vec::new());
+        }
         return Err(malformed("mesh buffer", "nonempty buffer with zero stride"));
     }
     let len = count
@@ -160,8 +165,15 @@ pub(crate) fn from_ctrl(
             (resource.bytes(block)?, packing)
         }
     };
-    let data = decode(stored, (count, stride), vertex, packing, budget)?;
     let layout = desc.array("m_inputLayoutFields");
+    let data = decode(
+        stored,
+        (count, stride),
+        vertex,
+        !layout.is_empty(),
+        packing,
+        budget,
+    )?;
     budget.slots::<Buffer>(1)?;
     budget.slots::<Field>(layout.len())?;
     let mut fields = Vec::with_capacity(layout.len());
@@ -297,7 +309,14 @@ fn binary_buffer(block: &[u8], at: usize, vertex: bool, budget: &mut Budget) -> 
         meshopt: compressed && size & FLAG_NOT_MESHOPT == 0,
         zstd: compressed && size & FLAG_ZSTD != 0,
     };
-    let data = decode(stored, (count, stride), vertex, packing, budget)?;
+    let data = decode(
+        stored,
+        (count, stride),
+        vertex,
+        field_count != 0,
+        packing,
+        budget,
+    )?;
     Ok(Buffer {
         count,
         stride,
