@@ -90,8 +90,9 @@ impl Clip {
 }
 
 /// The clips called `names` of the model `resource`, in the order the model lists them (its
-/// sequences, then the animations no sequence names). A name the model lacks, and an additive
-/// clip (deltas over a pose, which glTF has no way to say), is left out.
+/// sequences, then the animations no sequence names). Legacy sequence deltas are composed over
+/// the bind pose. Raw AnimGraph additive clips require a graph-selected base pose and remain
+/// available as original channels through [`super::AnimationSet::decode_clip`].
 pub fn read_clips(resource: &Resource, names: &[&str]) -> Result<Vec<Clip>> {
     read_clips_in_place(resource, names, &[])
 }
@@ -202,7 +203,7 @@ impl ClipSelection<'_> {
             )?;
             if !self.names.contains(&name)
                 || self.clips.iter().any(|c| c.name == name)
-                || is_additive(desc, sequence)
+                || (sequence.is_none() && anim_flag(desc, "m_bAnimGraphAdditive"))
             {
                 continue;
             }
@@ -218,6 +219,7 @@ impl ClipSelection<'_> {
                     desc,
                     Output::Gltf {
                         trajectory: !in_place,
+                        delta: is_additive(desc, sequence),
                     },
                     memory,
                 )?
@@ -298,10 +300,17 @@ fn animation_data(resource: &Resource, memory: &mut MemBudget) -> Result<Value> 
 }
 
 fn is_additive(desc: &Value, sequence: Option<&Value>) -> bool {
-    let flag = |v: &Value, key| v.get("m_flags")?.get(key)?.as_bool();
-    flag(desc, "m_bDelta") == Some(true)
-        || flag(desc, "m_bAnimGraphAdditive") == Some(true)
-        || sequence.and_then(|seq| flag(seq, "m_bLegacyDelta")) == Some(true)
+    anim_flag(desc, "m_bDelta")
+        || anim_flag(desc, "m_bAnimGraphAdditive")
+        || sequence.is_some_and(|seq| anim_flag(seq, "m_bLegacyDelta"))
+}
+
+fn anim_flag(value: &Value, key: &str) -> bool {
+    value
+        .get("m_flags")
+        .and_then(|flags| flags.get(key))
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
 fn in_place_for(activities: &[&str], entries: Option<&Value>, budget: &mut Budget) -> Result<bool> {
@@ -382,6 +391,32 @@ mod in_place_tests {
     }
 
     #[test]
+    fn sequence_deltas_compose_authored_channels_over_the_bind_pose() {
+        let bone = SourceBone {
+            name: "rotor".into(),
+            flags: 0,
+            parent: None,
+            position: [2.0, 3.0, 4.0],
+            rotation: [0.0, 0.0, 1.0, 0.0],
+            scale: 2.0,
+        };
+        let mut delta = BonePose {
+            position: [3.0, 2.0, 1.0],
+            rotation: [1.0, 0.0, 0.0, 0.0],
+            scale: 1.25,
+            authored: Attribute::Angle.bit(),
+        };
+        let pose = over_bind(&bone, &delta);
+        assert_eq!(pose.position, bone.position);
+        assert_eq!(pose.scale, bone.scale);
+        assert_eq!(pose.rotation, [0.0, 1.0, 0.0, 0.0]);
+        delta.authored |= Attribute::Position.bit() | Attribute::Scale.bit();
+        let pose = over_bind(&bone, &delta);
+        assert_eq!(pose.position, [5.0, 5.0, 5.0]);
+        assert_eq!(pose.scale, 2.25);
+    }
+
+    #[test]
     fn a_gltf_trajectory_keeps_child_transforms_local() {
         let pose = BonePose {
             position: [0.0; 3],
@@ -389,7 +424,10 @@ mod in_place_tests {
             scale: 1.0,
             authored: 0,
         };
-        let output = Output::Gltf { trajectory: true };
+        let output = Output::Gltf {
+            trajectory: true,
+            delta: false,
+        };
         let motion = Some(([10.0, 0.0, 0.0], 90.0));
         let mut child = TrackWriter::default();
         child
@@ -689,7 +727,7 @@ pub struct RootMovement {
 
 #[derive(Clone, Copy)]
 enum Output {
-    Gltf { trajectory: bool },
+    Gltf { trajectory: bool, delta: bool },
     Source,
 }
 
@@ -768,7 +806,13 @@ impl<'a> Decoder<'a> {
         self.spend_frames(frames)?;
         let fps = frame_rate(desc)?;
         let blocks = frame_blocks(data, &mut self.budget, memory)?;
-        let movements = if matches!(output, Output::Gltf { trajectory: false }) {
+        let movements = if matches!(
+            output,
+            Output::Gltf {
+                trajectory: false,
+                ..
+            }
+        ) {
             Vec::new()
         } else {
             movements(
@@ -792,14 +836,27 @@ impl<'a> Decoder<'a> {
             self.read_frame(&blocks, frame, &mut pose, &mut morphs, memory)?;
             let time = frame as f32 / fps;
             let previous = (frame as f32 - 1.0) / fps;
-            let motion =
-                if matches!(output, Output::Gltf { trajectory: true }) && !movements.is_empty() {
-                    Budget::spend(&mut self.budget.work, movements.len(), "movements")?;
-                    Some(root_motion(&movements, frame))
-                } else {
-                    None
-                };
+            let motion = if matches!(
+                output,
+                Output::Gltf {
+                    trajectory: true,
+                    ..
+                }
+            ) && !movements.is_empty()
+            {
+                Budget::spend(&mut self.budget.work, movements.len(), "movements")?;
+                Some(root_motion(&movements, frame))
+            } else {
+                None
+            };
             for ((bone, now), writer) in self.bones.iter().zip(&pose).zip(&mut writers) {
+                let composed;
+                let now = if matches!(output, Output::Gltf { delta: true, .. }) {
+                    composed = over_bind(bone, now);
+                    &composed
+                } else {
+                    now
+                };
                 writer.submit_in(
                     [time, previous],
                     now,
@@ -893,6 +950,22 @@ fn rest_pose(bone: &SourceBone) -> BonePose {
         scale: bone.scale,
         authored: 0,
     }
+}
+
+/// Legacy sequence angles post-multiply bind rotations. Position is additive in the
+/// parent's axes and scale is stored relative to one. Unkeyed channels keep bind values.
+fn over_bind(bone: &SourceBone, delta: &BonePose) -> BonePose {
+    let mut pose = rest_pose(bone);
+    if delta.authored & Attribute::Position.bit() != 0 {
+        pose.position = std::array::from_fn(|i| bone.position[i] + delta.position[i]);
+    }
+    if delta.authored & Attribute::Angle.bit() != 0 {
+        pose.rotation = multiply(bone.rotation, delta.rotation);
+    }
+    if delta.authored & Attribute::Scale.bit() != 0 {
+        pose.scale = bone.scale + (delta.scale - 1.0);
+    }
+    pose
 }
 
 fn finish_tracks(

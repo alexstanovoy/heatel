@@ -24,8 +24,8 @@ pub struct ExportedModel {
     pub glb: Vec<u8>,
     /// The images the file refers to, sorted, each once per name.
     pub textures: Vec<ExportedTexture>,
-    /// The animations written, in file order; a name asked for that the model lacks (or an
-    /// additive clip) is not among them.
+    /// The requested animations written, in model order, including legacy sequence deltas
+    /// composed over their bind pose.
     pub clips: Vec<ExportedClip>,
 }
 
