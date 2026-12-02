@@ -4,6 +4,14 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `ExportedTexture::to_ktx2` writes a Basis Universal UASTC companion image for `KHR_texture_basisu` and is available without `encode`. Use `Texture::to_ktx2` for direct native Vulkan export, or `ExportedTexture::to_native_ktx2` with `encode` for standalone images that need channel packing or BC compression.
+- `Sound::loop_start` and `Sound::loop_end` expose authored loop metadata. PCM WAV exports carry a `smpl` chunk when the loop fits the sample stream. `SoundEvent` literals now require `volume_range`, and both `SoundEvent` and `SoundPlayback` expose authored range endpoints there.
+- Converter revision 31 refreshes cached GLBs, their companion textures, and exported WAV files.
+
 ## [0.2.3] - 2026-11-23
 
 ### Added
