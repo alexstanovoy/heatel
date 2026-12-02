@@ -450,10 +450,11 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
                 return Err(e);
             }
         };
-        let decoded = Resource::parse(&bytes).and_then(|resource| {
-            resource
+        let decoded = Resource::parse_in(&bytes, &mut file_budget).and_then(|resource| {
+            let data = resource
                 .data_in(&mut file_budget)
-                .ok_or_else(|| malformed("world", format!("{path} has no DATA")))?
+                .ok_or_else(|| malformed("world", format!("{path} has no DATA")))??;
+            decode(data, &mut file_budget)
         });
         self.charge_read(file_budget.spent())?;
         Ok(Some(decoded?))
@@ -587,9 +588,9 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
         }
         self.budget.bytes(path.len())?;
         let mut model_budget = Budget::with_limit("world", MAX_SCENE_BYTES);
-        let decoded = read_from_in(self.src, self.packages, &compiled(path), &mut model_budget)
-            .and_then(|bytes| Model::read_in(&Resource::parse(&bytes)?, &mut model_budget))
-            .and_then(|model| info(&model));
+        let decoded =
+            Model::read_from_in(self.src, self.packages, &compiled(path), &mut model_budget)
+                .and_then(|model| info(&model));
         self.charge_read(model_budget.spent())?;
         let index = match decoded {
             Ok(info) => {

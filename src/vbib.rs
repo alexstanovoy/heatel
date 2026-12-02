@@ -18,8 +18,11 @@ const STRIDE_MASK: u32 = 0x3FF_FFFF;
 
 // DXGI formats of vertex attributes.
 pub(crate) const R32G32B32A32_FLOAT: u32 = 2;
+pub(crate) const R32G32B32A32_SINT: u32 = 4;
 pub(crate) const R32G32B32_FLOAT: u32 = 6;
 pub(crate) const R16G16B16A16_FLOAT: u32 = 10;
+pub(crate) const R16G16B16A16_UNORM: u32 = 11;
+pub(crate) const R16G16B16A16_UINT: u32 = 12;
 pub(crate) const R16G16B16A16_SINT: u32 = 14;
 pub(crate) const R32G32_FLOAT: u32 = 16;
 pub(crate) const R8G8B8A8_UNORM: u32 = 28;
@@ -86,6 +89,9 @@ fn decode(
     packing: Packing,
     budget: &mut Budget,
 ) -> Result<Vec<u8>> {
+    if stride == 0 && count != 0 {
+        return Err(malformed("mesh buffer", "nonempty buffer with zero stride"));
+    }
     let len = count
         .checked_mul(stride)
         .filter(|&len| len <= MAX_BUFFER)
@@ -113,8 +119,7 @@ fn decode(
     }
 }
 
-/// The buffer a `CTRL` description (`m_vertexBuffers[i]` or `m_indexBuffers[i]`) names, its
-/// decoded bytes charged to `budget`.
+/// A buffer description from CTRL or standalone mesh DATA, with inline or indexed bytes.
 pub(crate) fn from_ctrl(
     resource: &Resource,
     desc: &Value,
@@ -128,22 +133,34 @@ pub(crate) fn from_ctrl(
     let count = field_usize("m_nElementCount")?;
     let stride = field_usize("m_nElementSizeInBytes")?;
     let flag = |key: &str| desc.get(key).and_then(Value::as_bool).unwrap_or(false);
-    let block = field_usize("m_nBlockIndex")?;
-    let block = resource
-        .blocks()
-        .get(block)
-        .ok_or_else(|| malformed("mesh buffer", format!("no block {block}")))?;
-    let packing = Packing {
-        meshopt: flag("m_bMeshoptCompressed"),
-        zstd: flag("m_bCompressedZSTD"),
+    let inline = desc
+        .get("m_pData")
+        .filter(|value| !matches!(value.unflagged(), Value::Null));
+    let (stored, packing) = match inline {
+        Some(inline) => {
+            let bytes = inline
+                .as_blob()
+                .ok_or_else(|| malformed("mesh buffer", "m_pData is not a blob"))?;
+            let packing = Packing {
+                meshopt: count.checked_mul(stride) != Some(bytes.len()),
+                zstd: false,
+            };
+            (bytes, packing)
+        }
+        None => {
+            let index = field_usize("m_nBlockIndex")?;
+            let block = resource
+                .blocks()
+                .get(index)
+                .ok_or_else(|| malformed("mesh buffer", format!("no block {index}")))?;
+            let packing = Packing {
+                meshopt: flag("m_bMeshoptCompressed"),
+                zstd: flag("m_bCompressedZSTD"),
+            };
+            (resource.bytes(block)?, packing)
+        }
     };
-    let data = decode(
-        resource.bytes(block)?,
-        (count, stride),
-        vertex,
-        packing,
-        budget,
-    )?;
+    let data = decode(stored, (count, stride), vertex, packing, budget)?;
     let layout = desc.array("m_inputLayoutFields");
     budget.slots::<Buffer>(1)?;
     budget.slots::<Field>(layout.len())?;
@@ -183,7 +200,7 @@ fn uppercase_semantic(raw: &[u8], budget: &mut Budget) -> Result<String> {
 }
 
 fn field_from_kv3(field: &Value, budget: &mut Budget) -> Result<Field> {
-    let raw = match field.get("m_pSemanticName") {
+    let raw = match field.get("m_pSemanticName").map(Value::unflagged) {
         Some(Value::String(name)) => name.as_bytes(),
         Some(Value::Blob(bytes)) => {
             let mut trimmed = bytes.as_slice();
@@ -307,7 +324,10 @@ impl Buffer {
     /// The bytes of attribute `field` of every vertex, `width` bytes each.
     fn column<'a>(&'a self, field: &Field, width: usize) -> Result<impl Iterator<Item = &'a [u8]>> {
         let end = field.offset.checked_add(width);
-        if end.is_none_or(|end| end > self.stride) || self.data.len() < self.count * self.stride {
+        let extent = self.count.checked_mul(self.stride);
+        if end.is_none_or(|end| end > self.stride)
+            || extent.is_none_or(|extent| extent > self.data.len())
+        {
             return Err(malformed(
                 "mesh buffer",
                 format!("{} runs past its vertex", field.semantic),
@@ -356,14 +376,7 @@ impl Buffer {
                     0.0,
                 ]
             }),
-            R8G8B8A8_UNORM => (4, |b| {
-                b[..4]
-                    .iter()
-                    .map(|&v| v as f32 / 255.0)
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .unwrap_or_default()
-            }),
+            R8G8B8A8_UNORM => (4, |b| std::array::from_fn(|i| f32::from(b[i]) / 255.0)),
             other => {
                 return Err(malformed(
                     "mesh buffer",
@@ -425,6 +438,34 @@ impl Buffer {
         Ok(self.column(field, width)?.map(read).collect())
     }
 
+    /// Source 2 packs eight joints into the four nominally 16-bit or 32-bit components.
+    pub(crate) fn wide_joints(&self, field: &Field) -> Result<impl Iterator<Item = [u16; 8]>> {
+        let (width, read): (usize, Read<[u16; 8]>) = match field.format {
+            R16G16B16A16_UINT => (8, |b| std::array::from_fn(|i| b[i].into())),
+            R32G32B32A32_SINT => (16, |b| std::array::from_fn(|i| u16_at(b, i * 2))),
+            other => {
+                return Err(malformed(
+                    "mesh buffer",
+                    format!("BLENDINDICES format {other}"),
+                ));
+            }
+        };
+        Ok(self.column(field, width)?.map(read))
+    }
+
+    /// Eight byte weights in a Source 2 blend-weight field.
+    pub(crate) fn wide_weights(&self, field: &Field) -> Result<impl Iterator<Item = [f32; 8]>> {
+        if field.format != R16G16B16A16_UNORM {
+            return Err(malformed(
+                "mesh buffer",
+                format!("BLENDWEIGHT format {}", field.format),
+            ));
+        }
+        Ok(self
+            .column(field, 8)?
+            .map(|b| std::array::from_fn(|i| f32::from(b[i]) / 255.0)))
+    }
+
     /// The indices of an index buffer (2 or 4 bytes each).
     pub fn indices(&self) -> Result<Vec<u32>> {
         let read: fn(&[u8]) -> u32 = match self.stride {
@@ -432,7 +473,11 @@ impl Buffer {
             4 => |b| u32_at(b, 0),
             other => return Err(malformed("mesh buffer", format!("{other}-byte indices"))),
         };
-        if self.data.len() < self.count * self.stride {
+        if self
+            .count
+            .checked_mul(self.stride)
+            .is_none_or(|len| len > self.data.len())
+        {
             return Err(malformed("mesh buffer", "index data too short"));
         }
         Ok(self

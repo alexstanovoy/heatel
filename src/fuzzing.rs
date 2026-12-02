@@ -20,10 +20,16 @@ pub fn vbib(
     weights: usize,
 ) -> Result<(Vec<Vertices>, Vec<Vec<u32>>)> {
     let mut budget = Budget::with_limit("fuzz", 128 << 20);
+    let joints = joints
+        .map(|joints| {
+            budget.slots::<Option<u16>>(joints.len())?;
+            Ok::<_, crate::Error>(joints.iter().copied().map(Some).collect::<Vec<_>>())
+        })
+        .transpose()?;
     let (vertex_buffers, index_buffers) = vbib::from_vbib(block, &mut budget)?;
     let converted = vertex_buffers
         .iter()
-        .map(|b| vertices::convert(b, joints, weights, &mut budget))
+        .map(|b| vertices::convert(b, joints.as_deref(), weights, &mut budget))
         .collect::<Result<_>>()?;
     let indices = index_buffers
         .iter()

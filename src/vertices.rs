@@ -4,6 +4,7 @@
 //! terrain's blend weights are `_TEXCOORD_1` to `_TEXCOORD_3`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::budget::Budget;
 use crate::coords::{self, TO_GLTF, finite, rotate};
@@ -29,6 +30,10 @@ pub struct Vertices {
     pub extra: Vec<Attribute>,
     /// Bone joints and weights, when the buffer is skinned.
     pub skin: Option<Skin>,
+    /// The second set of up to four influences for an eight-influence buffer.
+    pub skin_secondary: Option<Skin>,
+    /// Authored inverse bind transforms shared by the skinned buffers of the same mesh.
+    pub inverse_bind_matrices: Option<Arc<[InverseBind]>>,
 }
 
 /// An attribute glTF does not define, or one it does beyond the above (`COLOR_0`).
@@ -42,13 +47,22 @@ pub struct Attribute {
     pub values: Vec<[f32; 4]>,
 }
 
-/// Per vertex, four model skeleton bones and their weights (summing to 1).
+/// One set of four joint influences per vertex. Weights sum to 1 across both sets.
 #[derive(Clone)]
 pub struct Skin {
     /// Indices into the model's bones.
     pub joints: Vec<[u16; 4]>,
     /// Each joint's weight.
     pub weights: Vec<[f32; 4]>,
+}
+
+/// A mesh-specific inverse bind transform in glTF's frame.
+#[derive(Clone, Copy, PartialEq)]
+pub struct InverseBind {
+    /// Index into the model's bones.
+    pub joint: u16,
+    /// Column-major affine transform.
+    pub matrix: [f32; 16],
 }
 
 impl Vertices {
@@ -69,7 +83,7 @@ impl Vertices {
 /// times over a large buffer.
 pub(crate) fn convert(
     buffer: &Buffer,
-    joints: Option<&[u16]>,
+    joints: Option<&[Option<u16>]>,
     weight_count: usize,
     budget: &mut Budget,
 ) -> Result<Vertices> {
@@ -128,8 +142,18 @@ pub(crate) fn convert(
         }
     }
     if let (Some(table), Some(indices)) = (joints, buffer.field("BLENDINDICES", 0)) {
-        budget.bytes(per_attribute.saturating_mul(2))?;
-        out.skin = Some(skin(buffer, table, indices, weight_count)?);
+        if matches!(
+            indices.format,
+            vbib::R16G16B16A16_UINT | vbib::R32G32B32A32_SINT
+        ) {
+            budget.slots::<([u16; 8], [f32; 8])>(buffer.count)?;
+            let (primary, secondary) = wide_skin(buffer, table, indices, weight_count)?;
+            out.skin = Some(primary);
+            out.skin_secondary = Some(secondary);
+        } else {
+            budget.bytes(per_attribute.saturating_mul(2))?;
+            out.skin = Some(skin(buffer, table, indices, weight_count)?);
+        }
     }
     Ok(out)
 }
@@ -183,11 +207,19 @@ fn tangent(t: [f32; 4]) -> [f32; 4] {
     [x, y, z, finite(t[3])]
 }
 
-fn skin(buffer: &Buffer, table: &[u16], indices: &Field, weight_count: usize) -> Result<Skin> {
-    let weights = match buffer
+fn blend_weights(buffer: &Buffer) -> Option<&Field> {
+    buffer
         .field("BLENDWEIGHT", 0)
         .or(buffer.field("BLENDWEIGHTS", 0))
-    {
+}
+
+fn skin(
+    buffer: &Buffer,
+    table: &[Option<u16>],
+    indices: &Field,
+    weight_count: usize,
+) -> Result<Skin> {
+    let weights = match blend_weights(buffer) {
         Some(field) => buffer.floats(field)?,
         None => vec![equal_weights(weight_count); buffer.count],
     };
@@ -195,43 +227,81 @@ fn skin(buffer: &Buffer, table: &[u16], indices: &Field, weight_count: usize) ->
         .joints(indices)?
         .into_iter()
         .zip(weights)
-        .map(|(j, w)| {
-            merge_duplicates(
-                j.map(|b| table.get(usize::from(b)).copied().unwrap_or(0)),
-                w,
-            )
-        })
+        .map(|(j, w)| normalize_skin(table, j, w))
         .unzip();
     Ok(Skin { joints, weights })
 }
 
-fn equal_weights(count: usize) -> [f32; 4] {
-    let share = 1.0 / count.clamp(1, 4) as f32;
-    [0, 1, 2, 3].map(|i| if i < count { share } else { 0.0 })
+fn wide_skin(
+    buffer: &Buffer,
+    table: &[Option<u16>],
+    field: &Field,
+    weight_count: usize,
+) -> Result<(Skin, Skin)> {
+    let joints = buffer.wide_joints(field)?;
+    let weights = blend_weights(buffer)
+        .map(|field| buffer.wide_weights(field))
+        .transpose()?;
+    let equal = equal_weights::<8>(weight_count);
+    let mut primary = Skin {
+        joints: Vec::with_capacity(buffer.count),
+        weights: Vec::with_capacity(buffer.count),
+    };
+    let mut secondary = Skin {
+        joints: Vec::with_capacity(buffer.count),
+        weights: Vec::with_capacity(buffer.count),
+    };
+    let mut stored_weights = weights.into_iter().flatten();
+    for joints in joints {
+        let (joints, weights) =
+            normalize_skin(table, joints, stored_weights.next().unwrap_or(equal));
+        primary.joints.push(std::array::from_fn(|i| joints[i]));
+        primary.weights.push(std::array::from_fn(|i| weights[i]));
+        secondary
+            .joints
+            .push(std::array::from_fn(|i| joints[i + 4]));
+        secondary
+            .weights
+            .push(std::array::from_fn(|i| weights[i + 4]));
+    }
+    Ok((primary, secondary))
+}
+
+fn equal_weights<const N: usize>(count: usize) -> [f32; N] {
+    let count = count.clamp(1, N);
+    let share = 1.0 / count as f32;
+    std::array::from_fn(|i| if i < count { share } else { 0.0 })
 }
 
 /// Folds repeated bones into their first slot and normalizes the weights to sum to 1, as glTF
 /// requires; unused slots get bone 0 and weight 0.
-fn merge_duplicates(mut joints: [u16; 4], mut weights: [f32; 4]) -> ([u16; 4], [f32; 4]) {
-    for i in 0..4 {
-        for j in 0..i {
-            if joints[j] == joints[i] && weights[j] > 0.0 && weights[i] > 0.0 {
-                weights[j] += weights[i];
-                weights[i] = 0.0;
-            }
-        }
-    }
-    for i in 0..4 {
-        if weights[i] <= 0.0 {
-            joints[i] = 0;
+fn normalize_skin<const N: usize>(
+    table: &[Option<u16>],
+    joints: [u16; N],
+    weights: [f32; N],
+) -> ([u16; N], [f32; N]) {
+    let mut joints = joints.map(|joint| {
+        table
+            .get(usize::from(joint))
+            .copied()
+            .flatten()
+            .unwrap_or(0)
+    });
+    let mut weights = weights.map(|weight| f64::from(finite(weight).max(0.0)));
+    for i in 0..N {
+        if let Some(previous) = (0..i).find(|&j| joints[j] == joints[i] && weights[j] > 0.0) {
+            weights[previous] += weights[i];
             weights[i] = 0.0;
         }
+        if weights[i] == 0.0 {
+            joints[i] = 0;
+        }
     }
-    let sum: f32 = weights.iter().sum();
-    if sum > 0.0 {
-        weights = weights.map(|w| w / sum);
+    let sum: f64 = weights.iter().sum();
+    let weights = if sum > 0.0 {
+        weights.map(|weight| (weight / sum) as f32)
     } else {
-        weights = [1.0, 0.0, 0.0, 0.0];
-    }
+        equal_weights(1)
+    };
     (joints, weights)
 }

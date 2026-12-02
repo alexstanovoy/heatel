@@ -24,7 +24,7 @@ use crate::error::{Result, malformed};
 use crate::export::ExportedTexture;
 use crate::material::{Images, Material, convert, extensions_used};
 use crate::model::{Mesh, Model};
-use crate::vertices::{Attribute, Skin, Vertices};
+use crate::vertices::{Attribute, InverseBind, Vertices};
 
 pub(crate) const FLOAT: u32 = 5126;
 pub(crate) const UNSIGNED_SHORT: u32 = 5123;
@@ -136,6 +136,7 @@ struct Builder {
     buf: GltfBuffer,
     nodes: Vec<Json>,
     meshes: Vec<Json>,
+    skins: Vec<Json>,
     materials: Vec<Json>,
     /// Materials by path and tint (its bits).
     material_index: HashMap<(String, [u32; 4]), usize>,
@@ -154,25 +155,28 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
         b.skeleton(model, options.name);
         scene.push(0);
     }
-    let meshes: Vec<&Mesh> = model
-        .meshes
-        .iter()
-        .filter(|m| {
-            options
-                .meshes
-                .is_none_or(|keep| keep.contains(&m.name.as_str()))
-        })
-        .collect();
-    let skinned = |mesh: &Mesh| {
-        let mut draws = mesh.draws().peekable();
-        draws.peek().is_some() && draws.all(|p| mesh.vertices[p.vertices].skin.is_some())
-    };
-    let any_skinned = meshes.iter().any(|m| skinned(m));
-    let skin = (options.skeleton && any_skinned && !model.bones.is_empty())
-        .then(|| b.inverse_binds(model))
-        .transpose()?;
-    for mesh in meshes {
-        let node = b.mesh_node(mesh, options, skin.is_some() && skinned(mesh))?;
+    let mut rest_binds = None;
+    let mut shared_skin = None;
+    let write_skins = options.skeleton && !model.bones.is_empty();
+    for mesh in model.meshes.iter().filter(|mesh| selected(mesh, options)) {
+        let mut skin = None;
+        if write_skins && is_skinned(mesh) {
+            let rest = match &rest_binds {
+                Some(rest) => rest,
+                None => rest_binds.insert(rest_inverse_binds(model)?),
+            };
+            skin = Some(match mesh_inverse_binds(mesh) {
+                Some(authored) => {
+                    let mut matrices = rest.clone();
+                    for bind in authored.iter().rev() {
+                        matrices[usize::from(bind.joint)] = bind.matrix;
+                    }
+                    b.skin(&matrices)
+                }
+                None => *shared_skin.get_or_insert_with(|| b.skin(rest)),
+            });
+        }
+        let node = b.mesh_node(mesh, options, skin)?;
         scene.push(node);
     }
     let animations = b.animations(options);
@@ -200,12 +204,27 @@ pub fn write_glb(model: &Model, options: &GltfOptions) -> Result<(Vec<u8>, Vec<E
     if !animations.is_empty() {
         root["animations"] = json!(animations);
     }
-    if let Some(ibm) = skin {
-        let joints: Vec<usize> = (1..=model.bones.len()).collect();
-        root["skins"] = json!([{ "joints": joints, "inverseBindMatrices": ibm }]);
+    if !b.skins.is_empty() {
+        root["skins"] = json!(b.skins);
     }
     write_material_bindings(&mut root, &b.images.list);
     Ok((container(&root, &b.buf.bin)?, b.images.list))
+}
+
+fn selected(mesh: &Mesh, options: &GltfOptions) -> bool {
+    options
+        .meshes
+        .is_none_or(|keep| keep.contains(&mesh.name.as_str()))
+}
+
+fn is_skinned(mesh: &Mesh) -> bool {
+    let mut draws = mesh.draws().peekable();
+    draws.peek().is_some() && draws.all(|p| mesh.vertices[p.vertices].skin.is_some())
+}
+
+fn mesh_inverse_binds(mesh: &Mesh) -> Option<&std::sync::Arc<[InverseBind]>> {
+    let first = mesh.draws().next()?;
+    mesh.vertices[first.vertices].inverse_bind_matrices.as_ref()
 }
 
 /// Write the one-to-one texture and image tables and the extensions they and materials use.
@@ -352,8 +371,10 @@ impl Builder {
         for extra in &v.extra {
             attributes[&extra.name] = json!(self.attribute(extra));
         }
-        if let Some(Skin { joints, weights }) = &v.skin {
-            let bytes: Vec<u8> = joints
+        for (set, skin) in [&v.skin, &v.skin_secondary].into_iter().enumerate() {
+            let Some(skin) = skin else { continue };
+            let bytes: Vec<u8> = skin
+                .joints
                 .iter()
                 .flatten()
                 .flat_map(|j| j.to_le_bytes())
@@ -362,17 +383,22 @@ impl Builder {
                 &bytes,
                 Some(ARRAY_BUFFER),
                 UNSIGNED_SHORT,
-                joints.len(),
+                skin.joints.len(),
                 "VEC4",
             );
-            attributes["JOINTS_0"] = json!(joints_acc);
-            attributes["WEIGHTS_0"] = json!(self.floats(weights, "VEC4"));
+            attributes[format!("JOINTS_{set}")] = json!(joints_acc);
+            attributes[format!("WEIGHTS_{set}")] = json!(self.floats(&skin.weights, "VEC4"));
         }
         attributes
     }
 
-    /// A node with the render mesh `mesh` (skinned with skin 0 when `skinned`); its index.
-    fn mesh_node(&mut self, mesh: &Mesh, options: &GltfOptions, skinned: bool) -> Result<usize> {
+    /// A node with the render mesh `mesh` and optional skin.
+    fn mesh_node(
+        &mut self,
+        mesh: &Mesh,
+        options: &GltfOptions,
+        skin: Option<usize>,
+    ) -> Result<usize> {
         let name = format!("{}.{}", options.name, mesh.name);
         let mut draws = mesh.draws().peekable();
         if draws.peek().is_none() {
@@ -404,8 +430,8 @@ impl Builder {
         }
         self.meshes.push(gltf_mesh);
         let mut node = json!({ "name": name, "mesh": self.meshes.len() - 1 });
-        if skinned {
-            node["skin"] = json!(0);
+        if let Some(skin) = skin {
+            node["skin"] = json!(skin);
         }
         self.nodes.push(node);
         Ok(self.nodes.len() - 1)
@@ -483,27 +509,13 @@ impl Builder {
         self.buf.push_indices(indices, false)
     }
 
-    /// Each bone's inverse world transform at rest, column major.
-    fn inverse_binds(&mut self, model: &Model) -> Result<usize> {
-        let mut world: Vec<([f32; 4], [f32; 3], f32)> = Vec::with_capacity(model.bones.len());
-        let mut matrices = Vec::with_capacity(model.bones.len());
-        for bone in &model.bones {
-            let (rotation, translation, scale) = match bone.parent.and_then(|p| world.get(p)) {
-                Some(&(rotation, translation, scale)) => {
-                    let moved = rotate(rotation, bone.translation.map(|axis| axis * scale));
-                    let t = [0, 1, 2].map(|i| translation[i] + moved[i]);
-                    (multiply(rotation, bone.rotation), t, scale * bone.scale)
-                }
-                None => (bone.rotation, bone.translation, bone.scale),
-            };
-            world.push((rotation, translation, scale));
-            let matrix = inverse_bone(rotation, translation, scale);
-            if !matrix.iter().all(|value| value.is_finite()) {
-                return Err(bad("a bone's inverse bind transform is not finite"));
-            }
-            matrices.push(matrix);
-        }
-        Ok(self.floats_for(&matrices, "MAT4", None))
+    fn skin(&mut self, matrices: &[[f32; 16]]) -> usize {
+        let inverse_binds = self.floats_for(matrices, "MAT4", None);
+        let joints: Vec<usize> = (1..=matrices.len()).collect();
+        let index = self.skins.len();
+        self.skins
+            .push(json!({ "joints": joints, "inverseBindMatrices": inverse_binds }));
+        index
     }
 
     /// The material `path` drawn with the draw call's `tint`, made on first use; none when
@@ -527,6 +539,29 @@ impl Builder {
         self.material_index.insert(key, self.materials.len() - 1);
         Ok(Some(self.materials.len() - 1))
     }
+}
+
+/// Each bone's inverse world transform at rest, column major.
+fn rest_inverse_binds(model: &Model) -> Result<Vec<[f32; 16]>> {
+    let mut world: Vec<([f32; 4], [f32; 3], f32)> = Vec::with_capacity(model.bones.len());
+    let mut matrices = Vec::with_capacity(model.bones.len());
+    for bone in &model.bones {
+        let (rotation, translation, scale) = match bone.parent.and_then(|p| world.get(p)) {
+            Some(&(rotation, translation, scale)) => {
+                let moved = rotate(rotation, bone.translation.map(|axis| axis * scale));
+                let t = [0, 1, 2].map(|i| translation[i] + moved[i]);
+                (multiply(rotation, bone.rotation), t, scale * bone.scale)
+            }
+            None => (bone.rotation, bone.translation, bone.scale),
+        };
+        world.push((rotation, translation, scale));
+        let matrix = inverse_bone(rotation, translation, scale);
+        if !finite(&[matrix]) {
+            return Err(bad("a bone's inverse bind transform is not finite"));
+        }
+        matrices.push(matrix);
+    }
+    Ok(matrices)
 }
 
 /// A face's mesh extras: its targets' names (`targetNames`, as glTF readers name morph targets)
@@ -613,12 +648,9 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
         }
         budget.bytes(attachment.name.len() + 64 + JSON_ITEM)?;
     }
-    let kept = model.meshes.iter().filter(|m| {
-        options
-            .meshes
-            .is_none_or(|keep| keep.contains(&m.name.as_str()))
-    });
+    let kept = model.meshes.iter().filter(|mesh| selected(mesh, options));
     let mut made = std::collections::HashSet::new();
+    let mut shared_skin = false;
     for mesh in kept {
         budget.bytes(options.name.len())?;
         budget.bytes(mesh.name.len() + JSON_ITEM)?;
@@ -627,6 +659,14 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
                 v,
                 options.skeleton.then_some(model.bones.len()),
             )?)?;
+        }
+        if options.skeleton && !model.bones.is_empty() && is_skinned(mesh) {
+            let authored = check_mesh_binds(mesh, model.bones.len())?;
+            if authored || !shared_skin {
+                budget.slots::<([f32; 16], Json, usize)>(model.bones.len())?;
+                budget.bytes(3 * JSON_ITEM)?;
+            }
+            shared_skin |= !authored;
         }
         budget.bytes(check_targets(mesh)?)?;
         for (i, p) in mesh.primitives.iter().enumerate() {
@@ -672,6 +712,34 @@ fn check(model: &Model, options: &GltfOptions) -> Result<()> {
     Ok(())
 }
 
+fn check_mesh_binds(mesh: &Mesh, bones: usize) -> Result<bool> {
+    let binds = mesh_inverse_binds(mesh);
+    if let Some(binds) = binds
+        && binds.iter().any(|bind| {
+            let m = bind.matrix;
+            usize::from(bind.joint) >= bones
+                || !finite(&[m])
+                || [m[3], m[7], m[11], m[15]] != [0.0, 0.0, 0.0, 1.0]
+        })
+    {
+        return Err(bad("an invalid inverse bind transform"));
+    }
+    let consistent = mesh.vertices.iter().filter(|v| v.skin.is_some()).all(|v| {
+        match (binds, &v.inverse_bind_matrices) {
+            (None, None) => true,
+            (Some(first), Some(other)) => std::sync::Arc::ptr_eq(first, other) || first == other,
+            _ => false,
+        }
+    });
+    if !consistent {
+        return Err(bad(format!(
+            "{}: skinned buffers disagree on inverse binds",
+            mesh.name
+        )));
+    }
+    Ok(binds.is_some())
+}
+
 /// The bytes a mesh's morph targets take, when each covers its (one) vertex buffer with finite
 /// deltas.
 fn check_targets(mesh: &Mesh) -> Result<usize> {
@@ -695,22 +763,24 @@ fn check_targets(mesh: &Mesh) -> Result<usize> {
 fn check_vertices(v: &Vertices, bones: Option<usize>) -> Result<usize> {
     let n = v.len();
     let same = |len: usize| len == n;
+    let skins = || [&v.skin, &v.skin_secondary].into_iter().flatten();
     let lengths = v.normals.as_ref().is_none_or(|a| same(a.len()))
         && v.tangents.as_ref().is_none_or(|a| same(a.len()))
         && v.uvs.iter().all(|a| same(a.len()))
         && v.extra.iter().all(|a| same(a.values.len()))
-        && v.skin
-            .as_ref()
-            .is_none_or(|s| same(s.joints.len()) && same(s.weights.len()));
+        && skins().all(|s| same(s.joints.len()) && same(s.weights.len()));
     if !lengths {
         return Err(bad("attributes of unequal lengths"));
+    }
+    if v.skin.is_none() && v.skin_secondary.is_some() {
+        return Err(bad("secondary joint attributes without primary attributes"));
     }
     let numbers = finite(&v.positions)
         && v.normals.as_deref().is_none_or(finite)
         && v.tangents.as_deref().is_none_or(finite)
         && v.uvs.iter().all(|a| finite(a))
         && v.extra.iter().all(|a| finite(&a.values))
-        && v.skin.as_ref().is_none_or(|s| finite(&s.weights));
+        && skins().all(|s| finite(&s.weights));
     if !numbers {
         return Err(bad("an attribute that is not finite"));
     }
@@ -720,10 +790,9 @@ fn check_vertices(v: &Vertices, bones: Option<usize>) -> Result<usize> {
             return Err(bad(format!("attribute {:?} of width {}", a.name, a.width)));
         }
     }
-    if let (Some(bones), Some(skin)) = (bones, &v.skin)
-        && skin
-            .joints
-            .iter()
+    if let Some(bones) = bones
+        && skins()
+            .flat_map(|skin| &skin.joints)
             .flatten()
             .any(|&j| usize::from(j) >= bones.max(1))
     {
@@ -732,12 +801,12 @@ fn check_vertices(v: &Vertices, bones: Option<usize>) -> Result<usize> {
     let extra = v.extra.iter().fold(0usize, |count, attr| {
         count.saturating_add(attr.name.len() + JSON_ITEM)
     });
-    let stride = (12usize + 12 + 16 + 24)
+    let stride = (12usize + 12 + 16 + 24 + 24 * usize::from(v.skin_secondary.is_some()))
         .saturating_add(v.uvs.len().saturating_mul(8))
         .saturating_add(v.extra.len().saturating_mul(16));
     Ok(n.saturating_mul(stride)
         .saturating_add(extra)
-        .saturating_add(4 * JSON_ITEM))
+        .saturating_add((4 + 4 * usize::from(v.skin_secondary.is_some())) * JSON_ITEM))
 }
 
 /// Whether an attribute glTF does not define for the writer may be called `name`: one of an

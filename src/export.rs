@@ -78,7 +78,7 @@ pub(crate) fn read_from_in(
 /// What [`export_model`] writes besides the model itself.
 #[derive(Clone, Copy)]
 pub struct ModelOptions<'a> {
-    /// Only these render meshes, when given (by their names in the model).
+    /// These render mesh names in place of the authored default bodygroups.
     pub meshes: Option<&'a [&'a str]>,
     /// Whether to write the skeleton and skin (and then the animations of `anims`).
     pub skeleton: bool,
@@ -179,15 +179,21 @@ pub fn export_model_in_group(
     } = *options;
     let mut budget = Budget::named("export");
     let bytes = read_from_in(src, packages, path, &mut budget)?;
-    let resource = Resource::parse(&bytes)?;
-    let data = resource
-        .data_in(&mut budget)
-        .ok_or_else(|| malformed("model", "no DATA"))??;
-    let ctrl = resource
-        .kv3_in(b"CTRL", &mut budget)
-        .ok_or_else(|| malformed("model", "no CTRL"))??
-        .root;
-    let mut model = Model::read_parts(&resource, &data, &ctrl, &mut budget)?;
+    let resource = Resource::parse_in(&bytes, &mut budget)?;
+    let (data, ctrl) = Model::decode_blocks(&resource, &mut budget)?;
+    let mut model = Model::read_parts(
+        &resource,
+        &data,
+        &ctrl,
+        meshes,
+        Some(
+            &mut |path, budget| match read_from_in(src, packages, path, budget) {
+                Err(Error::NotFound(_)) if skeleton && !anims.is_empty() => Ok(None),
+                result => result.map(Some),
+            },
+        ),
+        &mut budget,
+    )?;
     if let Some(group) = group {
         model.use_material_group(group)?;
     }

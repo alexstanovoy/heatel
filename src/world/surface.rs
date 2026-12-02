@@ -5,9 +5,8 @@ use super::geometry::{WorldGeometry, WorldPropPlacement};
 use super::scene::{MAX_SCENE_BYTES, MAX_WORLD_READ_BYTES, compiled, data_in, skin_material};
 use super::{GroundLayerLook, WaterLook};
 use crate::error::malformed;
-use crate::export::read_from_in;
 use crate::material::Material;
-use crate::{Budget, Error, Model, Resource, Result, Source, Vpk};
+use crate::{Budget, Error, Model, Result, Source, Vpk};
 
 /// A draw call's address in a placed Source 2 model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,8 +260,7 @@ impl<S: Source + ?Sized> Reader<'_, S> {
     fn model(&mut self, path: &str, geometry: &mut WorldGeometry) -> Result<Option<ModelDraws>> {
         let path = compiled(path);
         let mut scratch = Budget::with_limit("world model", MAX_SCENE_BYTES);
-        let parsed = read_from_in(self.src, self.packages, &path, &mut scratch)
-            .and_then(|bytes| Model::read_in(&Resource::parse(&bytes)?, &mut scratch));
+        let parsed = Model::read_from_in(self.src, self.packages, &path, &mut scratch);
         self.charge(scratch.spent())?;
         match parsed {
             Ok(model) => Ok(Some(ModelDraws::from_model(model, self.budget)?)),

@@ -7,9 +7,8 @@ use super::crop::{Band, Cut, crop};
 use super::scene::{Builder, MAX_SCENE_BYTES, MAX_WORLD_READ_BYTES};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
-use crate::export::{ExportedTexture, read_from_in};
+use crate::export::ExportedTexture;
 use crate::model::Model;
-use crate::resource::Resource;
 use crate::source::Source;
 use crate::vpk::Vpk;
 
@@ -83,8 +82,8 @@ pub fn export_world(
         }
         let model_path = &scene.models[index];
         let mut model_budget = Budget::with_limit("world", MAX_SCENE_BYTES);
-        let decoded = read_from_in(src, packages, &format!("{model_path}_c"), &mut model_budget)
-            .and_then(|bytes| Model::read_in(&Resource::parse(&bytes)?, &mut model_budget));
+        let decoded =
+            Model::read_from_in(src, packages, &format!("{model_path}_c"), &mut model_budget);
         let spent = model_budget.spent();
         total_read = total_read.saturating_add(spent as u64);
         if total_read > MAX_WORLD_READ_BYTES {

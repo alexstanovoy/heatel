@@ -1,19 +1,22 @@
-//! A compiled model (`.vmdl_c`): its skeleton and the render meshes of its most detailed level
-//! of detail, in glTF's frame (Y up, metres; Source is Z up, inches).
+//! Compiled models and standalone meshes in glTF's frame (Y up, metres; Source is Z up, inches).
 
 mod rig;
+
+use std::sync::Arc;
 
 pub(crate) use rig::bone_indices;
 pub use rig::{AttachmentInfluence, ModelRig, WeightedAttachment, default_wearables};
 
 use crate::budget::Budget;
-use crate::coords::{bone_to_gltf, finite, rotate, unit_rotation, valid_bone_scale};
+use crate::coords::{SCALE, bone_to_gltf, finite, rotate, unit_rotation, valid_bone_scale};
 use crate::error::{Result, malformed};
 use crate::face::{MorphSet, Target};
 use crate::kv3::{self, Value};
 use crate::resource::Resource;
+use crate::source::Source;
 use crate::vbib::{self, Buffer};
-use crate::vertices::{Vertices, convert};
+use crate::vertices::{InverseBind, Vertices, convert};
+use crate::vpk::Vpk;
 
 /// Cumulative decode budget for model data, including source buffers, converted vertices and
 /// draw indices. Large Dota environment models need space for several such streams.
@@ -33,6 +36,8 @@ pub struct Model {
     /// `attach_hitloc` where one hits), each name once.
     pub attachments: Vec<Attachment>,
 }
+
+type LoadMesh<'a> = dyn FnMut(&str, &mut Budget) -> Result<Option<Vec<u8>>> + 'a;
 
 /// An attachment's rest place, relative to the bone that carries it, in glTF's frame.
 pub struct Attachment {
@@ -129,58 +134,139 @@ impl Model {
         (parent.is_none() && position.iter().all(|value| value.is_finite())).then_some(position)
     }
 
-    /// Reads the embedded meshes (meshopt, zstd or `VBIB` buffers), skeleton and skins of a
-    /// parsed `vmdl_c` within a cumulative 384 MiB decode budget.
+    /// Reads a standalone `vmesh_c` or a `vmdl_c` with embedded geometry, skeleton and skins.
+    /// Model geometry uses the authored default bodygroups in its most detailed LOD. The
+    /// cumulative decode budget is 384 MiB. For external model meshes see [`crate::export_model`].
     pub fn read(resource: &Resource) -> Result<Self> {
         Self::read_in(resource, &mut Budget::with_limit("model", MAX_MODEL_BYTES))
     }
 
     /// Like [`read`](Self::read), charging decoded KV3 blocks, buffers and vertices to `budget`.
     pub fn read_in(resource: &Resource, budget: &mut Budget) -> Result<Self> {
+        let (data, ctrl) = Self::decode_blocks(resource, budget)?;
+        Self::read_parts(resource, &data, &ctrl, None, None, budget)
+    }
+
+    pub(crate) fn decode_blocks(
+        resource: &Resource,
+        budget: &mut Budget,
+    ) -> Result<(Value, Value)> {
         let data = resource
             .data_in(budget)
             .ok_or_else(|| malformed("model", "no DATA"))??;
         let ctrl = resource
             .kv3_in(b"CTRL", budget)
-            .ok_or_else(|| malformed("model", "no CTRL"))??
-            .root;
-        Self::read_parts(resource, &data, &ctrl, budget)
+            .transpose()?
+            .map_or(Value::Null, |document| document.root);
+        Ok((data, ctrl))
+    }
+
+    pub(crate) fn read_from_in(
+        src: &(impl Source + ?Sized),
+        packages: &[&Vpk],
+        path: &str,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let bytes = crate::export::read_from_in(src, packages, path, budget)?;
+        let resource = Resource::parse_in(&bytes, budget)?;
+        let (data, ctrl) = Self::decode_blocks(&resource, budget)?;
+        Self::read_parts(
+            &resource,
+            &data,
+            &ctrl,
+            None,
+            Some(&mut |path, budget| {
+                crate::export::read_from_in(src, packages, path, budget).map(Some)
+            }),
+            budget,
+        )
     }
 
     pub(crate) fn read_parts(
         resource: &Resource,
         data: &Value,
         ctrl: &Value,
+        names: Option<&[&str]>,
+        load_mesh: Option<&mut LoadMesh<'_>>,
         budget: &mut Budget,
     ) -> Result<Self> {
-        let bones = skeleton(data, budget)?;
-        let masks = integers(data.array("m_refLODGroupMasks"), budget)?;
-        let lowest = masks
-            .iter()
-            .fold(0, |all, m| all | m)
-            .trailing_zeros()
-            .min(63);
-        let remap = Remap::read(data, bones.len(), budget)?;
+        let mut draw_budget = Budget::with_limit("model draw indices", MAX_DRAW_INDEX_BYTES);
         let mut meshes = Vec::new();
         let mut attachments = Vec::new();
-        let mut draw_budget = Budget::with_limit("model draw indices", MAX_DRAW_INDEX_BYTES);
+        if is_mesh_data(data) {
+            budget.slots::<Mesh>(1)?;
+            let name = budget.copy(data.str_field("m_name").unwrap_or_default())?;
+            meshes.push(read_standalone(
+                resource,
+                data,
+                name,
+                None,
+                budget,
+                &mut draw_budget,
+            )?);
+            add_attachments(data, &[], &mut attachments, budget)?;
+            return Ok(Self {
+                bones: Vec::new(),
+                meshes,
+                material_groups: Vec::new(),
+                attachments,
+            });
+        }
+        let references = data.array("m_refMeshes");
+        if matches!(ctrl, Value::Null)
+            && data.get("m_refMeshes").is_none()
+            && data.get("m_modelSkeleton").is_none()
+        {
+            return Err(malformed("model", "no CTRL or render mesh DATA"));
+        }
+        if matches!(ctrl, Value::Null)
+            && load_mesh.is_none()
+            && referenced_meshes(references).next().is_some()
+        {
+            return Err(malformed(
+                "model",
+                "referenced meshes require mounted packages",
+            ));
+        }
+        let bones = skeleton(data, budget)?;
+        let selected = MeshSelection::new(data, names);
+        let remap = Remap::read(data, bones.len(), budget)?;
         for (i, embedded) in ctrl.array("embedded_meshes").iter().enumerate() {
-            let index = number(embedded, &["m_nMeshIndex", "mesh_index"]).unwrap_or(i as i64);
-            let in_lod = usize::try_from(index)
-                .ok()
-                .and_then(|i| masks.get(i))
-                .is_none_or(|mask| mask >> lowest & 1 != 0);
-            if in_lod {
-                budget.slots::<Mesh>(1)?;
-                let (mesh, data) = read_mesh(
-                    resource,
-                    embedded,
+            let index = number(embedded, &["m_nMeshIndex", "mesh_index"])
+                .and_then(|index| usize::try_from(index).ok())
+                .unwrap_or(i);
+            if !selected.includes(index, embedded_name(embedded)) {
+                continue;
+            }
+            budget.slots::<Mesh>(1)?;
+            let (mesh, mesh_data) = read_embedded(
+                resource,
+                embedded,
+                remap.of(index),
+                budget,
+                &mut draw_budget,
+            )?;
+            add_attachments(&mesh_data, &bones, &mut attachments, budget)?;
+            meshes.push(mesh);
+        }
+        if let Some(load_mesh) = load_mesh {
+            for (index, path) in referenced_meshes(references) {
+                let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+                let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+                if !selected.includes(index, name) {
+                    continue;
+                }
+                if let Some((mesh, mesh_data)) = read_referenced(
+                    path,
+                    name,
                     remap.of(index),
+                    load_mesh,
                     budget,
                     &mut draw_budget,
-                )?;
-                add_attachments(&data, &bones, &mut attachments, budget)?;
-                meshes.push(mesh);
+                )? {
+                    add_attachments(&mesh_data, &bones, &mut attachments, budget)?;
+                    meshes.push(mesh);
+                }
             }
         }
         let material_groups = read_material_groups(data, budget)?;
@@ -191,6 +277,72 @@ impl Model {
             attachments,
         })
     }
+}
+
+fn mask(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_i64().map(|bits| bits as u64))
+}
+
+/// Older NTRO schemas store byte-valued masks as one blob. Each byte belongs to one mesh slot.
+fn mask_at(field: &Value, index: usize) -> Option<u64> {
+    if let Some(bytes) = field.as_blob() {
+        bytes.get(index).copied().map(u64::from)
+    } else {
+        field.slice().get(index).and_then(mask)
+    }
+}
+
+struct MeshSelection<'a> {
+    lod_masks: &'a Value,
+    lod_bit: u64,
+    group_masks: &'a Value,
+    group_defaults: Option<u64>,
+    names: Option<&'a [&'a str]>,
+}
+
+impl<'a> MeshSelection<'a> {
+    fn new(data: &'a Value, names: Option<&'a [&'a str]>) -> Self {
+        let lod_masks = data.get("m_refLODGroupMasks").unwrap_or(&Value::Null);
+        let lods = if let Some(bytes) = lod_masks.as_blob() {
+            u64::from(bytes.iter().fold(0, |all, &bits| all | bits))
+        } else {
+            lod_masks
+                .slice()
+                .iter()
+                .filter_map(mask)
+                .fold(0, |all, bits| all | bits)
+        };
+        Self {
+            lod_masks,
+            lod_bit: lods & lods.wrapping_neg(),
+            group_masks: data.get("m_refMeshGroupMasks").unwrap_or(&Value::Null),
+            group_defaults: data.get("m_nDefaultMeshGroupMask").and_then(mask),
+            names,
+        }
+    }
+
+    fn includes(&self, index: usize, name: &str) -> bool {
+        if mask_at(self.lod_masks, index).is_some_and(|bits| bits & self.lod_bit == 0) {
+            return false;
+        }
+        if let Some(names) = self.names {
+            return names.contains(&name);
+        }
+        self.group_defaults.is_none_or(|defaults| {
+            mask_at(self.group_masks, index).is_none_or(|bits| bits == 0 || bits & defaults != 0)
+        })
+    }
+}
+
+fn referenced_meshes(values: &[Value]) -> impl Iterator<Item = (usize, &str)> {
+    values.iter().enumerate().filter_map(|(i, value)| {
+        value
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .map(|name| (i, name))
+    })
 }
 
 impl Model {
@@ -213,13 +365,6 @@ impl Model {
     }
 }
 
-fn integers(values: &[Value], budget: &mut Budget) -> Result<Vec<i64>> {
-    budget.slots::<i64>(values.len())?;
-    let mut result = Vec::with_capacity(values.len());
-    result.extend(values.iter().filter_map(Value::as_i64));
-    Ok(result)
-}
-
 /// The first of `keys` present as an integer (newer and older models name fields differently).
 fn number(value: &Value, keys: &[&str]) -> Option<i64> {
     keys.iter()
@@ -229,31 +374,35 @@ fn number(value: &Value, keys: &[&str]) -> Option<i64> {
 /// Per mesh, the model bones its vertex bone indices stand for.
 struct Remap {
     starts: Vec<i64>,
-    table: Vec<u16>,
+    table: Vec<Option<u16>>,
 }
 
 impl Remap {
     fn read(data: &Value, bones: usize, budget: &mut Budget) -> Result<Self> {
-        let starts = integers(data.array("m_remappingTableStarts"), budget)?;
+        let starts = data.array("m_remappingTableStarts");
+        budget.slots::<i64>(starts.len())?;
+        let starts = starts
+            .iter()
+            .map(|value| value.as_i64().unwrap_or(-1))
+            .collect();
         let source = data.array("m_remappingTable");
-        budget.slots::<u16>(source.len())?;
-        // An entry that cannot map to a model bone clamps to bone 0.
-        let mut table = Vec::with_capacity(source.len());
-        table.extend(source.iter().filter_map(Value::as_i64).map(|bone| {
-            u16::try_from(bone)
-                .ok()
-                .filter(|&bone| usize::from(bone) < bones)
-                .unwrap_or(0)
-        }));
+        budget.slots::<Option<u16>>(source.len())?;
+        let table = source
+            .iter()
+            .map(|bone| {
+                bone.as_u64()
+                    .and_then(|bone| u16::try_from(bone).ok())
+                    .filter(|&bone| usize::from(bone) < bones)
+            })
+            .collect();
         Ok(Self { starts, table })
     }
 
-    fn of(&self, mesh: i64) -> Option<&[u16]> {
-        let i = usize::try_from(mesh).ok()?;
+    fn of(&self, i: usize) -> Option<&[Option<u16>]> {
         let start = usize::try_from(*self.starts.get(i)?).ok()?;
         let end = self
             .starts
-            .get(i + 1)
+            .get(i.checked_add(1)?)
             .and_then(|&e| usize::try_from(e).ok())
             .unwrap_or(self.table.len());
         self.table.get(start..end)
@@ -415,48 +564,132 @@ fn add_attachments(
     Ok(())
 }
 
-/// One embedded mesh: its buffers (from `CTRL`, or an older binary `VBIB` block) and the draw
-/// calls of its `MDAT`/`DATA` block, what they take charged to `budget`; and that block.
-fn read_mesh(
+/// An embedded mesh and its decoded MDAT, whose attachments belong to the enclosing model.
+fn read_embedded(
     resource: &Resource,
     embedded: &Value,
-    joints: Option<&[u16]>,
+    joints: Option<&[Option<u16>]>,
     budget: &mut Budget,
     draw_budget: &mut Budget,
 ) -> Result<(Mesh, Value)> {
-    let name = budget.copy(
-        ["m_Name", "name"]
-            .iter()
-            .find_map(|k| embedded.get(k).and_then(Value::as_str))
-            .unwrap_or_default(),
-    )?;
+    let name = budget.copy(embedded_name(embedded))?;
     let block = |keys: &[&str]| {
         number(embedded, keys)
             .and_then(|i| usize::try_from(i).ok())
             .and_then(|i| resource.blocks().get(i))
     };
-    let (vertex_buffers, index_buffers) = match block(&["m_nVBIBBlock", "vbib_block"]) {
+    let buffers = match block(&["m_nVBIBBlock", "vbib_block"]) {
         Some(vbib) => vbib::from_vbib(resource.bytes(vbib)?, budget)?,
-        None => (
-            buffers(resource, embedded.get("m_vertexBuffers"), true, budget)?,
-            buffers(resource, embedded.get("m_indexBuffers"), false, budget)?,
-        ),
+        None => described_buffers(resource, embedded, budget)?,
     };
     let data = block(&["m_nDataBlock", "data_block"])
         .ok_or_else(|| malformed("model", format!("mesh {name} has no data block")))?;
     let data = kv3::decode_in(resource.bytes(data)?, budget)?.root;
-    let weight_count = data
-        .get("m_skeleton")
-        .and_then(|s| s.usize_field("m_nBoneWeightCount"))
-        .unwrap_or(0);
-    let vertices = vertex_buffers
+    let mut mesh = build_mesh(&data, name, buffers, joints, budget, draw_budget)?;
+    let atlas = embedded
+        .str_field("morph_texture")
+        .filter(|atlas| !atlas.is_empty());
+    if let (Some(set), Some(atlas)) = (block(&["m_nMorphBlock", "morph_block"]), atlas) {
+        mesh.morph = Some(MorphSet::read(
+            &kv3::decode_in(resource.bytes(set)?, budget)?.root,
+            atlas,
+        )?);
+    }
+    Ok((mesh, data))
+}
+
+fn embedded_name(embedded: &Value) -> &str {
+    embedded
+        .str_field("m_Name")
+        .or_else(|| embedded.str_field("name"))
+        .unwrap_or_default()
+}
+
+fn read_standalone(
+    resource: &Resource,
+    data: &Value,
+    name: String,
+    joints: Option<&[Option<u16>]>,
+    budget: &mut Budget,
+    draw_budget: &mut Budget,
+) -> Result<Mesh> {
+    let buffers = if let Some(block) = resource.block(b"VBIB").or_else(|| resource.block(b"MBUF")) {
+        vbib::from_vbib(block, budget)?
+    } else {
+        described_buffers(resource, data, budget)?
+    };
+    build_mesh(data, name, buffers, joints, budget, draw_budget)
+}
+
+fn is_mesh_data(data: &Value) -> bool {
+    data.get("m_sceneObjects")
+        .and_then(Value::as_array)
+        .is_some()
+}
+
+fn read_referenced(
+    path: &str,
+    name: &str,
+    joints: Option<&[Option<u16>]>,
+    load_mesh: &mut LoadMesh<'_>,
+    budget: &mut Budget,
+    draw_budget: &mut Budget,
+) -> Result<Option<(Mesh, Value)>> {
+    let compiled;
+    let path = if path.ends_with("_c") {
+        path
+    } else {
+        budget.string_of(path.len().saturating_add(2))?;
+        compiled = format!("{path}_c");
+        &compiled
+    };
+    let Some(bytes) = load_mesh(path, budget)? else {
+        return Ok(None);
+    };
+    let resource = Resource::parse_in(&bytes, budget)?;
+    let data = resource
+        .data_in(budget)
+        .ok_or_else(|| malformed("model", format!("{path} has no mesh DATA")))??;
+    if !is_mesh_data(&data) {
+        return Err(malformed(
+            "model",
+            format!("{path} has no mesh scene objects"),
+        ));
+    }
+    budget.slots::<Mesh>(1)?;
+    let name = budget.copy(name)?;
+    let mesh = read_standalone(&resource, &data, name, joints, budget, draw_budget)?;
+    Ok(Some((mesh, data)))
+}
+
+fn build_mesh(
+    data: &Value,
+    name: String,
+    (vertex_buffers, index_buffers): (Vec<Buffer>, Vec<Buffer>),
+    joints: Option<&[Option<u16>]>,
+    budget: &mut Budget,
+    draw_budget: &mut Budget,
+) -> Result<Mesh> {
+    let skeleton = data.get("m_skeleton").unwrap_or(&Value::Null);
+    let weight_count = skeleton.usize_field("m_nBoneWeightCount").unwrap_or(0);
+    budget.slots::<Vertices>(vertex_buffers.len())?;
+    let mut vertices = vertex_buffers
         .iter()
         .map(|b| convert(b, joints.filter(|_| weight_count > 0), weight_count, budget))
-        .collect::<Result<_>>()?;
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(joints) = joints
+        && vertices.iter().any(|buffer| buffer.skin.is_some())
+        && let Some(binds) = mesh_inverse_binds(skeleton, joints, budget)?
+    {
+        for buffer in vertices.iter_mut().filter(|buffer| buffer.skin.is_some()) {
+            buffer.inverse_bind_matrices = Some(Arc::clone(&binds));
+        }
+    }
+    budget.slots::<Vec<u32>>(index_buffers.len())?;
     let index_lists = index_buffers
         .iter()
         .map(|b| {
-            budget.bytes(b.count.saturating_mul(4))?;
+            budget.slots::<u32>(b.count)?;
             b.indices()
         })
         .collect::<Result<Vec<_>>>()?;
@@ -472,36 +705,95 @@ fn read_mesh(
             )?);
         }
     }
-    let atlas = embedded
-        .str_field("morph_texture")
-        .filter(|atlas| !atlas.is_empty());
-    let morph = match (block(&["m_nMorphBlock", "morph_block"]), atlas) {
-        (Some(set), Some(atlas)) => Some(MorphSet::read(
-            &kv3::decode_in(resource.bytes(set)?, budget)?.root,
-            atlas,
-        )?),
-        _ => None,
+    Ok(Mesh {
+        name,
+        vertices,
+        primitives,
+        morph: None,
+        targets: Vec::new(),
+    })
+}
+
+fn mesh_inverse_binds(
+    skeleton: &Value,
+    joints: &[Option<u16>],
+    budget: &mut Budget,
+) -> Result<Option<Arc<[InverseBind]>>> {
+    let bones = skeleton.array("m_bones");
+    let legacy = skeleton.array("m_invBindPose");
+    let matrix_count = if bones.is_empty() {
+        legacy.len()
+    } else {
+        bones.len()
     };
+    let authored = joints
+        .iter()
+        .take(matrix_count)
+        .enumerate()
+        .filter_map(|(index, &joint)| {
+            let joint = joint?;
+            let matrix = if bones.is_empty() {
+                legacy.get(index)?
+            } else {
+                bones.get(index)?.get("m_invBindPose")?
+            };
+            Some((joint, matrix))
+        })
+        .filter(|(_, matrix)| !matches!(matrix.unflagged(), Value::Null));
+    let count = authored.clone().count();
+    if count == 0 {
+        return Ok(None);
+    }
+    budget.slots::<InverseBind>(count.saturating_mul(2))?;
+    budget.slots::<usize>(2)?; // Arc reference counts.
+    let mut binds = Vec::with_capacity(count);
+    for (joint, value) in authored {
+        let m = value.f32_array::<12>().ok_or_else(|| {
+            malformed("model", format!("joint {joint}: invalid inverse bind pose"))
+        })?;
+        // Map glTF vertices back to Source axes before applying the row-major 3×4
+        // transform. Its output is in bone space, so only translation changes units.
+        let matrix = [
+            m[1],
+            m[5],
+            m[9],
+            0.0,
+            m[2],
+            m[6],
+            m[10],
+            0.0,
+            m[0],
+            m[4],
+            m[8],
+            0.0,
+            m[3] * SCALE,
+            m[7] * SCALE,
+            m[11] * SCALE,
+            1.0,
+        ];
+        binds.push(InverseBind { joint, matrix });
+    }
+    Ok(Some(Arc::from(binds)))
+}
+
+fn described_buffers(
+    resource: &Resource,
+    description: &Value,
+    budget: &mut Budget,
+) -> Result<(Vec<Buffer>, Vec<Buffer>)> {
     Ok((
-        Mesh {
-            name,
-            vertices,
-            primitives,
-            morph,
-            targets: Vec::new(),
-        },
-        data,
+        buffers(resource, description.array("m_vertexBuffers"), true, budget)?,
+        buffers(resource, description.array("m_indexBuffers"), false, budget)?,
     ))
 }
 
 fn buffers(
     resource: &Resource,
-    list: Option<&Value>,
+    list: &[Value],
     vertex: bool,
     budget: &mut Budget,
 ) -> Result<Vec<Buffer>> {
-    list.map_or(&[][..], Value::slice)
-        .iter()
+    list.iter()
         .map(|desc| vbib::from_ctrl(resource, desc, vertex, budget))
         .collect()
 }
@@ -545,8 +837,9 @@ fn draw_call(
     let all = index_lists
         .get(handle("m_indexBuffer"))
         .ok_or_else(|| malformed("draw call", "no index buffer"))?;
-    let range = all
-        .get(start..start.saturating_add(count))
+    let range = start
+        .checked_add(count)
+        .and_then(|end| all.get(start..end))
         .ok_or_else(|| malformed("draw call", "indices past the buffer"))?;
     let bytes = std::mem::size_of_val(range);
     draw_budget.bytes(bytes)?;
@@ -554,14 +847,17 @@ fn draw_call(
     budget.slots::<Primitive>(1)?;
     let mut indices = Vec::with_capacity(range.len());
     for &i in range {
-        let vertex = base.checked_add(i as usize).filter(|&v| v < vertex_count);
+        let vertex = base
+            .checked_add(i as usize)
+            .filter(|&v| v < vertex_count)
+            .and_then(|vertex| u32::try_from(vertex).ok());
         let vertex = vertex.ok_or_else(|| {
             malformed(
                 "draw call",
                 format!("vertex {i} + {base} of {vertex_count}"),
             )
         })?;
-        indices.push(vertex as u32);
+        indices.push(vertex);
     }
     let material = ["m_material", "m_pMaterial"]
         .iter()
