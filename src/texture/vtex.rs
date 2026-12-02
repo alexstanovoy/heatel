@@ -38,6 +38,9 @@ pub struct Texture {
     source_format: VTexFormat,
     /// Largest level first; level `i` is `max(1, size >> i)` texels square.
     mips: Vec<Vec<u8>>,
+    /// The file's authored display rectangle `[width, height]`, when smaller than or distinct from
+    /// the stored dimensions.
+    display_rect: Option<[u32; 2]>,
     /// The file's sprite sheet, if it has one.
     sheet: Option<Sheet>,
 }
@@ -59,7 +62,7 @@ impl Texture {
     /// Reads the texture from an already-parsed `vtex_c` [`Resource`], charging decoded level and
     /// PNG buffers to `budget` before allocating.
     pub fn from_resource_in(resource: &Resource<'_>, budget: &mut Budget) -> Result<Self> {
-        let header = Header::from_resource(resource, budget)?;
+        let header = Header::from_resource_for_mips(resource, budget)?;
         let meta = &header.meta;
         if !meta.flags.is_2d() || meta.depth > 1 {
             return Err(malformed(WHAT, "a cube map, volume or array"));
@@ -93,12 +96,18 @@ impl Texture {
             format,
             source_format: meta.format,
             mips,
+            display_rect: meta.display_rect,
             sheet: header
                 .meta
                 .sheet
                 .map(|sheet| sheet.into_legacy(budget))
                 .transpose()?,
         })
+    }
+
+    /// Authored display extent `[width, height]` from the VTEX metadata extra, when present.
+    pub fn display_rect(&self) -> Option<[u32; 2]> {
+        self.display_rect
     }
 
     /// Width of the largest level, in texels.
@@ -185,6 +194,7 @@ impl Texture {
             format: self.format,
             source_format: self.source_format,
             mips,
+            display_rect: None,
             sheet: None,
         }
     }
@@ -228,6 +238,7 @@ impl Texture {
             format: PixelFormat::Rgba8,
             source_format: VTexFormat::Rgba8888,
             mips: vec![pixels],
+            display_rect: None,
             sheet: None,
         })
     }
@@ -268,9 +279,16 @@ impl Texture {
             .ok_or_else(|| malformed(WHAT, "no such mip level"))?;
         let (w, h) = ((self.width >> level).max(1), (self.height >> level).max(1));
         rgba8_size(w, h)?;
-        if matches!(
+        if !matches!(
             self.format,
-            PixelFormat::R8 | PixelFormat::Rg8 | PixelFormat::R32Uint
+            PixelFormat::Rgba8
+                | PixelFormat::Bc1
+                | PixelFormat::Bc3
+                | PixelFormat::Bc4
+                | PixelFormat::Bc5
+                | PixelFormat::Bc7
+                | PixelFormat::Etc2Rgb
+                | PixelFormat::Etc2Rgba
         ) || normal && self.format == PixelFormat::Bc5
         {
             return self.basisu_pixels(level, normal);
@@ -397,8 +415,8 @@ impl Texture {
         })
     }
 
-    /// The largest level as RGBA8 pixels. Expands plain byte channels using their authored
-    /// swizzle, clips integer IDs to byte intensities and decodes BC1, BC3, BC4, BC5 and BC7.
+    /// The largest level as RGBA8 pixels. Expands plain, 16-bit, float, and integer channels
+    /// using their authored swizzle and decodes block-compressed formats.
     pub fn to_rgba8(&self) -> Result<Vec<u8>> {
         self.rgba8_level(0, false)
     }
@@ -409,6 +427,21 @@ impl Texture {
     }
 
     pub(crate) fn encode_png(&self, pixels: &[u8]) -> Result<Vec<u8>> {
+        if let Some([dw, dh]) = self.display_rect
+            && dw > 0
+            && dh > 0
+            && dw <= self.width
+            && dh <= self.height
+            && (dw < self.width || dh < self.height)
+        {
+            let stride = self.width as usize * 4;
+            let row_bytes = dw as usize * 4;
+            let mut cropped = Vec::with_capacity(row_bytes * dh as usize);
+            for row in pixels.chunks_exact(stride).take(dh as usize) {
+                cropped.extend_from_slice(&row[..row_bytes]);
+            }
+            return rgba::png(dw, dh, &cropped);
+        }
         rgba::png(self.width, self.height, pixels)
     }
 
@@ -461,6 +494,21 @@ pub(super) struct Header {
 
 impl Header {
     pub(super) fn from_resource(resource: &Resource<'_>, budget: &mut Budget) -> Result<Self> {
+        Self::from_resource_mode(resource, true, budget)
+    }
+
+    pub(super) fn from_resource_for_mips(
+        resource: &Resource<'_>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        Self::from_resource_mode(resource, false, budget)
+    }
+
+    fn from_resource_mode(
+        resource: &Resource<'_>,
+        strict_radiance: bool,
+        budget: &mut Budget,
+    ) -> Result<Self> {
         let data = resource
             .block(b"DATA")
             .ok_or_else(|| malformed(WHAT, "no DATA block"))?;
@@ -472,7 +520,7 @@ impl Header {
                 return legacy;
             }
         }
-        Self::parse(data, budget)
+        Self::parse(data, strict_radiance, budget)
     }
 
     fn legacy(data: &[u8]) -> Result<Self> {
@@ -493,7 +541,7 @@ impl Header {
         Self::new(dimensions, format, mip_count, flags)
     }
 
-    fn parse(data: &[u8], budget: &mut Budget) -> Result<Self> {
+    fn parse(data: &[u8], strict_radiance: bool, budget: &mut Budget) -> Result<Self> {
         let mut c = Cursor::new(data, WHAT);
         let version = c.u16()?;
         if version != 1 {
@@ -508,7 +556,13 @@ impl Header {
         let extras_offset = c.u32()?;
         let extras = c.u32()?;
         let mut header = Self::new(dimensions, format, mip_count, flags)?;
-        header.read_extras(data, extras_at + u64::from(extras_offset), extras, budget)?;
+        header.read_extras(
+            data,
+            extras_at + u64::from(extras_offset),
+            extras,
+            strict_radiance,
+            budget,
+        )?;
         Ok(header)
     }
 
@@ -584,7 +638,14 @@ impl Header {
 
     /// Reads the list of `count` extra data entries at `at`: (type, offset from the offset field,
     /// size).
-    fn read_extras(&mut self, data: &[u8], at: u64, count: u32, budget: &mut Budget) -> Result<()> {
+    fn read_extras(
+        &mut self,
+        data: &[u8],
+        at: u64,
+        count: u32,
+        strict_radiance: bool,
+        budget: &mut Budget,
+    ) -> Result<()> {
         if count > MAX_EXTRAS {
             return Err(malformed(WHAT, format!("{count} extra data entries")));
         }
@@ -624,7 +685,7 @@ impl Header {
                 }
                 EXTRA_CUBEMAP_RADIANCE_SH => {
                     self.meta.radiance_coefficients =
-                        Some(radiance_coefficients(payload, extra, budget)?);
+                        radiance_coefficients(payload, extra, strict_radiance, budget)?;
                 }
                 _ => {}
             }
@@ -747,13 +808,14 @@ fn dimensions(c: &mut Cursor<'_>) -> Result<[u32; 3]> {
 fn radiance_coefficients(
     header: &[u8],
     from_extra: &[u8],
+    strict: bool,
     budget: &mut Budget,
-) -> Result<Vec<f32>> {
+) -> Result<Option<Vec<f32>>> {
     let mut c = Cursor::new(header, WHAT);
     let at = c.offset32()?;
     let count = c.u32()? as usize;
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let data = from_extra
         .get(at..)
@@ -765,15 +827,18 @@ fn radiance_coefficients(
     }
     budget.slots::<f32>(count)?;
     let mut c = Cursor::new(data, WHAT);
-    (0..count)
-        .map(|_| {
-            let value = f32::from_bits(c.u32()?);
-            if !value.is_finite() {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let value = f32::from_bits(c.u32()?);
+        if !value.is_finite() {
+            if strict {
                 return Err(malformed(WHAT, "non-finite cubemap radiance coefficient"));
             }
-            Ok(value)
-        })
-        .collect()
+            return Ok(None);
+        }
+        out.push(value);
+    }
+    Ok(Some(out))
 }
 
 /// The bytes of a level `width` x `height` as RGBA8, refused past [`MAX_BYTES`].

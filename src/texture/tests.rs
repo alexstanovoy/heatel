@@ -568,3 +568,78 @@ fn aliased_sheet_tables_share_the_image_and_parameter_limits() {
     let err = super::sheet::read(&parameters, &mut crate::Budget::default()).unwrap_err();
     assert!(err.to_string().contains("too many parameters"));
 }
+
+#[test]
+fn rgba16f_texture_decodes_to_rgba8_and_png() {
+    // 1x1 RGBA16F: [1.0, 0.5, 0.0, 1.0] in IEEE 754 binary16
+    let pixel: Vec<u8> = [0x3C00u16, 0x3800, 0x0000, 0x3C00]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let file = fixture([1, 1, 1], VTexFormat::Rgba16161616f, 0, &[&pixel], &[]);
+    let tex = Texture::parse(&file).unwrap();
+    let rgba = tex.to_rgba8().unwrap();
+    assert_eq!(rgba, [255, 128, 0, 255]);
+    let png = tex.to_png().unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+    let reader = decoder.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (1, 1));
+}
+
+#[test]
+fn display_rect_crops_png_while_ktx2_keeps_stored_dimensions() {
+    // 4x4 RGBA8 texture with EXTRA_METADATA (type 3) carrying display_rect = [2, 1].
+    let mut pixels = Vec::with_capacity(4 * 4 * 4);
+    for y in 0..4u8 {
+        for x in 0..4u8 {
+            pixels.extend_from_slice(&[x * 60, y * 60, 128, 255]);
+        }
+    }
+    let mut meta_extra = vec![0u8; 6];
+    meta_extra[2..4].copy_from_slice(&2u16.to_le_bytes());
+    meta_extra[4..6].copy_from_slice(&1u16.to_le_bytes());
+    let file = wire::vtex_bytes(4, 4, VTexFormat::Rgba8888.id(), &[(3, meta_extra)], &pixels);
+
+    let tex = Texture::parse(&file).unwrap();
+    assert_eq!((tex.width(), tex.height()), (4, 4));
+    assert_eq!(tex.display_rect(), Some([2, 1]));
+
+    let png = tex.to_png().unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(&png));
+    let mut reader = decoder.read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (2, 1));
+    let mut decoded = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut decoded).unwrap();
+    assert_eq!(&decoded[..info.buffer_size()], &pixels[..8]);
+
+    let ktx = tex.to_ktx2(Encoding::Srgb);
+    let ktx_reader = ktx2::Reader::new(&ktx).unwrap();
+    assert_eq!(
+        (
+            ktx_reader.header().pixel_width,
+            ktx_reader.header().pixel_height
+        ),
+        (4, 4)
+    );
+}
+
+#[test]
+fn non_finite_radiance_sh_keeps_texture_meta_strict_but_allows_mip_import() {
+    let mut sh = wire::words(&[8, 2]);
+    sh.extend(wire::floats(&[f32::NAN, 1.0]));
+    let file = wire::vtex_bytes(
+        1,
+        1,
+        VTexFormat::Rgba8888.id(),
+        &[(5, sh)],
+        &[10, 20, 30, 255],
+    );
+    assert!(TextureMeta::read(&file).is_err());
+
+    let native = VTex::parse(&file).unwrap();
+    assert_eq!(native.meta().radiance_coefficients, None);
+    assert_eq!(native.mip(0).unwrap().data(), &[10, 20, 30, 255]);
+
+    let tex = Texture::parse(&file).unwrap();
+    assert_eq!(tex.to_rgba8().unwrap(), [10, 20, 30, 255]);
+}

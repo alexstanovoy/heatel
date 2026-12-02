@@ -294,9 +294,12 @@ fn block_texels_decode_to_rgba8() {
             .iter()
             .all(|p| *p == [255, 0, 0, 255])
     );
-    // Formats without a decoding are errors.
+    // Float and HDR 2D formats decode through the native RGBA8 conversion path.
     let float = Vtex::new(1, 1, 8, vec![vec![0, 0]]).bytes();
-    assert!(Texture::parse(&float).unwrap().to_rgba8().is_err());
+    assert_eq!(
+        Texture::parse(&float).unwrap().to_rgba8().unwrap(),
+        [0, 0, 0, 255]
+    );
 }
 
 /// A BC3 alpha (or BC4/BC5 channel) block: ends 255 and 0, and the steps 0 to 7 in turn over the

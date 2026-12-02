@@ -239,9 +239,14 @@ impl<'a> Parser<'a, '_> {
                 element.body.push_str(text);
             } else if self.rest.starts_with('<') {
                 if name == "script" {
-                    return Err(malformed("vxml", "element inside a script"));
+                    // Inline Panorama <script> blocks without CDATA can contain raw `<`
+                    // comparisons (such as `i < iterations`).
+                    self.rest = &self.rest[1..];
+                    self.budget.bytes(1)?;
+                    element.body.push('<');
+                } else {
+                    element.children.push(self.element(depth + 1)?);
                 }
-                element.children.push(self.element(depth + 1)?);
             } else {
                 let end = self
                     .rest
@@ -440,6 +445,16 @@ mod tests {
         assert_eq!(panel.classes, ["a", "b"]);
         assert_eq!(panel.children[0].attr("text"), Some("λ & A"));
         assert!(layout(text, &mut Budget::new(10)).is_err());
+
+        let raw_lt =
+            "<root><scripts><script>for (var i = 0; i < n; i++) {}</script></scripts></root>";
+        let parsed_lt = layout(raw_lt, &mut Budget::default()).unwrap();
+        assert_eq!(
+            parsed_lt.scripts,
+            [Script::Inline {
+                body: "for (var i = 0; i < n; i++) {}".into()
+            }]
+        );
     }
 
     #[test]

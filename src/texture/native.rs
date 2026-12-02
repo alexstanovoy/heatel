@@ -182,7 +182,7 @@ impl VTex {
 
     /// Reads a texture from an already parsed resource with bounded allocations.
     pub fn from_resource_in(resource: &Resource<'_>, budget: &mut Budget) -> Result<Self> {
-        let header = Header::from_resource(resource, budget)?;
+        let header = Header::from_resource_for_mips(resource, budget)?;
         let stored = Stored::from_format(header.meta.format)?;
         let (format, levels) = header.load_levels(resource.trailing(), stored, true, budget)?;
         let content = Content::of(resource, stored, budget)?;

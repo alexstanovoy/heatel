@@ -11,6 +11,7 @@
 //! # Ok::<(), heatel::Error>(())
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
@@ -41,6 +42,33 @@ pub fn text(bytes: &[u8]) -> Result<&str> {
     }
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     std::str::from_utf8(bytes).map_err(|e| malformed("keyvalues", e.to_string()))
+}
+
+/// Decodes a UTF-8 (with optional BOM) or UTF-16LE/BE (with BOM) script or localization file
+/// within the 16 MiB file-size limit.
+pub fn decode_text(bytes: &[u8]) -> Result<Cow<'_, str>> {
+    if bytes.len() > MAX_SCRIPT_FILE {
+        return Err(malformed("keyvalues", format!("{} bytes", bytes.len())));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, u16::from_le_bytes).map(Cow::Owned);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, u16::from_be_bytes).map(Cow::Owned);
+    }
+    text(bytes).map(Cow::Borrowed)
+}
+
+fn decode_utf16(bytes: &[u8], word: fn([u8; 2]) -> u16) -> Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(malformed("keyvalues", "odd byte length in UTF-16 text"));
+    }
+    let units = bytes.as_chunks::<2>().0.iter().copied().map(word);
+    let mut out = String::with_capacity(bytes.len() / 2);
+    for ch in char::decode_utf16(units) {
+        out.push(ch.map_err(|_| malformed("keyvalues", "invalid UTF-16 text"))?);
+    }
+    Ok(out)
 }
 
 /// A KeyValues node: a string, or a block of keys in file order (a repeated key keeps its
@@ -378,20 +406,60 @@ pub fn ordered_localization_table(text: &str) -> BTreeMap<String, String> {
 
 fn read_localization(text: &str, mut insert: impl FnMut(String, String)) {
     let bytes = text.as_bytes();
-    // Each try starts at a line start.
     let mut at = 0;
     while at < bytes.len() {
-        let from = match localization_pair(text, at) {
-            Some((key, value, end)) => {
+        let line_end = bytes[at..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(bytes.len(), |n| at + n);
+        let mut cur = at;
+        while cur < line_end {
+            while cur < line_end
+                && (bytes[cur].is_ascii_whitespace() || matches!(bytes[cur], b'{' | b'}'))
+            {
+                cur += 1;
+            }
+            if cur >= line_end || (bytes[cur] == b'/' && bytes.get(cur + 1) == Some(&b'/')) {
+                break;
+            }
+            if let Some((key, value, end)) = localization_pair(text, cur) {
                 let value = value.replace("\\\"", "\"").replace("\\n", "\n");
                 insert(key.to_lowercase(), value);
-                end
+                if end > line_end {
+                    // Multi-line quoted value: jump past the line where the closing quote ended.
+                    at = bytes[end..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(bytes.len(), |n| end + n + 1);
+                    cur = at;
+                    break;
+                }
+                cur = end;
+            } else {
+                // Skip a block header token on the same line (e.g. `"Tokens" { "k" "v" }`) if
+                // followed by `{`, otherwise advance to the next line.
+                if bytes[cur] == b'"'
+                    && let Ok(q_end) = quoted_end(bytes, cur + 1)
+                    && q_end < line_end
+                {
+                    let mut after = q_end + 1;
+                    while after < line_end && bytes[after].is_ascii_whitespace() {
+                        after += 1;
+                    }
+                    if after < line_end && bytes[after] == b'{' {
+                        cur = after + 1;
+                        continue;
+                    }
+                }
+                break;
             }
-            None => at,
-        };
-        match bytes[from..].iter().position(|&b| b == b'\n') {
-            Some(n) => at = from + n + 1,
-            None => break,
+        }
+        if cur <= line_end {
+            at = if line_end < bytes.len() {
+                line_end + 1
+            } else {
+                bytes.len()
+            };
         }
     }
 }
@@ -498,6 +566,28 @@ mod tests {
         assert_eq!(table.get("empty_spaced").map(String::as_str), Some(""));
         assert_eq!(table.get("empty_adjacent").map(String::as_str), Some(""));
         assert_eq!(table.get("normal").map(String::as_str), Some("value"));
+    }
+
+    #[test]
+    fn localization_reads_multiple_same_line_pairs_and_decode_text_handles_utf16() {
+        let same_line = r#""lang" { "Tokens" { "First" "one" "Second" "two" // trailing comment
+"Third" "three" } }"#;
+        let table = ordered_localization_table(same_line);
+        assert_eq!(table.get("first").map(String::as_str), Some("one"));
+        assert_eq!(table.get("second").map(String::as_str), Some("two"));
+        assert_eq!(table.get("third").map(String::as_str), Some("three"));
+
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in "\"lang\" { \"k\" \"v\" }".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_text(&utf16le).unwrap(), "\"lang\" { \"k\" \"v\" }");
+
+        let mut utf16be = vec![0xFE, 0xFF];
+        for unit in "hello".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_text(&utf16be).unwrap(), "hello");
     }
 
     #[test]

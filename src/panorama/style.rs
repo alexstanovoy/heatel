@@ -295,9 +295,32 @@ fn source_locations(
     text_len: usize,
     budget: &mut Budget,
 ) -> Result<Vec<SourceLocation>> {
-    let Some(table) = root.get("DBITSLC") else {
-        return Ok(Vec::new());
-    };
+    if let Some(table) = root.get("DBITSLC") {
+        if matches!(table.unflagged(), Value::Null) {
+            return Ok(Vec::new());
+        }
+        return dbitslc_locations(table, text_len, budget);
+    }
+    if let Some(ranges) = root.get("SourceByteRangeToDestByteRange") {
+        if matches!(ranges.unflagged(), Value::Null) {
+            return Ok(Vec::new());
+        }
+        return legacy_range_locations(root.get("SourceLineByteIndexes"), ranges, text_len, budget);
+    }
+    Ok(Vec::new())
+}
+
+fn source_u32(v: &Value) -> Result<u32> {
+    v.as_u64()
+        .and_then(|i| u32::try_from(i).ok())
+        .ok_or_else(|| malformed("vcss", "invalid source location"))
+}
+
+fn dbitslc_locations(
+    table: &Value,
+    text_len: usize,
+    budget: &mut Budget,
+) -> Result<Vec<SourceLocation>> {
     let rows = table
         .as_array()
         .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
@@ -312,12 +335,7 @@ fn source_locations(
                 "source location must have three integers",
             ));
         };
-        let number = |v: &Value| {
-            v.as_u64()
-                .and_then(|i| u32::try_from(i).ok())
-                .ok_or_else(|| malformed("vcss", "invalid source location"))
-        };
-        let offset = number(offset)?;
+        let offset = source_u32(offset)?;
         if offset < previous || offset as usize > text_len {
             return Err(malformed(
                 "vcss",
@@ -326,8 +344,83 @@ fn source_locations(
         }
         output.push(SourceLocation {
             offset,
-            line: number(line)?,
-            column: number(column)?,
+            line: source_u32(line)?,
+            column: source_u32(column)?,
+        });
+        previous = offset;
+    }
+    Ok(output)
+}
+
+fn legacy_range_locations(
+    line_indexes: Option<&Value>,
+    ranges: &Value,
+    text_len: usize,
+    budget: &mut Budget,
+) -> Result<Vec<SourceLocation>> {
+    let mut line_starts = Vec::new();
+    if let Some(lines) = line_indexes
+        && !matches!(lines.unflagged(), Value::Null)
+    {
+        let rows = lines
+            .as_array()
+            .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
+            .ok_or_else(|| malformed("vcss", "invalid legacy source line table"))?;
+        budget.slots::<u32>(rows.len())?;
+        line_starts.reserve(rows.len());
+        let mut prev_line = 0u32;
+        for row in rows {
+            let start = source_u32(row)?;
+            if start < prev_line {
+                return Err(malformed("vcss", "unsorted legacy source line offsets"));
+            }
+            line_starts.push(start);
+            prev_line = start;
+        }
+    }
+
+    let rows = ranges
+        .as_array()
+        .filter(|rows| rows.len() <= MAX_SOURCE_LOCATIONS)
+        .ok_or_else(|| malformed("vcss", "invalid legacy source range table"))?;
+    budget.slots::<SourceLocation>(rows.len())?;
+    let mut output = Vec::with_capacity(rows.len());
+    let mut previous = 0u32;
+    for row in rows {
+        let Some([src, dst]) = row.as_array() else {
+            return Err(malformed(
+                "vcss",
+                "legacy source range must pair source and destination spans",
+            ));
+        };
+        let Some([src_start, _src_end]) = src.as_array() else {
+            return Err(malformed("vcss", "invalid legacy source span"));
+        };
+        let Some([dst_start, _dst_end]) = dst.as_array() else {
+            return Err(malformed("vcss", "invalid legacy destination span"));
+        };
+        let src_start = source_u32(src_start)?;
+        let offset = source_u32(dst_start)?;
+        if offset < previous || offset as usize > text_len {
+            return Err(malformed(
+                "vcss",
+                "source location outside the compiled CSS",
+            ));
+        }
+        let (line, column) = if line_starts.is_empty() {
+            (1, src_start.saturating_add(1))
+        } else {
+            let idx = line_starts
+                .partition_point(|&start| start <= src_start)
+                .saturating_sub(1);
+            let line = u32::try_from(idx).unwrap_or(u32::MAX).saturating_add(1);
+            let column = src_start.saturating_sub(line_starts[idx]).saturating_add(1);
+            (line, column)
+        };
+        output.push(SourceLocation {
+            offset,
+            line,
+            column,
         });
         previous = offset;
     }
@@ -1094,5 +1187,44 @@ mod source_map_tests {
         ] {
             assert!(read(rows, &mut Budget::default()).is_err());
         }
+    }
+
+    #[test]
+    fn null_dbitslc_source_map_yields_empty_locations() {
+        let root = Value::object([("DBITSLC", Value::Null)]);
+        let mapped = source_locations(&root, 16, &mut Budget::default()).unwrap();
+        assert!(mapped.is_empty());
+    }
+
+    #[test]
+    fn legacy_srma_byte_ranges_map_to_line_and_column() {
+        let pair = |a: [i32; 2], b: [i32; 2]| {
+            Value::from_array([Value::from_array(a), Value::from_array(b)])
+        };
+        let root = Value::object([
+            ("SourceLineByteIndexes", Value::from_array([0i32, 11, 14])),
+            (
+                "SourceByteRangeToDestByteRange",
+                Value::from_array([pair([0, 10], [0, 10]), pair([19, 0], [11, 16])]),
+            ),
+        ]);
+        let mapped = source_locations(&root, 20, &mut Budget::default()).unwrap();
+        assert_eq!(
+            mapped,
+            [
+                SourceLocation {
+                    offset: 0,
+                    line: 1,
+                    column: 1,
+                },
+                SourceLocation {
+                    offset: 11,
+                    line: 3,
+                    column: 6,
+                },
+            ]
+        );
+        assert!(source_locations(&root, 10, &mut Budget::default()).is_err());
+        assert!(source_locations(&root, 20, &mut Budget::new(2)).is_err());
     }
 }
