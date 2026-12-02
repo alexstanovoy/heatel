@@ -609,6 +609,15 @@ fn read_embedded(
     Ok((mesh, data))
 }
 
+fn compiled_path<'a>(path: &'a str, budget: &mut Budget) -> Result<Cow<'a, str>> {
+    if path.ends_with("_c") {
+        Ok(Cow::Borrowed(path))
+    } else {
+        budget.string_of(path.len().saturating_add(2))?;
+        Ok(Cow::Owned(format!("{path}_c")))
+    }
+}
+
 fn read_external_morph(
     mesh_data: &Value,
     load_mesh: &mut LoadMesh<'_>,
@@ -620,15 +629,8 @@ fn read_external_morph(
     else {
         return Ok(None);
     };
-    let compiled;
-    let path = if path.ends_with("_c") {
-        path
-    } else {
-        budget.string_of(path.len().saturating_add(2))?;
-        compiled = format!("{path}_c");
-        &compiled
-    };
-    let bytes = match load_mesh(path, budget) {
+    let path = compiled_path(path, budget)?;
+    let bytes = match load_mesh(&path, budget) {
         Ok(Some(bytes)) => bytes,
         Ok(None) | Err(Error::NotFound(_)) => return Ok(None),
         Err(err) => return Err(err),
@@ -684,15 +686,8 @@ fn read_referenced(
     budget: &mut Budget,
     draw_budget: &mut Budget,
 ) -> Result<Option<(Mesh, Value)>> {
-    let compiled;
-    let path = if path.ends_with("_c") {
-        path
-    } else {
-        budget.string_of(path.len().saturating_add(2))?;
-        compiled = format!("{path}_c");
-        &compiled
-    };
-    let Some(bytes) = load_mesh(path, budget)? else {
+    let path = compiled_path(path, budget)?;
+    let Some(bytes) = load_mesh(&path, budget)? else {
         return Ok(None);
     };
     let resource = Resource::parse_in(&bytes, budget)?;

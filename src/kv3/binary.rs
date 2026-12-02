@@ -1,7 +1,7 @@
 //! Binary KV3 versions 1 to 5 (`\x0n3VK`): values split into lanes by width, a string table,
 //! a type stream and binary blobs, optionally LZ4 or zstd compressed.
 
-use super::decode::{LZ4_RATIO, buffer, lz4, node, read_type, string, zstd};
+use super::decode::{LZ4_RATIO, buffer, list, lz4, node, read_type, string, strings_from, zstd};
 use super::value::{ArrayEncoding, BinaryType, Document, Flag, Object, Value};
 use crate::budget::Budget;
 use crate::bytes::Cursor;
@@ -311,16 +311,6 @@ struct Layout<'a> {
     frame_sizes: Cursor<'a>,
 }
 
-/// The string table: its slots charged before they are reserved, each text before it is made.
-fn strings_from(c: &mut Cursor, count: usize, budget: &mut Budget) -> Result<Vec<String>> {
-    budget.slots::<String>(count)?;
-    let mut strings = Vec::with_capacity(count);
-    for _ in 0..count {
-        strings.push(budget.text(c.cstr()?)?);
-    }
-    Ok(strings)
-}
-
 impl<'a> Layout<'a> {
     fn new(h: &Header, buffer1: &'a [u8], buffer2: &'a [u8], budget: &mut Budget) -> Result<Self> {
         if h.version >= 5 {
@@ -440,7 +430,7 @@ impl<'a> Decoder<'a, '_> {
             node::UINT16 => Value::UInt(u64::from(self.lanes(aux).b2.u16()?)),
             node::INT32 => Value::Int(i64::from(self.lanes(aux).b4.i32()?)),
             node::UINT32 => Value::UInt(u64::from(self.lanes(aux).b4.u32()?)),
-            node::FLOAT => Value::from(f32::from_bits(self.lanes(aux).b4.u32()?)),
+            node::FLOAT => Value::from(self.lanes(aux).b4.f32()?),
             node::INT64 => Value::Int(self.lanes(aux).b8.u64()? as i64),
             node::UINT64 => Value::UInt(self.lanes(aux).b8.u64()?),
             node::DOUBLE => Value::Float(f64::from_bits(self.lanes(aux).b8.u64()?)),
@@ -471,16 +461,9 @@ impl<'a> Decoder<'a, '_> {
         self.budget.bytes_of(bytes)
     }
 
-    /// A list for `len` values, its first slots charged before they are reserved; past them it
-    /// grows as its values, each charged as a node, come.
-    fn list(&mut self, len: usize) -> Result<Vec<Value>> {
-        self.budget.slots::<Value>(len.min(4096))?;
-        Ok(Vec::with_capacity(len.min(4096)))
-    }
-
     fn array(&mut self, aux: bool, depth: usize) -> Result<Value> {
         let len = self.lanes(aux).b4.len32()?;
-        let mut items = self.list(len)?;
+        let mut items = list(len, self.budget)?;
         for _ in 0..len {
             let ty = self.read_type()?;
             items.push(self.value(ty, aux, depth + 1)?);
@@ -498,7 +481,7 @@ impl<'a> Decoder<'a, '_> {
         }
         let element = self.read_type()?;
         let aux = aux || encoding == ArrayEncoding::Auxiliary;
-        let mut items = self.list(len)?;
+        let mut items = list(len, self.budget)?;
         for _ in 0..len {
             items.push(self.unflagged_value(element.code, aux, depth + 1)?);
         }

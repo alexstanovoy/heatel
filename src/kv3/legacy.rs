@@ -1,7 +1,7 @@
 //! The first binary KV3 (`VKV\x03`): an encoding GUID, then one stream holding the string table
 //! and the values inline.
 
-use super::decode::{buffer, lz4, node, read_type, string};
+use super::decode::{buffer, list, lz4, node, read_type, string, strings_from};
 use super::value::{ArrayEncoding, BinaryType, Document, Flag, Object, Value};
 use crate::budget::Budget;
 use crate::bytes::Cursor;
@@ -47,11 +47,7 @@ pub(crate) fn decode(bytes: &[u8], budget: &mut Budget) -> Result<Document> {
     };
     let mut c = Cursor::new(&data, "KV3");
     let count = c.u32()? as usize;
-    budget.slots::<String>(count)?;
-    let mut strings = Vec::with_capacity(count);
-    for _ in 0..count {
-        strings.push(budget.text(c.cstr()?)?);
-    }
+    let strings = strings_from(&mut c, count, budget)?;
     let mut decoder = Decoder { c, strings, budget };
     let ty = decoder.read_type()?;
     let root = decoder.value(ty, 0)?;
@@ -151,7 +147,7 @@ impl Decoder<'_, '_> {
             }
             node::ARRAY => {
                 let len = c.len32()?;
-                let mut items = self.list(len)?;
+                let mut items = list(len, self.budget)?;
                 for _ in 0..len {
                     let ty = self.read_type()?;
                     items.push(self.value(ty, depth + 1)?);
@@ -161,7 +157,7 @@ impl Decoder<'_, '_> {
             node::ARRAY_TYPED => {
                 let len = c.len32()?;
                 let element = self.read_type()?;
-                let mut items = self.list(len)?;
+                let mut items = list(len, self.budget)?;
                 for _ in 0..len {
                     items.push(self.unflagged_value(element.code, depth + 1)?);
                 }
@@ -174,13 +170,6 @@ impl Decoder<'_, '_> {
             node::OBJECT => self.object(depth)?,
             _ => return Err(malformed("KV3", format!("unknown node type {ty}"))),
         })
-    }
-
-    /// A list for `len` values, its first slots charged before they are reserved; past them it
-    /// grows as its values, each charged as a node, come.
-    fn list(&mut self, len: usize) -> Result<Vec<Value>> {
-        self.budget.slots::<Value>(len.min(4096))?;
-        Ok(Vec::with_capacity(len.min(4096)))
     }
 
     fn object(&mut self, depth: usize) -> Result<Value> {

@@ -1,4 +1,4 @@
-use super::value::{BinaryFlag, BinaryType, Document};
+use super::value::{BinaryFlag, BinaryType, Document, Value};
 use super::{binary, legacy};
 use crate::budget::Budget;
 use crate::bytes::Cursor;
@@ -273,4 +273,26 @@ fn zstd_window(mut input: &[u8]) -> Result<u64> {
 pub(crate) fn string(strings: &[String], id: i32, budget: &mut Budget) -> Result<String> {
     let text = usize::try_from(id).ok().and_then(|i| strings.get(i));
     budget.copy(text.map_or("", String::as_str))
+}
+
+/// The string table: its slots charged before they are reserved, each text before it is made.
+pub(crate) fn strings_from(
+    c: &mut Cursor,
+    count: usize,
+    budget: &mut Budget,
+) -> Result<Vec<String>> {
+    budget.slots::<String>(count)?;
+    let mut strings = Vec::with_capacity(count);
+    for _ in 0..count {
+        strings.push(budget.text(c.cstr()?)?);
+    }
+    Ok(strings)
+}
+
+/// A list for `len` values, its first slots charged before they are reserved; past them it
+/// grows as its values, each charged as a node, come.
+pub(crate) fn list(len: usize, budget: &mut Budget) -> Result<Vec<Value>> {
+    let cap = len.min(4096);
+    budget.slots::<Value>(cap)?;
+    Ok(Vec::with_capacity(cap))
 }
