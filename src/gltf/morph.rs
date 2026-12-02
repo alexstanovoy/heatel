@@ -18,10 +18,12 @@ type WeightSamples = (Vec<f32>, Vec<f32>);
 pub(super) fn controller_tracks<'a>(
     tracks: &'a [MorphTrack],
     budget: &mut Budget,
+    work: &mut Budget,
 ) -> Result<TrackMap<'a>> {
     budget.slots::<(&str, &Keys<1>)>(tracks.len().saturating_mul(2))?;
     let mut map = HashMap::with_capacity(tracks.len());
     for track in tracks {
+        work.charge(1 + track.name.len())?;
         map.insert(track.name.as_str(), &track.keys);
     }
     Ok(map)
@@ -39,11 +41,11 @@ impl FaceMesh<'_> {
             return Ok(None);
         }
         budget.slots::<Option<&Keys<1>>>(flex.controllers.len())?;
-        let tracks: Vec<_> = flex
-            .controllers
-            .iter()
-            .map(|c| by_name.get(c.name.as_str()).copied())
-            .collect();
+        let mut tracks = Vec::with_capacity(flex.controllers.len());
+        for controller in &flex.controllers {
+            work.charge(1 + controller.name.len())?;
+            tracks.push(by_name.get(controller.name.as_str()).copied());
+        }
         let count = tracks
             .iter()
             .flatten()
@@ -154,7 +156,7 @@ fn evaluate(ops: &[Op], controllers: &[f32], descs: &[f32], stack: &mut Vec<f32>
                     Op::Add => a + b,
                     Op::Sub => a - b,
                     Op::Mul => a * b,
-                    Op::Div if b.abs() <= 1e-4 => 0.0,
+                    Op::Div if b <= 1e-4 => 0.0,
                     Op::Div => a / b,
                     Op::Max => a.max(b),
                     Op::Min => a.min(b),
@@ -228,6 +230,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn audit_division_uses_valves_positive_denominator_threshold() {
+        for (denominator, expected) in [(-2.0, 0.0), (0.0, 0.0), (0.0001, 0.0), (0.5, 4.0)] {
+            let ops = [Op::Const(2.0), Op::Const(denominator), Op::Div];
+            assert_eq!(evaluate(&ops, &[], &[], &mut Vec::new()).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn audit_unmatched_controllers_still_consume_binding_work() {
+        let flex = Flex {
+            controllers: vec![Controller {
+                name: "blink_left".into(),
+                min: 0.0,
+                max: 1.0,
+            }],
+            rules: vec![(0, vec![Op::Fetch1(0)])],
+            descs: vec!["blink".into()],
+        };
+        let face = FaceMesh {
+            node: 0,
+            flex: &flex,
+            targets: &[],
+        };
+        assert!(
+            face.sample(&HashMap::new(), &mut Budget::default(), &mut Budget::new(1))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn audit_clip_without_any_bound_channels_cannot_emit_an_empty_animation() {
+        let clip = crate::anim::Clip {
+            name: "unbound".into(),
+            tracks: crate::anim::ClipTracks {
+                bones: Vec::new(),
+                morphs: vec![MorphTrack {
+                    name: "blink".into(),
+                    keys: Keys {
+                        times: vec![0.0],
+                        values: vec![[1.0]],
+                    },
+                }],
+            },
+        };
+        assert!(
+            super::super::Builder::default()
+                .animation(&clip, &[], &mut Budget::default(), &mut Budget::default())
+                .is_err()
+        );
+    }
     #[test]
     fn invalid_flex_operands_and_nonfinite_products_are_errors() {
         for ops in [

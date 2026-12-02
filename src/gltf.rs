@@ -525,7 +525,7 @@ impl Builder {
             }
         }
         if !faces.is_empty() && !clip.tracks.morphs.is_empty() {
-            let lookup = morph::controller_tracks(&clip.tracks.morphs, budget)?;
+            let lookup = morph::controller_tracks(&clip.tracks.morphs, budget, work)?;
             for face in faces {
                 if let Some((times, weights)) = face.sample(&lookup, budget, work)? {
                     let input = self.times(&times);
@@ -538,6 +538,12 @@ impl Builder {
                     );
                 }
             }
+        }
+        if channels.is_empty() {
+            return Err(bad(format!(
+                "clip {} has no bound animation channels",
+                clip.name
+            )));
         }
         Ok(json!({ "name": clip.name, "channels": channels, "samplers": samplers }))
     }
