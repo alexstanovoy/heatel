@@ -85,6 +85,7 @@ fn vertices(u: &mut Unstructured) -> Result<Vertices> {
                 })
             })
             .transpose()?,
+        ..Vertices::default()
     })
 }
 
