@@ -533,9 +533,14 @@ impl Header {
         for _ in 0..count {
             let (kind, pos) = (list.u32()?, start + list.pos());
             let (offset, size) = (list.u32()? as usize, list.u32()? as usize);
-            let payload = pos
+            let from = pos
                 .checked_add(offset)
-                .and_then(|from| data.get(from..from.checked_add(size)?))
+                .ok_or_else(|| malformed(WHAT, "extra data offset"))?;
+            let extra = data
+                .get(from..)
+                .ok_or_else(|| malformed(WHAT, "extra data runs past the end"))?;
+            let payload = extra
+                .get(..size)
                 .ok_or_else(|| malformed(WHAT, "extra data runs past the end"))?;
             match kind {
                 EXTRA_SHEET => self.meta.sheet = sheet::read(payload, budget)?,
@@ -547,27 +552,34 @@ impl Header {
                         self.meta.display_rect = Some([w, h]);
                     }
                 }
-                EXTRA_COMPRESSED_MIPS => self.compressed = Some(self.compressed_mips(payload)?),
+                EXTRA_COMPRESSED_MIPS => {
+                    self.compressed = Some(self.compressed_mips(payload, extra)?);
+                }
                 _ => {}
             }
         }
         Ok(())
     }
 
-    /// The payload of the compressed mip sizes entry: whether they are compressed, the offset of
-    /// the sizes (always 8), their count and the sizes, one per level.
-    fn compressed_mips(&self, payload: &[u8]) -> Result<Compressed> {
+    /// The extra's declared size may cover just the header. Its relative offset locates the
+    /// size table within DATA, whether or not the table is included in the declared size.
+    fn compressed_mips(&self, payload: &[u8], data_from_extra: &[u8]) -> Result<Compressed> {
         let mut c = Cursor::new(payload, WHAT);
         let lz4 = match c.u32()? {
             0 => false,
             1 => true,
             other => return Err(malformed(WHAT, format!("compressed mips flag {other}"))),
         };
-        let offset = c.u32()?;
+        let offset = c.offset32()?;
         let count = c.u32()? as usize;
-        if offset != 8 || count < usize::from(self.meta.mip_count) || c.remaining() / 4 < count {
+        let table = data_from_extra
+            .get(offset..)
+            .filter(|_| offset >= c.pos())
+            .unwrap_or_default();
+        if count < usize::from(self.meta.mip_count) || table.len() / 4 < count {
             return Err(malformed(WHAT, "compressed mip sizes"));
         }
+        let mut c = Cursor::new(table, WHAT);
         let sizes = (0..self.meta.mip_count)
             .map(|_| c.u32())
             .collect::<Result<_>>()?;
