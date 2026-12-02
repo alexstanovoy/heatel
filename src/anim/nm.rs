@@ -308,12 +308,19 @@ impl NmClip {
         }
         budget.slots::<NmTrackCompression>(raw_tracks.len())?;
         let mut tracks = Vec::with_capacity(raw_tracks.len());
+        let mut next_track_offset = 0;
+        let mut frame_words = 0;
         for raw in raw_tracks {
             let translation_x = NmQuantRange::read(raw.get("m_translationRangeX"), 0.0)?;
             let translation_y = NmQuantRange::read(raw.get("m_translationRangeY"), 0.0)?;
             let translation_z = NmQuantRange::read(raw.get("m_translationRangeZ"), 0.0)?;
             let scale = NmQuantRange::read(raw.get("m_scaleRange"), 1.0)?;
-            let track_read_offset = raw.usize_field("m_nTrackReadOffset").unwrap_or(0);
+            let track_read_offset = match raw.get("m_nTrackReadOffset") {
+                None => next_track_offset,
+                Some(_) => raw
+                    .usize_field("m_nTrackReadOffset")
+                    .ok_or_else(|| malformed(WHAT, "invalid track read offset"))?,
+            };
             let constant_rotation = match raw.get("m_constantRotation") {
                 Some(v) => {
                     let q = read_f32_array::<4>(v)?;
@@ -333,7 +340,7 @@ impl NmClip {
                 .get("m_bIsScaleStatic")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
-            tracks.push(NmTrackCompression {
+            let track = NmTrackCompression {
                 translation_x,
                 translation_y,
                 translation_z,
@@ -343,7 +350,15 @@ impl NmClip {
                 rotation_static,
                 translation_static,
                 scale_static,
-            });
+            };
+            let words = track.dynamic_words();
+            if words > 0 {
+                next_track_offset = track_read_offset
+                    .checked_add(words)
+                    .ok_or_else(|| malformed(WHAT, "vnmclip pose track reads past pose data"))?;
+                frame_words = frame_words.max(next_track_offset);
+            }
+            tracks.push(track);
         }
 
         let raw_offsets = data.array("m_compressedPoseOffsets");
@@ -364,31 +379,23 @@ impl NmClip {
         let secondary_animations =
             string_list(data.array("m_secondaryAnimations"), MAX_RESOURCES, budget)?;
 
-        // Verify all dynamic track accesses fit within pose_data so decoding cannot panic.
-        let needs_dynamic = tracks.iter().any(|t| t.dynamic_words() > 0);
-        if needs_dynamic && num_frames > 0 {
-            if pose_offsets.len() < num_frames {
-                return Err(malformed(
+        if frame_words > 0 && num_frames > 0 {
+            let offsets = pose_offsets.get(..num_frames).ok_or_else(|| {
+                malformed(
                     WHAT,
                     format!(
                         "vnmclip has {} pose offsets for {num_frames} frames",
                         pose_offsets.len()
                     ),
-                ));
-            }
-            for &frame_off in &pose_offsets[..num_frames] {
-                for track in &tracks {
-                    let words = track.dynamic_words();
-                    if words == 0 {
-                        continue;
-                    }
-                    let end = frame_off
-                        .checked_add(track.track_read_offset)
-                        .and_then(|start| start.checked_add(words));
-                    if end.is_none_or(|end| end > pose_data.len()) {
-                        return Err(malformed(WHAT, "vnmclip pose track reads past pose data"));
-                    }
-                }
+                )
+            })?;
+            // The furthest track end covers every access in a frame.
+            if pose_data
+                .len()
+                .checked_sub(frame_words)
+                .is_none_or(|last| offsets.iter().any(|&offset| offset > last))
+            {
+                return Err(malformed(WHAT, "vnmclip pose track reads past pose data"));
             }
         }
 
@@ -411,30 +418,34 @@ impl NmClip {
         track_index: usize,
         frame: usize,
     ) -> Result<([f32; 3], [f32; 4], f32)> {
+        if frame >= self.num_frames {
+            return Err(malformed(WHAT, format!("no frame {frame}")));
+        }
         let track = self
             .tracks
             .get(track_index)
             .ok_or_else(|| malformed(WHAT, format!("no track {track_index}")))?;
         let words = track.dynamic_words();
-        let mut cursor = if words > 0 {
+        let mut pose = if words > 0 {
             let frame_off = *self
                 .pose_offsets
                 .get(frame)
                 .ok_or_else(|| malformed(WHAT, format!("no pose offset for frame {frame}")))?;
-            frame_off
+            let start = frame_off
                 .checked_add(track.track_read_offset)
-                .ok_or_else(|| malformed(WHAT, "pose offset overflow"))?
+                .ok_or_else(|| malformed(WHAT, "pose offset overflow"))?;
+            start
+                .checked_add(words)
+                .and_then(|end| self.pose_data.get(start..end))
+                .ok_or_else(|| malformed(WHAT, "vnmclip pose track reads past pose data"))?
         } else {
-            0
+            &[]
         };
         let rotation = if track.rotation_static {
             track.constant_rotation
         } else {
-            let slice = self
-                .pose_data
-                .get(cursor..cursor + 3)
-                .ok_or_else(|| malformed(WHAT, "truncated quantized rotation"))?;
-            cursor += 3;
+            let (slice, remaining) = pose.split_at(3);
+            pose = remaining;
             decode_quaternion48(slice[0], slice[1], slice[2])
         };
         let translation = if track.translation_static {
@@ -444,11 +455,8 @@ impl NmClip {
                 finite(track.translation_z.start),
             ]
         } else {
-            let slice = self
-                .pose_data
-                .get(cursor..cursor + 3)
-                .ok_or_else(|| malformed(WHAT, "truncated quantized translation"))?;
-            cursor += 3;
+            let (slice, remaining) = pose.split_at(3);
+            pose = remaining;
             [
                 track.translation_x.decode(slice[0]),
                 track.translation_y.decode(slice[1]),
@@ -458,11 +466,7 @@ impl NmClip {
         let scale = if track.scale_static {
             finite(track.scale.start)
         } else {
-            let raw = *self
-                .pose_data
-                .get(cursor)
-                .ok_or_else(|| malformed(WHAT, "truncated quantized scale"))?;
-            track.scale.decode(raw)
+            track.scale.decode(pose[0])
         };
         Ok((translation, rotation, scale))
     }
@@ -497,19 +501,18 @@ impl NmClip {
         model_bones: &[SourceBone],
         budget: &mut Budget,
     ) -> Result<Clip> {
-        if model_bones.is_empty() {
+        if model_bones.is_empty() || self.num_frames == 0 {
             return Ok(Clip {
                 name: budget.copy(name)?,
                 tracks: ClipTracks::default(),
             });
         }
-        let frames = self.num_frames.max(1);
-        let bone_frames = model_bones
+        let frames = self.num_frames;
+        model_bones
             .len()
             .checked_mul(frames)
             .filter(|&total| total <= MAX_BONE_FRAMES)
             .ok_or_else(|| malformed(WHAT, "vnmclip bone-frames exceed limit"))?;
-        let _ = bone_frames;
 
         let by_name: HashMap<&str, usize> = nm_skeleton
             .bones
@@ -1010,5 +1013,54 @@ mod tests {
         )
         .unwrap();
         assert!(NmClip::from_data(&doc.root, &mut Budget::default()).is_err());
+    }
+
+    #[test]
+    fn nm_clip_samples_sequential_tracks_when_read_offsets_are_omitted() {
+        let doc = parse_text(
+            br#"<!-- kv3 -->{
+                m_nNumFrames = 1
+                m_compressedPoseOffsets = [0]
+                m_compressedPoseData = [32768, 65535]
+                m_trackCompressionSettings = [
+                    { m_bIsScaleStatic = false m_scaleRange = { m_flRangeLength = 1 } },
+                    { m_bIsScaleStatic = false m_scaleRange = { m_flRangeLength = 2 } }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let clip = NmClip::from_data(&doc.root, &mut Budget::default()).unwrap();
+        assert_eq!(clip.sample_track(1, 0).unwrap().2, 3.0);
+    }
+
+    #[test]
+    fn nm_clip_sampling_rejects_overflowing_track_range() {
+        let doc = parse_text(
+            br#"<!-- kv3 -->{
+                m_nNumFrames = 1
+                m_compressedPoseOffsets = [0]
+                m_compressedPoseData = [0, 0, 0, 0, 0, 0]
+                m_trackCompressionSettings = [{ m_bIsRotationStatic = false }]
+            }"#,
+        )
+        .unwrap();
+        let mut clip = NmClip::from_data(&doc.root, &mut Budget::default()).unwrap();
+        clip.pose_offsets[0] = usize::MAX;
+        let error = clip.sample_track(0, 0).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("pose track reads past pose data")
+        );
+    }
+
+    #[test]
+    fn nm_clip_sampling_rejects_out_of_range_static_frame() {
+        let doc =
+            parse_text(br#"<!-- kv3 -->{ m_nNumFrames = 1 m_trackCompressionSettings = [{}] }"#)
+                .unwrap();
+        let clip = NmClip::from_data(&doc.root, &mut Budget::default()).unwrap();
+        let error = clip.sample_track(0, 1).unwrap_err();
+        assert!(error.to_string().contains("no frame 1"));
     }
 }
