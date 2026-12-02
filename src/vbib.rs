@@ -215,11 +215,8 @@ fn field_from_kv3(field: &Value, budget: &mut Budget) -> Result<Field> {
     let raw = match field.get("m_pSemanticName").map(Value::unflagged) {
         Some(Value::String(name)) => name.as_bytes(),
         Some(Value::Blob(bytes)) => {
-            let mut trimmed = bytes.as_slice();
-            while let Some(rest) = trimmed.strip_suffix(&[0]) {
-                trimmed = rest;
-            }
-            trimmed
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            &bytes[..end]
         }
         _ => return Err(malformed("mesh buffer", "a field without a semantic")),
     };
@@ -668,5 +665,16 @@ mod tests {
         let buf = from_ctrl(&resource, &desc, true, &mut generous).unwrap();
         assert_eq!(buf.fields.len(), 1);
         assert!(generous.spent() > 0, "CTRL metadata must charge the budget");
+    }
+
+    #[test]
+    fn ctrl_blob_semantic_stops_at_first_nul() {
+        let mut field = kv3::Object::new();
+        field.insert(
+            "m_pSemanticName",
+            Value::Blob(b"position\0\xfe\xff\0\0".to_vec()),
+        );
+        let parsed = field_from_kv3(&Value::Object(field), &mut Budget::new(1024)).unwrap();
+        assert_eq!(parsed.semantic, "POSITION");
     }
 }

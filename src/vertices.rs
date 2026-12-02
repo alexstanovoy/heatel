@@ -303,5 +303,40 @@ fn normalize_skin<const N: usize>(
     } else {
         equal_weights(1)
     };
+    for (joint, &weight) in joints.iter_mut().zip(&weights) {
+        if weight == 0.0 {
+            *joint = 0;
+        }
+    }
     (joints, weights)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_skin_zeros_joint_when_extreme_weight_underflows_to_zero() {
+        let table = [Some(0u16), Some(5), Some(7), Some(9)];
+        let (joints, weights) = normalize_skin(&table, [0, 1, 2, 3], [1e38, 1e-30, 0.0, 0.0]);
+        assert_eq!(weights, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(joints, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn normalize_skin_merges_duplicates_across_eight_influences() {
+        let table: [Option<u16>; 8] = std::array::from_fn(|i| Some(i as u16));
+        let (joints, weights) = normalize_skin(
+            &table,
+            [2, 3, 2, 4, 3, 5, 2, 6],
+            [0.2, 0.1, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1],
+        );
+        assert_eq!(joints, [2, 3, 0, 4, 0, 5, 0, 6]);
+        assert!((weights[0] - 0.5).abs() < 1e-6);
+        assert!((weights[1] - 0.2).abs() < 1e-6);
+        assert_eq!(weights[2], 0.0);
+        assert_eq!(weights[4], 0.0);
+        assert_eq!(weights[6], 0.0);
+        assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
 }

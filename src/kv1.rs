@@ -72,6 +72,7 @@ impl<'a> Iterator for Tokens<'a> {
 pub(crate) struct OrderedTokens<'a> {
     text: &'a str,
     at: usize,
+    no_conditional_end: usize,
 }
 
 pub(crate) enum OrderedToken<'a> {
@@ -83,7 +84,11 @@ pub(crate) enum OrderedToken<'a> {
 
 impl<'a> OrderedTokens<'a> {
     pub(crate) fn new(text: &'a str) -> Self {
-        Self { text, at: 0 }
+        Self {
+            text,
+            at: 0,
+            no_conditional_end: 0,
+        }
     }
 
     pub(crate) fn next_token(&mut self, expecting_key: bool) -> Result<Option<OrderedToken<'a>>> {
@@ -119,32 +124,59 @@ impl<'a> OrderedTokens<'a> {
                     self.at = end + 1;
                     return Ok(Some(OrderedToken::Text(&self.text[i + 1..end])));
                 }
-                _ => {
-                    let start = i;
-                    self.at += 1;
-                    while self.at < bytes.len() {
-                        match bytes[self.at] {
-                            b if b.is_ascii_whitespace() => break,
-                            b'{' | b'}' | b'"' => break,
-                            b'/' if matches!(bytes.get(self.at + 1), Some(b'/' | b'*')) => break,
-                            _ => self.at += 1,
+                b'[' if i >= self.no_conditional_end && starts_conditional(&bytes[i + 1..]) => {
+                    match conditional_end(bytes, i + 1) {
+                        Ok(end) if bytes[i + 1..end].contains(&b'$') => {
+                            self.at = end + 1;
+                            return Ok(Some(OrderedToken::Conditional(&self.text[i..=end])));
                         }
+                        Ok(end) => self.no_conditional_end = end,
+                        Err(stop) => self.no_conditional_end = stop,
                     }
-                    let word = &self.text[start..self.at];
-                    let conditional = word
-                        .strip_prefix('[')
-                        .and_then(|word| word.strip_suffix(']'))
-                        .is_some_and(|word| word.starts_with('$') || word.starts_with("!$"));
-                    return Ok(Some(if conditional {
-                        OrderedToken::Conditional(word)
-                    } else {
-                        OrderedToken::Text(word)
-                    }));
+                    return Ok(Some(OrderedToken::Text(self.scan_word(i))));
+                }
+                _ => {
+                    let word = self.scan_word(i);
+                    return Ok(Some(OrderedToken::Text(word)));
                 }
             }
         }
         Ok(None)
     }
+
+    fn scan_word(&mut self, start: usize) -> &'a str {
+        let bytes = self.text.as_bytes();
+        self.at = start + 1;
+        while self.at < bytes.len() {
+            match bytes[self.at] {
+                b if b.is_ascii_whitespace() => break,
+                b'{' | b'}' | b'"' => break,
+                b'/' if matches!(bytes.get(self.at + 1), Some(b'/' | b'*')) => break,
+                _ => self.at += 1,
+            }
+        }
+        &self.text[start..self.at]
+    }
+}
+
+fn starts_conditional(rest: &[u8]) -> bool {
+    matches!(
+        rest,
+        [b'$', ..] | [b'!', b'$', ..] | [b'(', ..] | [b'!', b'(', ..]
+    )
+}
+
+fn conditional_end(bytes: &[u8], from: usize) -> std::result::Result<usize, usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b']' => return Ok(i),
+            b'\n' | b'\r' | b'{' | b'}' | b'"' => return Err(i),
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => return Err(i),
+            _ => i += 1,
+        }
+    }
+    Err(bytes.len())
 }
 
 fn ordered_key_end(bytes: &[u8], from: usize) -> std::result::Result<usize, usize> {

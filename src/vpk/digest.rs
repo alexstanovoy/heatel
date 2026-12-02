@@ -221,3 +221,74 @@ fn sha256_block(state: &mut [u32; 8], block: &[u8; 64]) {
         *state = state.wrapping_add(word);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex<const N: usize>(bytes: [u8; N]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn md5_matches_rfc_1321_vectors_and_streaming_boundaries() {
+        for (input, expected) in [
+            (&b""[..], "d41d8cd98f00b204e9800998ecf8427e"),
+            (b"a", "0cc175b9c0f1b6a831c399e269772661"),
+            (b"abc", "900150983cd24fb0d6963f7d28e17f72"),
+            (b"message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                b"abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
+            (
+                b"12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+        ] {
+            assert_eq!(hex(Md5::hash(input)), expected);
+            for chunk in [1, 7, 55, 56, 63, 64] {
+                let mut stream = Md5::new();
+                for part in input.chunks(chunk) {
+                    stream.update(part);
+                }
+                assert_eq!(hex(stream.finish()), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn sha256_matches_fips_180_4_vectors_and_streaming_boundaries() {
+        for (input, expected) in [
+            (
+                &b""[..],
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ] {
+            assert_eq!(hex(Sha256::hash(input)), expected);
+            for chunk in [1, 5, 55, 56, 63, 64] {
+                let mut stream = Sha256::new();
+                for part in input.chunks(chunk) {
+                    stream.update(part);
+                }
+                assert_eq!(hex(stream.finish()), expected);
+            }
+        }
+    }
+}

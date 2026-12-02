@@ -364,7 +364,7 @@ fn hull_corners(
                 CornerStore::VertexVectors
             } else {
                 let bytes = elements(vertices, 1, "m_Vertices")?;
-                if bytes != corners * 12 {
+                if corners.checked_mul(12) != Some(bytes) {
                     return Err(malformed(
                         WHAT,
                         format!(

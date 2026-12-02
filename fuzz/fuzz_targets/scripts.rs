@@ -3,7 +3,7 @@
 //! abilities a script defines. No input panics, and the work stays linear in the text.
 #![no_main]
 
-use heatel::keyvalues::{localization_table, parse_kv, parse_kv_repeats, text, tokens};
+use heatel::keyvalues::{localization_table, parse_kv, parse_kv_repeats, parse_ordered, text, tokens};
 use heatel::scripts::entries;
 use libfuzzer_sys::fuzz_target;
 
@@ -13,6 +13,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let _ = tokens(text).count();
-    let _ = (parse_kv(text), parse_kv_repeats(text));
+    let _ = (parse_kv(text), parse_kv_repeats(text), parse_ordered(text));
     let _ = localization_table(text);
 });

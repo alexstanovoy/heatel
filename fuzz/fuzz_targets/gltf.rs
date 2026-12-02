@@ -11,7 +11,7 @@ use heatel::face::Target;
 use heatel::gltf::{GltfOptions, write_glb};
 use heatel::material::Material;
 use heatel::model::{Bone, Mesh, Primitive};
-use heatel::vertices::{Attribute, Skin, Vertices};
+use heatel::vertices::{Attribute, InverseBind, Skin, Vertices};
 use libfuzzer_sys::arbitrary::{Arbitrary, Result, Unstructured};
 use libfuzzer_sys::fuzz_target;
 
@@ -85,7 +85,30 @@ fn vertices(u: &mut Unstructured) -> Result<Vertices> {
                 })
             })
             .transpose()?,
-        ..Vertices::default()
+        skin_secondary: bool::arbitrary(u)?
+            .then(|| -> Result<Skin> {
+                let len = sized(u, n)?;
+                Ok(Skin {
+                    joints: (0..len)
+                        .map(|_| <[u16; 4]>::arbitrary(u))
+                        .collect::<Result<_>>()?,
+                    weights: (0..len)
+                        .map(|_| <[f32; 4]>::arbitrary(u))
+                        .collect::<Result<_>>()?,
+                })
+            })
+            .transpose()?,
+        inverse_bind_matrices: bool::arbitrary(u)?
+            .then(|| -> Result<std::sync::Arc<[InverseBind]>> {
+                Ok(list(u, 4, |u| {
+                    Ok(InverseBind {
+                        joint: u16::arbitrary(u)?,
+                        matrix: <[f32; 16]>::arbitrary(u)?,
+                    })
+                })?
+                .into())
+            })
+            .transpose()?,
     })
 }
 

@@ -521,4 +521,28 @@ soundscapes_manifest
         let mut tiny = Budget::new(16);
         assert!(parse_ordered_in("\"a\" \"bbbbbbbbbbbbbbbbbbbb\"", &mut tiny).is_err());
     }
+
+    #[test]
+    fn parse_ordered_retains_compound_spaced_conditionals_and_stays_linear() {
+        let input = r#""settings" {
+            "platform" "desktop" [$WIN32 || $LINUX]
+            "sub" [!($X360 || $PS3)] { "x" "1" }
+            "shared" "always"
+        }"#;
+        let tree = parse_ordered(input).unwrap();
+        let settings = tree.get("settings").unwrap();
+        assert_eq!(
+            settings.conditions(0).collect::<Vec<_>>(),
+            ["[$WIN32 || $LINUX]"]
+        );
+        assert_eq!(
+            settings.conditions(1).collect::<Vec<_>>(),
+            ["[!($X360 || $PS3)]"]
+        );
+        assert_eq!(settings.get("shared").and_then(Kv::as_str), Some("always"));
+
+        // Many unclosed or dollar-less conditional openers on one line must scan in linear time.
+        let _ = parse_ordered(&"[$ ".repeat(50_000));
+        let _ = parse_ordered(&format!("{}]", "[( ".repeat(50_000)));
+    }
 }
