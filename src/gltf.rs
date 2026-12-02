@@ -817,6 +817,36 @@ fn check_targets(mesh: &Mesh) -> Result<usize> {
             .saturating_add(n.saturating_mul(24))
             .saturating_add(4 * JSON_ITEM);
     }
+    if !mesh.targets.is_empty() {
+        let draws = mesh.draws().count();
+        // Each primitive owns a JSON reference object for every target.
+        size = size.saturating_add(
+            draws
+                .saturating_mul(mesh.targets.len())
+                .saturating_mul(JSON_ITEM),
+        );
+        if draws != 0
+            && let Some(set) = &mesh.morph
+        {
+            // face_extras writes the description table and each selected name again.
+            for desc in &set.flex.descs {
+                size = size.saturating_add(desc.len()).saturating_add(JSON_ITEM);
+            }
+            for target in &mesh.targets {
+                if let Some(name) = set.flex.descs.get(target.desc) {
+                    size = size.saturating_add(name.len());
+                }
+            }
+            for controller in &set.flex.controllers {
+                size = size
+                    .saturating_add(controller.name.len())
+                    .saturating_add(JSON_ITEM);
+            }
+            for (_, ops) in &set.flex.rules {
+                size = size.saturating_add(ops.len().saturating_add(1).saturating_mul(JSON_ITEM));
+            }
+        }
+    }
     Ok(size)
 }
 

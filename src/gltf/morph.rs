@@ -282,6 +282,43 @@ mod tests {
         );
     }
     #[test]
+    fn audit_morph_json_cost_includes_each_draw_and_exported_names() {
+        use crate::face::MorphSet;
+        use crate::kv3::Value;
+        use crate::model::{Mesh, Primitive};
+        use crate::vertices::Vertices;
+        let draw = || Primitive {
+            vertices: 0,
+            indices: vec![0, 1, 2],
+            material: String::new(),
+            tint: None,
+        };
+        let mut set =
+            MorphSet::read(&Value::object([("m_nWidth", 3), ("m_nHeight", 1)]), "").unwrap();
+        set.flex.descs.push("blink".into());
+        let mut mesh = Mesh {
+            name: "head".into(),
+            vertices: vec![Vertices {
+                positions: vec![[0.0; 3]; 3],
+                ..Default::default()
+            }],
+            primitives: vec![draw()],
+            morph: Some(set),
+            targets: vec![Target {
+                desc: 0,
+                positions: vec![[0.0; 3]; 3],
+                normals: vec![[0.0; 3]; 3],
+            }],
+        };
+        let first = super::super::check_targets(&mesh).unwrap();
+        mesh.primitives.push(draw());
+        let second = super::super::check_targets(&mesh).unwrap();
+        assert!(second >= first + JSON_ITEM);
+        mesh.morph.as_mut().unwrap().flex.descs[0].push_str("_left");
+        assert!(super::super::check_targets(&mesh).unwrap() >= second + 10);
+    }
+
+    #[test]
     fn invalid_flex_operands_and_nonfinite_products_are_errors() {
         for ops in [
             vec![Op::Mul],
