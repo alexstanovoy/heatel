@@ -232,9 +232,20 @@ impl<'a> Resource<'a> {
             }
             let mut row = Cursor::new(redi, "REDI");
             row.take(start)?;
-            row.take(4)?;
-            let offset = row.offset32()?;
-            return Ok(redi.get(offset..).and_then(BinaryData::compiler_cstr));
+            for _ in 0..count {
+                budget.charge(16)?;
+                row.take(4)?; // Description string offset.
+                let offset = row
+                    .pos()
+                    .checked_add_signed(row.i32()? as isize)
+                    .and_then(|at| redi.get(at..))
+                    .ok_or_else(|| malformed("REDI", "compiler identifier outside block"))?;
+                if let Some(kind) = BinaryData::compiler_cstr(offset) {
+                    return Ok(Some(kind));
+                }
+                row.take(8)?; // Fingerprint and user data.
+            }
+            return Ok(None);
         }
         let Some(edit) = self.kv3_in(b"RED2", budget) else {
             return Ok(None);
@@ -242,9 +253,9 @@ impl<'a> Resource<'a> {
         Ok(edit?
             .root
             .array("m_SpecialDependencies")
-            .first()
-            .and_then(|dep| dep.str_field("m_CompilerIdentifier"))
-            .and_then(|name| BinaryData::compiler(name.as_bytes())))
+            .iter()
+            .filter_map(|dep| dep.str_field("m_CompilerIdentifier"))
+            .find_map(|name| BinaryData::compiler(name.as_bytes())))
     }
 
     /// The files this resource references (`RERL`), empty when it has none.

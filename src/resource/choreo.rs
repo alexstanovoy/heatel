@@ -133,6 +133,44 @@ mod tests {
         assert!(BinaryData::compiler_cstr(b"CompileChoreoSceneFileDatabase\0").is_none());
     }
 
+    #[test]
+    fn audit_binary_type_uses_the_first_recognized_compiler_in_either_edit_format() {
+        use crate::resource::{BinaryData, Block, Resource};
+        let mut redi = vec![0; 64];
+        redi[24..28].copy_from_slice(&8i32.to_le_bytes());
+        redi[28..32].copy_from_slice(&2i32.to_le_bytes());
+        for (field, name) in [
+            (36, "CustomPreprocessor"),
+            (52, "CompileChoreoSceneFileData"),
+        ] {
+            let delta = (redi.len() - field) as i32;
+            redi[field..field + 4].copy_from_slice(&delta.to_le_bytes());
+            redi.extend_from_slice(name.as_bytes());
+            redi.push(0);
+        }
+        let red2 = br#"<!-- kv3 -->{ m_SpecialDependencies = [{m_CompilerIdentifier="CustomPreprocessor"}, {m_CompilerIdentifier="CompileChoreoSceneFileData"}] }"#;
+        for (kind, bytes) in [(*b"REDI", redi.as_slice()), (*b"RED2", red2.as_slice())] {
+            let size = bytes.len() as u32;
+            let res = Resource {
+                bytes,
+                file_size: size,
+                version: 1,
+                blocks: vec![Block {
+                    kind,
+                    offset: 0,
+                    size,
+                }],
+            };
+            assert!(
+                matches!(
+                    res.binary_data_kind(&mut Budget::default()).unwrap(),
+                    Some(BinaryData::Choreography)
+                ),
+                "{kind:?}"
+            );
+        }
+    }
+
     fn empty_scene() -> Vec<u8> {
         // One raw v8 scene with no events, actors, curve samples or sound.
         let mut wire = [24i32, 1, 40, 0, 32, 0, 24, 22, 14, 120, 0, 0]
