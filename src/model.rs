@@ -740,51 +740,56 @@ fn build_mesh(
             .iter()
             .all(|buffer| buffer.count == 0 || buffer.field("POSITION", 0).is_some());
 
-    let (mut vertices, call_vertices): (Vec<Vertices>, Vec<usize>) = if simple {
-        budget.slots::<Vertices>(vertex_buffers.len())?;
-        let vertices = vertex_buffers
-            .iter()
-            .map(|b| convert(b, active_joints, weight_count, budget))
-            .collect::<Result<Vec<_>>>()?;
-        let indices = call_bindings.iter().map(|b| b[0].0).collect();
-        (vertices, indices)
-    } else if calls.is_empty() {
-        let positioned: Vec<&Buffer> = vertex_buffers
-            .iter()
-            .filter(|b| b.count == 0 || b.field("POSITION", 0).is_some())
-            .collect();
-        budget.slots::<Vertices>(positioned.len())?;
-        let vertices = positioned
-            .into_iter()
-            .map(|b| convert(b, active_joints, weight_count, budget))
-            .collect::<Result<Vec<_>>>()?;
-        (vertices, Vec::new())
-    } else {
-        let mut unique: Vec<&[(usize, usize)]> = Vec::new();
-        let mut mapped = Vec::with_capacity(call_bindings.len());
-        for bindings in &call_bindings {
-            let slot = match unique
+    let (mut vertices, vertex_counts, call_vertices): (Vec<Vertices>, Vec<usize>, Vec<usize>) =
+        if simple {
+            budget.slots::<Vertices>(vertex_buffers.len())?;
+            let vertices = vertex_buffers
                 .iter()
-                .position(|existing| *existing == bindings.as_slice())
-            {
-                Some(index) => index,
-                None => {
-                    let index = unique.len();
-                    unique.push(bindings.as_slice());
-                    index
-                }
-            };
-            mapped.push(slot);
-        }
-        budget.slots::<Vertices>(unique.len())?;
-        let mut vertices = Vec::with_capacity(unique.len());
-        for bindings in unique {
-            let resolved = resolve_bound_buffers(bindings, &vertex_buffers, budget)?;
-            let refs: Vec<&Buffer> = resolved.iter().map(Cow::as_ref).collect();
-            vertices.push(convert_streams(&refs, active_joints, weight_count, budget)?);
-        }
-        (vertices, mapped)
-    };
+                .map(|b| convert(b, active_joints, weight_count, budget))
+                .collect::<Result<Vec<_>>>()?;
+            let counts = vertex_buffers.iter().map(|b| b.count).collect();
+            let indices = call_bindings.iter().map(|b| b[0].0).collect();
+            (vertices, counts, indices)
+        } else if calls.is_empty() {
+            let positioned: Vec<&Buffer> = vertex_buffers
+                .iter()
+                .filter(|b| b.count == 0 || b.field("POSITION", 0).is_some())
+                .collect();
+            budget.slots::<Vertices>(positioned.len())?;
+            let counts = positioned.iter().map(|b| b.count).collect();
+            let vertices = positioned
+                .into_iter()
+                .map(|b| convert(b, active_joints, weight_count, budget))
+                .collect::<Result<Vec<_>>>()?;
+            (vertices, counts, Vec::new())
+        } else {
+            let mut unique: Vec<&[(usize, usize)]> = Vec::new();
+            let mut mapped = Vec::with_capacity(call_bindings.len());
+            for bindings in &call_bindings {
+                let slot = match unique
+                    .iter()
+                    .position(|existing| *existing == bindings.as_slice())
+                {
+                    Some(index) => index,
+                    None => {
+                        let index = unique.len();
+                        unique.push(bindings.as_slice());
+                        index
+                    }
+                };
+                mapped.push(slot);
+            }
+            budget.slots::<Vertices>(unique.len())?;
+            let mut vertices = Vec::with_capacity(unique.len());
+            let mut counts = Vec::with_capacity(unique.len());
+            for bindings in unique {
+                let resolved = resolve_bound_buffers(bindings, &vertex_buffers, budget)?;
+                let refs: Vec<&Buffer> = resolved.iter().map(Cow::as_ref).collect();
+                counts.push(refs.first().map_or(0, |b| b.count));
+                vertices.push(convert_streams(&refs, active_joints, weight_count, budget)?);
+            }
+            (vertices, counts, mapped)
+        };
 
     if let Some(joints) = joints
         && vertices.iter().any(|buffer| buffer.skin.is_some())
@@ -808,7 +813,7 @@ fn build_mesh(
             call,
             vertex_slot,
             &index_lists,
-            &vertices,
+            &vertex_counts,
             budget,
             draw_budget,
         )?);
@@ -975,7 +980,7 @@ fn draw_call(
     call: &Value,
     vertices: usize,
     index_lists: &[Vec<u32>],
-    vertex_sets: &[Vertices],
+    vertex_counts: &[usize],
     budget: &mut Budget,
     draw_budget: &mut Budget,
 ) -> Result<Primitive> {
@@ -1001,10 +1006,9 @@ fn draw_call(
         field("m_nIndexCount")?,
         field("m_nBaseVertex")?,
     );
-    let vertex_count = vertex_sets
+    let vertex_count = *vertex_counts
         .get(vertices)
-        .ok_or_else(|| malformed("draw call", format!("no vertex buffer {vertices}")))?
-        .len();
+        .ok_or_else(|| malformed("draw call", format!("no vertex buffer {vertices}")))?;
     let all = index_lists
         .get(handle("m_indexBuffer"))
         .ok_or_else(|| malformed("draw call", "no index buffer"))?;
