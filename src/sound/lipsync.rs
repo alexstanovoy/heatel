@@ -257,20 +257,35 @@ impl MorphCurves {
     }
 }
 
-/// Source 2's string token of `name`: MurmurHash2 of its lower-cased bytes, seed `0x31415926`.
-pub fn token(name: &str) -> u32 {
+/// Source 2's string token of `name`: MurmurHash2 of its UTF-8 bytes with ASCII letters folded,
+/// seed `0x31415926`. An empty name is the unset token.
+pub const fn token(name: &str) -> u32 {
     const M: u32 = 0x5bd1_e995;
-    let data = name.to_lowercase().into_bytes();
+    let data = name.as_bytes();
+    if data.is_empty() {
+        return 0;
+    }
     let mut h = 0x3141_5926 ^ data.len() as u32;
     let (words, tail) = data.as_chunks::<4>();
-    for word in words {
-        let mut k = u32::from_le_bytes(*word).wrapping_mul(M);
+    let mut index = 0;
+    while index < words.len() {
+        let [a, b, c, d] = words[index];
+        let lower = [
+            a.to_ascii_lowercase(),
+            b.to_ascii_lowercase(),
+            c.to_ascii_lowercase(),
+            d.to_ascii_lowercase(),
+        ];
+        let mut k = u32::from_le_bytes(lower).wrapping_mul(M);
         k ^= k >> 24;
         h = h.wrapping_mul(M) ^ k.wrapping_mul(M);
+        index += 1;
     }
     if !tail.is_empty() {
-        for (i, &b) in tail.iter().enumerate().rev() {
-            h ^= u32::from(b) << (8 * i);
+        let mut index = 0;
+        while index < tail.len() {
+            h ^= (tail[index].to_ascii_lowercase() as u32) << (8 * index);
+            index += 1;
         }
         h = h.wrapping_mul(M);
     }

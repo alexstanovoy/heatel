@@ -116,7 +116,7 @@ pub(super) fn active_entity_lumps_from_world(
                 format!("more than {MAX_ENTITY_LUMPS} entity lumps"),
             ));
         }
-        let lump = EntityLump::from_data(&data)?;
+        let lump = EntityLump::from_data(data, budget)?;
         for child in enabled_child_lumps(&lump)? {
             enqueue_lump(child, &mut visited, &mut queue, budget)?;
         }
@@ -423,9 +423,9 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
             };
             let file = compiled(lump);
             if read.insert(file.clone())
-                && let Some(lump) = self.data(&file)?
+                && let Some(lump) = self.load_data(&file, EntityLump::from_data)?
             {
-                self.entities(&lump)?;
+                self.entities(lump)?;
             }
         }
         Ok((self.scene, self.total_read))
@@ -433,6 +433,14 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
 
     /// The decoded `DATA` of file `path`; `None` when no package has it.
     fn data(&mut self, path: &str) -> Result<Option<Value>> {
+        self.load_data(path, |data, _| Ok(data))
+    }
+
+    fn load_data<T>(
+        &mut self,
+        path: &str,
+        decode: impl FnOnce(Value, &mut Budget) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut file_budget = Budget::with_limit("world", MAX_SCENE_BYTES);
         let bytes = match read_from_in(self.src, self.packages, path, &mut file_budget) {
             Ok(bytes) => bytes,
@@ -553,8 +561,8 @@ impl<'a, S: Source + ?Sized> Builder<'a, S> {
 
     /// The entities' models (the lump's own entities: the world layers it includes are
     /// switched on by the game, and the export left them out).
-    fn entities(&mut self, lump: &Value) -> Result<()> {
-        for values in EntityLump::from_data(lump)?.entities {
+    fn entities(&mut self, lump: EntityLump) -> Result<()> {
+        for values in lump.entities {
             let text = |key| values.get(key).and_then(Value::as_str);
             let Some(model) = text("model").filter(|m| !m.is_empty()) else {
                 continue;

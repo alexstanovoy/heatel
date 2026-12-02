@@ -131,6 +131,16 @@ impl Object {
             .map(|(_, v)| v)
     }
 
+    /// Moves the last matching member out of an owned projection's source object.
+    pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
+        let index = self.members.iter().rposition(|(name, _)| name == key)?;
+        Some(self.members.remove(index).1)
+    }
+
+    pub(crate) fn reserve_exact(&mut self, additional: usize) {
+        self.members.reserve_exact(additional);
+    }
+
     /// The members in file order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &Value)> {
         self.members.iter().map(|(k, v)| (k.as_str(), v))
@@ -361,6 +371,13 @@ impl Value {
         }
     }
 
+    pub(crate) fn into_array(self) -> Option<Vec<Value>> {
+        match self.into_unflagged() {
+            Value::Array(items) | Value::TypedArray { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
     /// The object, if it is one.
     pub fn as_object(&self) -> Option<&Object> {
         match self.unflagged() {
@@ -369,6 +386,16 @@ impl Value {
         }
     }
 
+    pub(crate) fn as_object_mut(&mut self) -> Option<&mut Object> {
+        let mut value = self;
+        while let Self::Flagged(flagged) = value {
+            value = &mut flagged.value;
+        }
+        match value {
+            Self::Object(object) => Some(object),
+            _ => None,
+        }
+    }
 }
 
 impl From<bool> for Value {
