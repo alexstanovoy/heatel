@@ -42,14 +42,16 @@ pub(super) fn validate_adpcm(
     header: &[u8],
     rate: u32,
     channels: u16,
-    size: usize,
+    data: &[u8],
     frames: u64,
 ) -> Result<()> {
     let mut c = Cursor::new(header, "VSND ADPCM");
     if c.u16()? != 2 || !(1..=2).contains(&channels) || c.u16()? != channels || c.u32()? != rate {
         return Err(malformed("vsnd", "ADPCM format, channels or rate"));
     }
-    c.u32()?; // Average bytes per second.
+    if c.u32()? == 0 {
+        return Err(malformed("vsnd", "zero ADPCM average byte rate"));
+    }
     let block = usize::from(c.u16()?);
     let bits = c.u16()?;
     let extra = usize::from(c.u16()?);
@@ -58,8 +60,23 @@ pub(super) fn validate_adpcm(
     }
     let per_block = usize::from(c.u16()?);
     let coefficients = usize::from(c.u16()?);
-    if !(1..=256).contains(&coefficients) || c.remaining() != coefficients * 4 {
+    // The first seven signed 8.8 predictor pairs are prescribed by MS-ADPCM.
+    const PRESETS: [[i16; 2]; 7] = [
+        [256, 0],
+        [512, -256],
+        [0, 0],
+        [192, 64],
+        [240, 0],
+        [460, -208],
+        [392, -232],
+    ];
+    if !(PRESETS.len()..=256).contains(&coefficients) || c.remaining() != coefficients * 4 {
         return Err(malformed("vsnd", "ADPCM coefficient table"));
+    }
+    for pair in PRESETS {
+        if [c.u16()? as i16, c.u16()? as i16] != pair {
+            return Err(malformed("vsnd", "invalid ADPCM predictor presets"));
+        }
     }
     let channels = usize::from(channels);
     let block_samples = |length: usize| {
@@ -73,6 +90,7 @@ pub(super) fn validate_adpcm(
             "ADPCM block alignment or samples per block",
         ));
     }
+    let size = data.len();
     let tail = size % block;
     let tail_frames = if tail == 0 {
         0
@@ -81,6 +99,17 @@ pub(super) fn validate_adpcm(
     };
     if frames > (size / block) as u64 * per_block as u64 + tail_frames as u64 {
         return Err(malformed("vsnd", "ADPCM sample count exceeds audio"));
+    }
+    // The full-block and tail checks above guarantee a header for every channel.
+    if data.chunks(block).any(|chunk| {
+        chunk[..channels]
+            .iter()
+            .any(|&p| usize::from(p) >= coefficients)
+    }) {
+        return Err(malformed(
+            "vsnd",
+            "ADPCM predictor outside coefficient table",
+        ));
     }
     Ok(())
 }
@@ -144,26 +173,28 @@ mod tests {
 
     #[test]
     fn adpcm_validates_block_sizes_and_coefficients_before_wav_export() {
-        // Mono block with one predictor coefficient pair, two initial samples and two nibbles.
+        // Mono block with the seven standard coefficient pairs and four sample frames.
         let mut header = vec![2, 0, 1, 0];
         header.extend_from_slice(&8000u32.to_le_bytes());
         header.extend_from_slice(&16000u32.to_le_bytes());
         header.extend(
-            [8u16, 4, 8, 4, 1, 256, 0]
-                .into_iter()
-                .flat_map(u16::to_le_bytes),
+            [
+                8i16, 4, 32, 4, 7, 256, 0, 512, -256, 0, 0, 192, 64, 240, 0, 460, -208, 392, -232,
+            ]
+            .into_iter()
+            .flat_map(i16::to_le_bytes),
         );
-        validate_adpcm(&header, 8000, 1, 8, 4).unwrap();
+        validate_adpcm(&header, 8000, 1, &[0; 8], 4).unwrap();
         let wave = write(&header, &[0; 8], Some(4), 8000, None);
         assert!(wave.windows(12).any(|s| s == b"fact\x04\0\0\0\x04\0\0\0"));
         for end in 0..header.len() {
-            assert!(validate_adpcm(&header[..end], 8000, 1, 8, 4).is_err());
+            assert!(validate_adpcm(&header[..end], 8000, 1, &[0; 8], 4).is_err());
         }
-        assert!(validate_adpcm(&header, 8000, 1, 6, 4).is_err());
-        assert!(validate_adpcm(&header, 8000, 1, 8, 5).is_err());
-        assert!(validate_adpcm(&header, 8000, 2, 8, 4).is_err());
+        assert!(validate_adpcm(&header, 8000, 1, &[0; 6], 4).is_err());
+        assert!(validate_adpcm(&header, 8000, 1, &[0; 8], 5).is_err());
+        assert!(validate_adpcm(&header, 8000, 2, &[0; 8], 4).is_err());
         header[20] = 0;
-        assert!(validate_adpcm(&header, 8000, 1, 8, 4).is_err());
+        assert!(validate_adpcm(&header, 8000, 1, &[0; 8], 4).is_err());
         assert!(charge(header.len(), usize::MAX, true, None, &mut Budget::default()).is_err());
     }
 }

@@ -102,8 +102,8 @@ impl<'a> Sound<'a> {
                 (info.rate, info.channels)
             }
             Codec::Adpcm(header) => {
-                wav::validate_adpcm(header, info.rate, info.channels, data.len(), info.samples)?;
                 wav::charge(header.len(), data.len(), true, info.loop_start, budget)?;
+                wav::validate_adpcm(header, info.rate, info.channels, data, info.samples)?;
                 (info.rate, info.channels)
             }
             Codec::Mp3 => mp3::first_frame(data)?,
@@ -410,6 +410,76 @@ mod tests {
         );
         data.extend_from_slice(ctrl.as_bytes());
         data
+    }
+
+    #[test]
+    fn audit_adpcm_checks_preset_table_predictors_and_average_rate() {
+        let coefficients = [
+            (256i16, 0i16),
+            (512, -256),
+            (0, 0),
+            (192, 64),
+            (240, 0),
+            (460, -208),
+            (392, -232),
+        ];
+        let make = |pairs: &[(i16, i16)], predictor: u8, average: u32| {
+            let mut fmt = vec![2, 0, 1, 0];
+            fmt.extend(8000u32.to_le_bytes());
+            fmt.extend(average.to_le_bytes());
+            let n = pairs.len() as u16;
+            fmt.extend(
+                [8u16, 4, 4 + 4 * n, 4, n]
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes),
+            );
+            for &(a, b) in pairs {
+                fmt.extend(a.to_le_bytes());
+                fmt.extend(b.to_le_bytes());
+            }
+            let mut data = [
+                8000 | 3 << 16 | 1 << 24,
+                u32::MAX,
+                7,
+                0,
+                0,
+                28,
+                fmt.len() as u32,
+                16,
+                0,
+                0,
+                0,
+                u32::MAX,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+            data.extend(fmt);
+            let mut file = ((28 + data.len()) as u32).to_le_bytes().to_vec();
+            file.extend([12, 0, 4, 0]);
+            file.extend([8u32, 1].into_iter().flat_map(u32::to_le_bytes));
+            file.extend(b"DATA");
+            file.extend(
+                [8, data.len() as u32]
+                    .into_iter()
+                    .flat_map(u32::to_le_bytes),
+            );
+            file.extend(data);
+            file.extend([0, 16, 0, 0, 0, 0, 0, 0, predictor, 16, 0, 0, 0, 0, 0, 0]);
+            file
+        };
+        let accepts = |pairs: &[(i16, i16)], index, avg| {
+            Sound::parse(&make(pairs, index, avg), &mut Budget::default()).is_ok()
+        };
+        assert!(accepts(&coefficients, 6, 16000));
+        let mut extended = coefficients.to_vec();
+        extended.push((128, 128));
+        assert!(accepts(&extended, 7, 16000));
+        assert!(!accepts(&coefficients, 7, 16000));
+        assert!(!accepts(&coefficients[..6], 0, 16000));
+        extended.swap(0, 1);
+        assert!(!accepts(&extended, 0, 16000));
+        assert!(!accepts(&coefficients, 0, 0));
     }
 
     #[test]
