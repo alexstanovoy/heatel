@@ -84,16 +84,73 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn whitespace(&mut self) {
-        self.rest = self.rest.trim_start_matches([' ', '\t', '\r', '\n']);
+        self.rest = self.rest.trim_start_matches(xml_space);
+    }
+
+    fn quoted(&mut self) -> Result<&'a str> {
+        let quote = if self.eat("\"") {
+            "\""
+        } else {
+            self.require("'")?;
+            "'"
+        };
+        self.until(quote)
+    }
+
+    fn declaration_value(&mut self, name: &str) -> Result<&'a str> {
+        self.require(name)?;
+        self.whitespace();
+        self.require("=")?;
+        self.whitespace();
+        self.quoted()
+    }
+
+    fn declaration(&mut self) -> Result<()> {
+        if !self
+            .rest
+            .strip_prefix("<?xml")
+            .is_some_and(|tail| tail.starts_with(xml_space))
+        {
+            return Ok(());
+        }
+        self.require("<?xml")?;
+        self.whitespace();
+        if self.declaration_value("version")? != "1.0" {
+            return Err(malformed("vxml", "unsupported XML version"));
+        }
+        for field in ["encoding", "standalone"] {
+            if self.rest.trim_start_matches(xml_space).starts_with(field) {
+                if !self.rest.starts_with(xml_space) {
+                    return Err(malformed("vxml", "missing XML declaration whitespace"));
+                }
+                self.whitespace();
+                let value = self.declaration_value(field)?;
+                let ok = match field {
+                    "encoding" => value.eq_ignore_ascii_case("utf-8"),
+                    _ => matches!(value, "yes" | "no"),
+                };
+                if !ok {
+                    return Err(malformed("vxml", "invalid XML declaration value"));
+                }
+            }
+        }
+        self.whitespace();
+        self.require("?>")
     }
 
     fn misc(&mut self) -> Result<bool> {
         if self.eat("<!--") {
             let comment = self.until("-->")?;
-            if comment.contains("--") {
+            if comment.ends_with('-') || comment.contains("--") {
                 return Err(malformed("vxml", "invalid XML comment"));
             }
         } else if self.eat("<?") {
+            let target = self.name()?;
+            if target.eq_ignore_ascii_case("xml")
+                || !(self.rest.starts_with(xml_space) || self.rest.starts_with("?>"))
+            {
+                return Err(malformed("vxml", "invalid processing instruction"));
+            }
             self.until("?>")?;
         } else {
             return Ok(false);
@@ -104,10 +161,10 @@ impl<'a> Parser<'a, '_> {
     fn name(&mut self) -> Result<&'a str> {
         let len = self
             .rest
-            .find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.')))
+            .find(|ch: char| !xml_name_char(ch))
             .unwrap_or(self.rest.len());
         let (name, rest) = self.rest.split_at(len);
-        if !name.starts_with(|ch: char| ch.is_alphabetic() || matches!(ch, '_' | ':')) {
+        if !name.starts_with(xml_name_start) {
             return Err(malformed("vxml", "invalid XML name"));
         }
         self.rest = rest;
@@ -132,13 +189,7 @@ impl<'a> Parser<'a, '_> {
             self.whitespace();
             self.require("=")?;
             self.whitespace();
-            let quote = if self.eat("\"") {
-                "\""
-            } else {
-                self.require("'")?;
-                "'"
-            };
-            let raw = self.until(quote)?;
+            let raw = self.quoted()?;
             if raw.contains('<') {
                 return Err(malformed("vxml", "unescaped < in attribute"));
             }
@@ -198,11 +249,14 @@ impl<'a> Parser<'a, '_> {
                     .ok_or_else(|| malformed("vxml", "missing XML close tag"))?;
                 let (part, rest) = self.rest.split_at(end);
                 self.rest = rest;
+                if part.contains("]]>") {
+                    return Err(malformed("vxml", "CDATA terminator in character data"));
+                }
                 if name == "script" {
                     let text = unescape(part, self.budget)?;
                     self.budget.bytes(text.len())?;
                     element.body.push_str(&text);
-                } else if !part.trim().is_empty() {
+                } else if !part.chars().all(xml_space) {
                     return Err(malformed("vxml", "unexpected text in a layout element"));
                 }
             }
@@ -216,6 +270,28 @@ impl<'a> Parser<'a, '_> {
         }
         Ok(())
     }
+}
+
+fn xml_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r')
+}
+
+fn xml_char(ch: char) -> bool {
+    xml_space(ch) || ch >= ' ' && !matches!(ch, '\u{fffe}' | '\u{ffff}')
+}
+
+// XML 1.0 (fifth edition), NameStartChar and NameChar.
+fn xml_name_start(ch: char) -> bool {
+    matches!(ch, ':' | 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}'
+        | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}'
+        | '\u{37f}'..='\u{1fff}' | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}'
+        | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}'
+        | '\u{fdf0}'..='\u{fffd}' | '\u{10000}'..='\u{effff}')
+}
+
+fn xml_name_char(ch: char) -> bool {
+    xml_name_start(ch)
+        || matches!(ch, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
 }
 
 fn unescape(raw: &str, budget: &mut Budget) -> Result<String> {
@@ -238,15 +314,17 @@ fn unescape(raw: &str, budget: &mut Budget) -> Result<String> {
             "apos" => '\'',
             _ => {
                 let n = if let Some(hex) = name.strip_prefix("#x") {
-                    u32::from_str_radix(hex, 16).ok()
+                    hex.bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                        .then(|| u32::from_str_radix(hex, 16).ok())
+                        .flatten()
                 } else {
-                    name.strip_prefix('#').and_then(|v| v.parse::<u32>().ok())
+                    name.strip_prefix('#')
+                        .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|v| v.parse::<u32>().ok())
                 };
                 n.and_then(char::from_u32)
-                    .filter(|ch| {
-                        matches!(*ch, '\t' | '\r' | '\n')
-                            || *ch >= ' ' && !matches!(*ch, '\u{fffe}' | '\u{ffff}')
-                    })
+                    .filter(|&ch| xml_char(ch))
                     .ok_or_else(|| malformed("vxml", "invalid XML character reference"))?
             }
         };
@@ -267,11 +345,15 @@ fn push<T>(out: &mut Vec<T>, value: T, max: usize, budget: &mut Budget) -> Resul
 }
 
 pub(super) fn layout(text: &str, budget: &mut Budget) -> Result<Layout> {
+    if !text.chars().all(xml_char) {
+        return Err(malformed("vxml", "invalid XML character"));
+    }
     let mut parser = Parser {
-        rest: text.trim_start_matches('\u{feff}'),
+        rest: text.strip_prefix('\u{feff}').unwrap_or(text),
         budget,
         nodes: 0,
     };
+    parser.declaration()?;
     parser.skip_prolog()?;
     let root = parser.element(0)?;
     parser.skip_prolog()?;
@@ -358,6 +440,38 @@ mod tests {
         assert_eq!(panel.classes, ["a", "b"]);
         assert_eq!(panel.children[0].attr("text"), Some("λ & A"));
         assert!(layout(text, &mut Budget::new(10)).is_err());
+    }
+
+    #[test]
+    fn audit_xml_rejects_malformed_markup_and_preserves_valid_unicode_names() {
+        let malformed = [
+            "<root><Panel id='&#++65;'/></root>",
+            "<root><Panel id='&#+65;'/></root>",
+            "<root><Panel id='&#x+41;'/></root>",
+            "<root><Panel id='\0'/></root>",
+            "<root><!-- ending hyphen ---></root>",
+            "<root><??></root>",
+            "<root><?7x info?></root>",
+            "<root><?XML info?></root>",
+            "<root><?xml version='1.0'?></root>",
+            "<root><script>a]]>b</script></root>",
+            "<?xml?><root/>",
+            "<root>\u{a0}</root>",
+        ];
+        let accepted: Vec<_> = malformed
+            .into_iter()
+            .filter(|text| layout(text, &mut Budget::default()).is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
+        let legal = "<?xml version='1.0' encoding='UTF-8' standalone='yes'?><?ui foo?><root><A\u{301} text='&#x3BB;'/></root>";
+        assert_eq!(
+            layout(legal, &mut Budget::default())
+                .unwrap()
+                .root
+                .unwrap()
+                .kind,
+            "A\u{301}"
+        );
     }
 
     #[test]
