@@ -331,7 +331,11 @@ fn range(text: &str) -> Option<(f64, f64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((first.min(second), first.max(second)))
+    Some(if first.total_cmp(&second).is_le() {
+        (first, second)
+    } else {
+        (second, first)
+    })
 }
 
 fn parse_three<'a>(mut parts: impl Iterator<Item = &'a str>) -> Option<[f64; 3]> {
@@ -598,6 +602,14 @@ impl Flatten<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soundscape_ranges_order_signed_zero_endpoints() {
+        for text in ["0, -0", "-0, 0"] {
+            let (min, max) = range(text).unwrap();
+            assert_eq!([min.to_bits(), max.to_bits()], [(-0.0f64).to_bits(), 0]);
+        }
+    }
 
     #[test]
     fn soundscape_debug_lists_definitions_in_source_order() {

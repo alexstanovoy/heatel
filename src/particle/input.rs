@@ -689,7 +689,11 @@ impl Mapping {
                     input.float("m_flNotchedRangeMax", 1.0)?,
                 );
                 Self::Notched {
-                    range: [a.min(b), a.max(b)],
+                    range: if a.total_cmp(&b).is_le() {
+                        [a, b]
+                    } else {
+                        [b, a]
+                    },
                     inside: input.float("m_flNotchedOutputInside", 1.0)?,
                     outside: input.float("m_flNotchedOutputOutside", 0.0)?,
                 }
@@ -1016,4 +1020,26 @@ fn gradient(input: &Obj<'_>) -> Result<Vec<[f32; 4]>> {
     }
     stops.sort_by(|a, b| a[0].total_cmp(&b[0]));
     Ok(stops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv3::Value;
+
+    #[test]
+    fn notched_particle_ranges_order_signed_zero_endpoints() {
+        for (min, max) in [(0.0f32, -0.0f32), (-0.0, 0.0)] {
+            let input = Value::object([
+                ("m_nMapType", Value::from(5)),
+                ("m_flNotchedRangeMin", Value::from(min)),
+                ("m_flNotchedRangeMax", Value::from(max)),
+            ]);
+            let mapping = Mapping::read(&Obj::new(&input).unwrap()).unwrap();
+            let Mapping::Notched { range, .. } = mapping else {
+                panic!("expected notched range");
+            };
+            assert_eq!(range.map(f32::to_bits), [(-0.0f32).to_bits(), 0]);
+        }
+    }
 }
