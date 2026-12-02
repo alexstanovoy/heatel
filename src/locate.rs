@@ -596,11 +596,11 @@ mod tests {
     fn a_registered_steam_folder_that_is_not_utf8_is_judged_by_its_lossy_text() {
         use std::os::unix::ffi::OsStrExt;
         let named = |bytes: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
-        let ordinary = named(b"/home/\xff/Steam");
+        let ordinary = named(b"/library/\xff/Steam");
         let roots = [
             ordinary.clone(),
-            named(b"/home/\xff/../Steam"),
-            named(b"/home/\xff/.. /Steam"),
+            named(b"/library/\xff/../Steam"),
+            named(b"/library/\xff/.. /Steam"),
             named(b"/\\\xff\\share"),
         ];
         assert_eq!(steam_roots(Os::Linux, None, &roots), vec![ordinary]);
