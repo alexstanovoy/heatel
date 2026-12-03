@@ -96,18 +96,28 @@ const MD5_CONSTANTS: [u32; 64] = [
 ];
 
 fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
+    let words = std::array::from_fn(|i| u32::from_le_bytes(block.as_chunks::<4>().0[i]));
+    let mut working = *state;
+    md5_round::<0>(&mut working, &words);
+    md5_round::<1>(&mut working, &words);
+    md5_round::<2>(&mut working, &words);
+    md5_round::<3>(&mut working, &words);
+    for (state, word) in state.iter_mut().zip(working) {
+        *state = state.wrapping_add(word);
+    }
+}
+
+fn md5_round<const ROUND: usize>(state: &mut [u32; 4], words: &[u32; 16]) {
     const ROTATE: [[u32; 4]; 4] = [
         [7, 12, 17, 22],
         [5, 9, 14, 20],
         [4, 11, 16, 23],
         [6, 10, 15, 21],
     ];
-    let (words, _) = block.as_chunks::<4>();
-    let words: [u32; 16] = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
     let [mut a, mut b, mut c, mut d] = *state;
-    for (i, constant) in MD5_CONSTANTS.into_iter().enumerate() {
-        let round = i / 16;
-        let (function, word) = match round {
+    let constants = &MD5_CONSTANTS.as_chunks::<16>().0[ROUND];
+    for (i, &constant) in constants.iter().enumerate() {
+        let (function, word) = match ROUND {
             0 => ((b & c) | (!b & d), i),
             1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
             2 => (b ^ c ^ d, (3 * i + 5) % 16),
@@ -119,14 +129,12 @@ fn md5_block(state: &mut [u32; 4], block: &[u8; 64]) {
             .wrapping_add(words[word]);
         (a, b, c, d) = (
             d,
-            b.wrapping_add(sum.rotate_left(ROTATE[round][i % 4])),
+            b.wrapping_add(sum.rotate_left(ROTATE[ROUND][i % 4])),
             b,
             c,
         );
     }
-    for (state, word) in state.iter_mut().zip([a, b, c, d]) {
-        *state = state.wrapping_add(word);
-    }
+    *state = [a, b, c, d];
 }
 
 pub(super) struct Sha256 {
