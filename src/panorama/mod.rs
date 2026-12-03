@@ -14,23 +14,22 @@ mod source;
 mod style;
 mod xml;
 
+use std::fmt;
+
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
 
-pub(super) fn push_bounded<T>(
-    out: &mut Vec<T>,
-    value: T,
+pub(super) fn charge_entry<T>(
+    entries: &[T],
     max: usize,
     what: &'static str,
-    reason: &str,
+    reason: fmt::Arguments<'_>,
     budget: &mut Budget,
 ) -> Result<()> {
-    if out.len() >= max {
-        return Err(malformed(what, reason));
+    if entries.len() >= max {
+        return Err(malformed(what, reason.to_string()));
     }
-    budget.slots::<T>(1)?;
-    out.push(value);
-    Ok(())
+    budget.slots::<T>(1)
 }
 
 pub use source::{PanoramaSource, SourceKind, source_from_resource};

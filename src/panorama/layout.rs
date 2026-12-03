@@ -1,4 +1,4 @@
-use super::{SourceKind, push_bounded, source_from_resource};
+use super::{SourceKind, charge_entry, source_from_resource};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
@@ -189,16 +189,6 @@ fn read_include_path(node: &Value, budget: &mut Budget) -> Result<Option<String>
         .transpose()
 }
 
-fn push<T>(
-    out: &mut Vec<T>,
-    value: T,
-    max: usize,
-    reason: &str,
-    budget: &mut Budget,
-) -> Result<()> {
-    push_bounded(out, value, max, "vxml", reason, budget)
-}
-
 fn read_style_includes(
     styles_node: &Value,
     out: &mut Vec<StyleInclude>,
@@ -209,13 +199,14 @@ fn read_style_includes(
             continue;
         }
         if let Some(path) = read_include_path(child, budget)? {
-            push(
+            charge_entry(
                 out,
-                StyleInclude { path },
                 MAX_INCLUDES,
-                "too many style includes",
+                "vxml",
+                format_args!("more than {MAX_INCLUDES} style includes"),
                 budget,
             )?;
+            out.push(StyleInclude { path });
         }
     }
     Ok(())
@@ -234,7 +225,15 @@ fn read_script(node: &Value, out: &mut Vec<Script>, budget: &mut Budget) -> Resu
         },
         _ => return Ok(()),
     };
-    push(out, script, MAX_INCLUDES, "too many layout scripts", budget)
+    charge_entry(
+        out,
+        MAX_INCLUDES,
+        "vxml",
+        format_args!("too many layout scripts"),
+        budget,
+    )?;
+    out.push(script);
+    Ok(())
 }
 
 fn read_snippets(
@@ -248,7 +247,10 @@ fn read_snippets(
             continue;
         }
         if out.len() >= MAX_SNIPPETS {
-            return Err(malformed("vxml", "too many snippets"));
+            return Err(malformed(
+                "vxml",
+                format!("more than {MAX_SNIPPETS} snippets"),
+            ));
         }
         let name = child.str_field("name").unwrap_or_default();
         let Some(panel_node) =
@@ -257,11 +259,11 @@ fn read_snippets(
             continue;
         };
         let panel = read_panel(panel_node, 0, panel_count, budget)?;
-        let snippet = Snippet {
+        budget.slots::<Snippet>(1)?;
+        out.push(Snippet {
             name: budget.copy(name)?,
             panel,
-        };
-        push(out, snippet, MAX_SNIPPETS, "too many snippets", budget)?;
+        });
     }
     Ok(())
 }
@@ -273,10 +275,13 @@ fn read_panel(
     budget: &mut Budget,
 ) -> Result<Panel> {
     if depth > MAX_LAYOUT_DEPTH {
-        return Err(malformed("vxml", "panel nesting exceeds limit"));
+        return Err(malformed(
+            "vxml",
+            format!("panel nesting exceeds {MAX_LAYOUT_DEPTH}"),
+        ));
     }
     if *panel_count >= MAX_PANELS {
-        return Err(malformed("vxml", "too many panels"));
+        return Err(malformed("vxml", format!("more than {MAX_PANELS} panels")));
     }
     *panel_count += 1;
     budget.slots::<Panel>(1)?;
@@ -328,29 +333,45 @@ pub(super) fn set_attribute(
         }
         "class" => {
             for class in value.split_ascii_whitespace() {
-                let class = budget.copy(class)?;
-                push(
-                    &mut panel.classes,
-                    class,
+                charge_entry(
+                    &panel.classes,
                     MAX_ATTRIBUTES_PER_PANEL,
-                    "too many panel classes",
+                    "vxml",
+                    format_args!("too many panel classes"),
                     budget,
                 )?;
+                panel.classes.push(budget.copy(class)?);
             }
         }
         _ => {
-            let attr = Attribute {
-                name: budget.copy(name)?,
-                value,
-            };
-            push(
-                &mut panel.attributes,
-                attr,
+            charge_entry(
+                &panel.attributes,
                 MAX_ATTRIBUTES_PER_PANEL,
-                "too many panel attributes",
+                "vxml",
+                format_args!("too many panel attributes"),
                 budget,
             )?;
+            panel.attributes.push(Attribute {
+                name: budget.copy(name)?,
+                value,
+            });
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_class_limit_precedes_copying_an_extra_class() {
+        let mut panel = Panel {
+            classes: vec![String::new(); MAX_ATTRIBUTES_PER_PANEL],
+            ..Panel::default()
+        };
+        let error = set_attribute(&mut panel, "class", "extra".to_owned(), &mut Budget::new(0))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "vxml: too many panel classes");
+    }
 }

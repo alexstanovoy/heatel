@@ -1,4 +1,6 @@
-use super::push_bounded;
+use std::fmt;
+
+use super::charge_entry;
 use super::source::{MAX_SOURCE_BYTES, SourceKind, source_from_resource};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
@@ -308,7 +310,10 @@ fn source_locations(
     text_len: usize,
     budget: &mut Budget,
 ) -> Result<Vec<SourceLocation>> {
-    if let Some(table) = non_null(root, "DBITSLC") {
+    if let Some(table) = root.get("DBITSLC") {
+        if matches!(table.unflagged(), Value::Null) {
+            return Ok(Vec::new());
+        }
         return dbitslc_locations(table, text_len, budget);
     }
     if let Some(ranges) = non_null(root, "SourceByteRangeToDestByteRange") {
@@ -512,8 +517,13 @@ impl<'a> CssParser<'a> {
         Ok(())
     }
 
-    fn push<T>(&mut self, out: &mut Vec<T>, value: T, max: usize, reason: &str) -> Result<()> {
-        push_bounded(out, value, max, "vcss", reason, self.budget)
+    fn charge_entry<T>(
+        &mut self,
+        entries: &[T],
+        max: usize,
+        reason: fmt::Arguments<'_>,
+    ) -> Result<()> {
+        charge_entry(entries, max, "vcss", reason, self.budget)
     }
 
     fn parse_at_rule(&mut self, sheet: &mut Stylesheet) -> Result<()> {
@@ -526,16 +536,15 @@ impl<'a> CssParser<'a> {
             if let Some((name, value)) = line.split_once(':') {
                 let (name, value) = (name.trim(), value.trim());
                 if !name.is_empty() {
-                    let define = Define {
+                    self.charge_entry(
+                        &sheet.defines,
+                        MAX_DEFINES,
+                        format_args!("more than {MAX_DEFINES} @define entries"),
+                    )?;
+                    sheet.defines.push(Define {
                         name: self.budget.copy(name)?,
                         value: self.budget.copy(value)?,
-                    };
-                    self.push(
-                        &mut sheet.defines,
-                        define,
-                        MAX_DEFINES,
-                        "too many @define entries",
-                    )?;
+                    });
                 }
             }
         } else if keyword.eq_ignore_ascii_case("import") {
@@ -543,13 +552,12 @@ impl<'a> CssParser<'a> {
             self.eat(b';');
             let target = unwrap_import_target(line.trim());
             if !target.is_empty() {
-                let path = self.budget.copy(target)?;
-                self.push(
-                    &mut sheet.imports,
-                    path,
+                self.charge_entry(
+                    &sheet.imports,
                     MAX_IMPORTS,
-                    "too many @import directives",
+                    format_args!("more than {MAX_IMPORTS} @import directives"),
                 )?;
+                sheet.imports.push(self.budget.copy(target)?);
             }
         } else if keyword.eq_ignore_ascii_case("keyframes") {
             self.parse_keyframes(sheet)?;
@@ -596,16 +604,15 @@ impl<'a> CssParser<'a> {
             }
         }
         if !name_str.is_empty() {
-            let kf = Keyframes {
+            self.charge_entry(
+                &sheet.keyframes,
+                MAX_KEYFRAMES,
+                format_args!("more than {MAX_KEYFRAMES} @keyframes blocks"),
+            )?;
+            sheet.keyframes.push(Keyframes {
                 name: self.budget.copy(name_str)?,
                 stops,
-            };
-            self.push(
-                &mut sheet.keyframes,
-                kf,
-                MAX_KEYFRAMES,
-                "too many @keyframes blocks",
-            )?;
+            });
         }
         Ok(())
     }
@@ -619,11 +626,15 @@ impl<'a> CssParser<'a> {
         let declarations = self.parse_declarations()?;
         let selectors = parse_selector_list(header.trim(), self.budget)?;
         if !selectors.is_empty() {
-            let rule = Rule {
+            self.charge_entry(
+                &sheet.rules,
+                MAX_RULES,
+                format_args!("more than {MAX_RULES} style rules"),
+            )?;
+            sheet.rules.push(Rule {
                 selectors,
                 declarations,
-            };
-            self.push(&mut sheet.rules, rule, MAX_RULES, "too many style rules")?;
+            });
         }
         Ok(())
     }
@@ -649,17 +660,18 @@ impl<'a> CssParser<'a> {
                         let val = strip_inline_comments(val.trim());
                         let val = val.trim();
                         if !prop.is_empty() && !val.is_empty() {
+                            self.charge_entry(
+                                &out,
+                                MAX_DECLARATIONS_PER_RULE,
+                                format_args!(
+                                    "more than {MAX_DECLARATIONS_PER_RULE} declarations in a rule"
+                                ),
+                            )?;
                             self.budget.string_of(prop.len())?;
-                            let decl = Declaration {
+                            out.push(Declaration {
                                 property: prop.to_ascii_lowercase(),
                                 value: self.budget.copy(val)?,
-                            };
-                            self.push(
-                                &mut out,
-                                decl,
-                                MAX_DECLARATIONS_PER_RULE,
-                                "too many declarations in a rule",
-                            )?;
+                            });
                         }
                     }
                 }
@@ -779,14 +791,14 @@ fn parse_selector_list(input: &str, budget: &mut Budget) -> Result<Vec<Selector>
     let mut selectors = Vec::new();
     let mut push = |part: &str| -> Result<()> {
         if let Some(sel) = parse_selector(part.trim(), budget)? {
-            push_bounded(
-                &mut selectors,
-                sel,
+            charge_entry(
+                &selectors,
                 MAX_SELECTORS_PER_RULE,
                 "vcss",
-                "too many selectors in a rule",
+                format_args!("more than {MAX_SELECTORS_PER_RULE} selectors in a rule"),
                 budget,
             )?;
+            selectors.push(sel);
         }
         Ok(())
     };
@@ -850,17 +862,17 @@ fn parse_selector(input: &str, budget: &mut Budget) -> Result<Option<Selector>> 
         let combinator =
             (!segments.is_empty()).then(|| pending_combinator.unwrap_or(Combinator::Descendant));
         pending_combinator = None;
-        push_bounded(
-            &mut segments,
-            SelectorSegment {
-                combinator,
-                compound,
-            },
+        charge_entry(
+            &segments,
             MAX_SEGMENTS_PER_SELECTOR,
             "vcss",
-            "selector exceeds segment limit",
+            format_args!("selector exceeds {MAX_SEGMENTS_PER_SELECTOR} segments"),
             budget,
         )?;
+        segments.push(SelectorSegment {
+            combinator,
+            compound,
+        });
     }
 
     Ok((!segments.is_empty()).then_some(Selector { segments }))
@@ -1040,8 +1052,15 @@ mod source_map_tests {
     }
 
     #[test]
-    fn null_dbitslc_source_map_yields_empty_locations() {
-        let root = Value::object([("DBITSLC", Value::Null)]);
+    fn null_dbitslc_source_map_takes_precedence_over_legacy_ranges() {
+        let range = Value::from_array([0, 8]);
+        let root = Value::object([
+            ("DBITSLC", Value::Null),
+            (
+                "SourceByteRangeToDestByteRange",
+                Value::from_array([Value::from_array([range.clone(), range])]),
+            ),
+        ]);
         let mapped = source_locations(&root, 16, &mut Budget::default()).unwrap();
         assert!(mapped.is_empty());
     }
@@ -1076,5 +1095,23 @@ mod source_map_tests {
         );
         assert!(source_locations(&root, 10, &mut Budget::default()).is_err());
         assert!(source_locations(&root, 20, &mut Budget::new(2)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::*;
+
+    #[test]
+    fn import_limit_accepts_the_last_slot_and_precedes_copying_an_extra_path() {
+        let css = "@import 'a';".repeat(MAX_IMPORTS);
+        let mut budget = Budget::default();
+        let sheet = parse_css_in(&css, &mut budget).unwrap();
+        assert_eq!(sheet.imports.len(), MAX_IMPORTS);
+        let overflow = parse_css_in(&(css + "@import 'b';"), &mut Budget::new(budget.spent()));
+        assert_eq!(
+            overflow.unwrap_err().to_string(),
+            format!("vcss: more than {MAX_IMPORTS} @import directives")
+        );
     }
 }

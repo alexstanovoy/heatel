@@ -7,9 +7,8 @@ use crate::{
 
 use super::{
     Layout, MAX_ATTRIBUTES_PER_PANEL, MAX_LAYOUT_DEPTH, MAX_PANELS, Panel, Script, Snippet,
-    StyleInclude,
+    StyleInclude, charge_entry,
     layout::{MAX_INCLUDES, MAX_SNIPPETS, set_attribute},
-    push_bounded,
 };
 
 struct Element<'a> {
@@ -367,7 +366,15 @@ fn entity_character(name: &str) -> Option<char> {
 }
 
 fn push<T>(out: &mut Vec<T>, value: T, max: usize, budget: &mut Budget) -> Result<()> {
-    push_bounded(out, value, max, "vxml", "too many layout entries", budget)
+    charge_entry(
+        out,
+        max,
+        "vxml",
+        format_args!("too many layout entries"),
+        budget,
+    )?;
+    out.push(value);
+    Ok(())
 }
 
 pub(super) fn layout(text: &str, budget: &mut Budget) -> Result<Layout> {
