@@ -304,7 +304,7 @@ impl ScalarExpression {
     fn read(obj: &Obj<'_>) -> Result<Self> {
         // The numeric form counts from -1 (uninitialized).
         match obj.get("m_nExpression").and_then(|v| v.as_i64()) {
-            Some(n) => Ok(Self::TABLE[(n + 1).clamp(0, 11) as usize].1),
+            Some(n) => Ok(Self::TABLE[(n.clamp(-1, 10) + 1) as usize].1),
             None => obj.choice_of("m_nExpression", &Self::TABLE, 1),
         }
     }
@@ -538,6 +538,8 @@ impl PreEmission {
 #[cfg(test)]
 mod tests {
     use super::ScalarExpression;
+    use crate::kv3::{Object, Value};
+    use crate::particle::read::Obj;
 
     #[test]
     fn scalar_extrema_order_signed_zeros_and_ignore_a_single_nan() {
@@ -551,6 +553,23 @@ mod tests {
             }
             assert_eq!(expression.evaluate(f32::NAN, 1.0), 1.0);
             assert_eq!(expression.evaluate(1.0, f32::NAN), 1.0);
+        }
+    }
+
+    #[test]
+    fn scalar_expression_clamps_extreme_i64_values_without_overflow() {
+        for (raw, expected) in [
+            (i64::MIN, ScalarExpression::Uninitialized),
+            (-1, ScalarExpression::Uninitialized),
+            (0, ScalarExpression::Add),
+            (10, ScalarExpression::Less),
+            (i64::MAX, ScalarExpression::Less),
+        ] {
+            let mut map = Object::new();
+            map.insert("m_nExpression".to_owned(), Value::Int(raw));
+            let value = Value::Object(map);
+            let obj = Obj::new(&value).unwrap();
+            assert_eq!(ScalarExpression::read(&obj).unwrap(), expected);
         }
     }
 }
