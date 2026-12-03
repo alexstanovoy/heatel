@@ -308,7 +308,9 @@ impl ExportedTexture {
     pub fn to_native_ktx2(&self, source: &Texture) -> Result<Vec<u8>> {
         let encoding = self.role.encoding();
         let image = match self.pack {
-            None if source.gpu_ready() && source.format() != PixelFormat::Rgba8 => source.clone(),
+            None if source.gpu_ready() && source.format() != PixelFormat::Rgba8 => {
+                return Ok(source.to_ktx2(encoding));
+            }
             Some(Pack::Rgb) if source.format() == PixelFormat::Bc3 => source.bc3_colour_as_bc1()?,
             pack => {
                 let mut levels = source.levels_rgba8()?;
