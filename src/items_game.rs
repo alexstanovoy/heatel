@@ -103,15 +103,15 @@ pub fn read_hero_items(bytes: &[u8]) -> Result<Vec<HeroItem>> {
 /// Where the stream is: the keys of the blocks open, the key waiting for its value, and the
 /// item and modifier being read.
 #[derive(Default)]
-struct Reader {
-    path: Vec<String>,
-    key: Option<String>,
+struct Reader<'a> {
+    path: Vec<&'a str>,
+    key: Option<&'a str>,
     item: Option<HeroItem>,
     modifier: Option<AssetModifier>,
     items: Vec<HeroItem>,
 }
 
-impl Reader {
+impl<'a> Reader<'a> {
     /// Whether the open blocks lie inside an entry of `items` (the root is the file's own).
     fn in_item(&self) -> bool {
         self.path.len() >= 3 && self.path[1] == "items"
@@ -124,7 +124,7 @@ impl Reader {
         self.path.push(self.key.take().unwrap_or_default());
         if self.path.len() == 3 && self.path[1] == "items" {
             self.item = Some(HeroItem {
-                id: self.path[2].clone(),
+                id: self.path[2].to_owned(),
                 name: String::new(),
                 prefab: None,
                 slot: None,
@@ -167,22 +167,19 @@ impl Reader {
         self.path.pop();
     }
 
-    fn text(&mut self, s: &str) {
+    fn text(&mut self, s: &'a str) {
         let Some(key) = self.key.take() else {
-            self.key = Some(s.to_owned());
+            self.key = Some(s);
             return;
         };
         if !self.in_item() {
             return;
         }
-        match (
-            self.path.len(),
-            self.path[3.min(self.path.len() - 1)].as_str(),
-        ) {
-            (3, _) => self.item_field(&key, s),
+        match (self.path.len(), self.path[3.min(self.path.len() - 1)]) {
+            (3, _) => self.item_field(key, s),
             (4, "used_by_heroes") if s != "0" => {
                 if let Some(item) = self.item.as_mut().filter(|i| i.heroes.len() < MAX_PER_ITEM) {
-                    item.heroes.push(key);
+                    item.heroes.push(key.to_owned());
                 }
             }
             (5, "visuals") => {
@@ -198,21 +195,20 @@ impl Reader {
         let Some(item) = self.item.as_mut() else {
             return;
         };
-        let value = value.to_owned();
         match key {
-            "name" => item.name = value,
-            "prefab" => item.prefab = Some(value),
-            "item_slot" => item.slot = Some(value),
-            "model_player" => item.model = Some(value),
-            "particle_folder" => item.particle_folder = Some(value),
+            "name" => item.name = value.to_owned(),
+            "prefab" => item.prefab = Some(value.to_owned()),
+            "item_slot" => item.slot = Some(value.to_owned()),
+            "model_player" => item.model = Some(value.to_owned()),
+            "particle_folder" => item.particle_folder = Some(value.to_owned()),
             _ => {}
         }
     }
 }
 
 impl AssetModifier {
-    fn set(&mut self, key: String, value: &str) {
-        match key.as_str() {
+    fn set(&mut self, key: &str, value: &str) {
+        match key {
             "type" => {
                 self.kind = match value {
                     "particle_create" => ModifierKind::ParticleCreate,
@@ -225,7 +221,9 @@ impl AssetModifier {
             }
             "asset" => self.asset = Some(value.to_owned()),
             "modifier" => self.modifier = Some(value.to_owned()),
-            _ if self.extra.len() < MAX_EXTRA => self.extra.push((key, value.to_owned())),
+            _ if self.extra.len() < MAX_EXTRA => {
+                self.extra.push((key.to_owned(), value.to_owned()))
+            }
             _ => {}
         }
     }
