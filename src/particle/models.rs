@@ -145,12 +145,12 @@ pub(super) fn model_control_point(obj: &Obj<'_>, legacy_key: &str) -> Result<Opt
 }
 
 /// A hitbox set's name, `default` when absent.
-pub(super) fn set_name(obj: &Obj<'_>) -> Result<String> {
+pub(super) fn set_name<'a>(obj: &Obj<'a>) -> Result<&'a str> {
     let set = obj.str("m_HitboxSetName")?.unwrap_or("default");
     if set.len() > MAX_NAME {
         return Err(malformed(WHAT, "a hitbox set's name is too long"));
     }
-    Ok(set.to_owned())
+    Ok(set)
 }
 
 impl OnModel {
@@ -175,7 +175,7 @@ impl OnModel {
             bone_velocity: obj.float("m_flBoneVelocity", 0.0)?,
             max_bone_velocity: obj.float("m_flMaxBoneVelocity", 0.0)?,
             direction_bias: VectorInput::read(obj, "m_vecDirectionBias", [0.0; 3])?,
-            set: set_name(obj)?,
+            set: set_name(obj)?.to_owned(),
             local: obj.bool("m_bLocalCoords", false)?,
             use_bones: obj.bool("m_bUseBones", false)?,
             shell_size: FloatInput::read(obj, "m_flShellSize", 1.0)?,
@@ -206,7 +206,7 @@ impl LockToBone {
             fade: obj.float_pair("m_flLifeTimeFadeStart", 0.0, "m_flLifeTimeFadeEnd", 0.0)?,
             jump_threshold: obj.float("m_flJumpThreshold", 100.0)?,
             previous_scale: obj.float("m_flPrevPosScale", 1.0)?,
-            set: set_name(obj)?,
+            set: set_name(obj)?.to_owned(),
             rigid: obj.bool("m_bRigid", false)?,
             use_bones: obj.bool("m_bUseBones", false)?,
             output: obj.field("m_nFieldOutput", Field::POSITION)?,
@@ -228,15 +228,12 @@ impl Models {
             let weight = entry.float("m_flRelativeProbabilityOfSpawn", 1.0)?;
             models.push((path.to_owned(), weight));
         }
-        let override_material = obj
-            .bounded_str("m_hOverrideMaterial", "an override material's path")?
-            .map(str::to_owned);
-        let equipment_slot = obj
-            .bounded_str("m_EconSlotName", "an equipment slot's name")?
-            .map(str::to_owned);
+        let override_material =
+            obj.bounded_str("m_hOverrideMaterial", "an override material's path")?;
+        let equipment_slot = obj.bounded_str("m_EconSlotName", "an equipment slot's name")?;
         Ok(Self {
             models,
-            equipment_slot,
+            equipment_slot: equipment_slot.map(str::to_owned),
             model_input: model_input(obj, format)?,
             original_model: obj.bool("m_bOriginalModel", false)?,
             ignore_normal: obj.bool("m_bIgnoreNormal", false)?,
@@ -251,7 +248,7 @@ impl Models {
             component_scale: VectorInput::read(obj, "m_vecComponentScale", [1.0; 3])?,
             manual_selection: FloatInput::read(obj, "m_flManualModelSelection", -1.0)?,
             skin: skin(obj, format)?,
-            override_material,
+            override_material: override_material.map(str::to_owned),
             animated: obj.bool("m_bAnimated", false)?,
             radius_scale: FloatInput::read(obj, "m_flRadiusScale", 1.0)?,
             roll_scale: FloatInput::read(obj, "m_flRollScale", 1.0)?,

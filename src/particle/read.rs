@@ -136,25 +136,15 @@ impl<'a> Obj<'a> {
     }
 
     /// An enumeration paired directly with its string names, by name or index.
-    pub(super) fn choice_of<T: Copy>(
+    pub(super) fn choice_of<T: Copy, const N: usize>(
         &self,
         key: &str,
-        table: &[(&str, T)],
+        table: &[(&str, T); N],
         default: usize,
     ) -> Result<T> {
-        let index = match self.get(key) {
-            None => default,
-            Some(Value::String(name)) => table
-                .iter()
-                .position(|(n, _)| n == name)
-                .ok_or_else(|| malformed(WHAT, format!("{key} {name:?} is not known")))?,
-            Some(v) => v
-                .as_u64()
-                .and_then(|i| usize::try_from(i).ok())
-                .filter(|i| *i < table.len())
-                .ok_or_else(|| malformed(WHAT, format!("{key} is outside 0..{}", table.len())))?,
-        };
-        Ok(table[index].1)
+        let names = table.map(|(name, _)| name);
+        self.choice(key, &names, default)
+            .map(|index| table[index].1)
     }
 
     pub(super) fn vec3(&self, key: &str, default: [f32; 3]) -> Result<[f32; 3]> {

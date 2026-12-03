@@ -1198,6 +1198,7 @@ fn ground(obj: &Obj<'_>) -> Result<PlaceOnGround> {
             scale: [1.0; 3],
         };
     }
+    let preserve_offset = obj.optional_control_point("m_nPreserveOffsetCP", -1)?;
     Ok(PlaceOnGround {
         offset: FloatInput::read(obj, "m_flOffset", 0.0)?,
         max_trace_length: FloatInput::read(obj, "m_flMaxTraceLength", 128.0)?,
@@ -1208,17 +1209,18 @@ fn ground(obj: &Obj<'_>) -> Result<PlaceOnGround> {
         set_normal,
         normal,
         offset_by_radius: obj.float("m_flOffsetByRadiusFactor", 0.0)?,
-        preserve_offset: obj.optional_control_point("m_nPreserveOffsetCP", -1)?,
+        preserve_offset,
     })
 }
 
 fn warp(obj: &Obj<'_>) -> Result<Warp> {
+    let scale_control_point = obj.optional_control_point("m_nScaleControlPointNumber", -1)?;
     let radius = obj.int_clamped("m_nRadiusComponent", -1, -1, 2)?;
     Ok(Warp {
         min: VectorInput::read(obj, "m_vecWarpMin", [1.0; 3])?,
         max: VectorInput::read(obj, "m_vecWarpMax", [1.0; 3])?,
         control_point: obj.control_point("m_nControlPointNumber", 0)?,
-        scale_control_point: obj.optional_control_point("m_nScaleControlPointNumber", -1)?,
+        scale_control_point,
         radius_component: u8::try_from(radius).ok(),
         time: obj.float("m_flWarpTime", 0.0)?,
         start_time: obj.float("m_flWarpStartTime", 0.0)?,
@@ -1292,9 +1294,10 @@ fn distance_to_cp(obj: &Obj<'_>) -> Result<DistanceToCp> {
 }
 
 fn hitbox(obj: &Obj<'_>) -> Result<Hitbox> {
+    let set = set_name(obj)?;
     Ok(Hitbox {
         control_point: obj.control_point("m_nControlPointNumber", 0)?,
-        set: set_name(obj)?,
+        set: set.to_owned(),
         desired: obj.int_in("m_nDesiredHitbox", -1, -1, 1 << 16)? as i32,
         scale: VectorInput::read(obj, "m_vecHitBoxScale", [1.0; 3])?,
         direction_bias: obj.vec3("m_vecDirectionBias", [0.0; 3])?,
@@ -1412,4 +1415,62 @@ fn age_noise(obj: &Obj<'_>) -> Result<Initializer> {
         scale_location: obj.float("m_flNoiseScaleLoc", 1.0)?,
         offset_location: obj.vec3("m_vecOffsetLoc", [0.0; 3])?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv3::Value;
+
+    #[test]
+    fn invalid_numeric_set_method_lists_the_named_choices() {
+        let data = Value::object([("m_nSetMethod", -1)]);
+        let value = Initializer::read("C_INIT_InitFloat", &Obj::new(&data).unwrap(), 66, 0);
+        assert_eq!(
+            value.unwrap_err().to_string(),
+            concat!(
+                "vpcf: m_nSetMethod is not one of [\"PARTICLE_SET_REPLACE_VALUE\", ",
+                "\"PARTICLE_SET_SCALE_INITIAL_VALUE\", \"PARTICLE_SET_ADD_TO_INITIAL_VALUE\", ",
+                "\"PARTICLE_SET_RAMP_CURRENT_VALUE\", \"PARTICLE_SET_SCALE_CURRENT_VALUE\", ",
+                "\"PARTICLE_SET_ADD_TO_CURRENT_VALUE\"]",
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_initializer_parameters_are_reported_in_read_order() {
+        for (class, first_key, second_key, second_value, expected) in [
+            (
+                "C_INIT_PositionPlaceOnGround",
+                "m_nPreserveOffsetCP",
+                "m_flOffset",
+                "bad",
+                "vpcf: m_nPreserveOffsetCP 99 is outside -1..=63",
+            ),
+            (
+                "C_INIT_PositionWarp",
+                "m_nScaleControlPointNumber",
+                "m_nRadiusComponent",
+                "bad",
+                "vpcf: m_nScaleControlPointNumber 99 is outside -1..=63",
+            ),
+        ] {
+            let data = Value::object([
+                (first_key, Value::from(99)),
+                (second_key, second_value.into()),
+            ]);
+            let value = Initializer::read(class, &Obj::new(&data).unwrap(), 66, 0);
+            assert_eq!(value.unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_hitbox_set_is_reported_before_invalid_control_point() {
+        let data = Value::object([("m_HitboxSetName", 1), ("m_nControlPointNumber", 99)]);
+        let value = Initializer::read("C_INIT_SetHitboxToModel", &Obj::new(&data).unwrap(), 66, 0);
+        assert_eq!(
+            value.unwrap_err().to_string(),
+            "vpcf: m_HitboxSetName is not a string"
+        );
+    }
 }

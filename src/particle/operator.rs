@@ -1401,7 +1401,7 @@ fn model_particle_points(obj: &Obj<'_>) -> Result<ModelParticleControlPoints> {
         first_control_point,
         count: count.min((64 - first_control_point.index()) as u8),
         first_source: obj.int32("m_nFirstSourcePoint", 0)?,
-        hitbox_set: set_name(obj)?,
+        hitbox_set: set_name(obj)?.to_owned(),
         attachment_name: attachment_name.to_owned(),
         skin: obj.bool("m_bSkin", false)?,
         attachment: obj.bool("m_bAttachment", false)?,
