@@ -540,20 +540,25 @@ fn parse_nested(body: &[(String, Kv)], work: &mut usize) -> Option<RawItem> {
 }
 
 fn scale_entry(entry: &SoundscapeEntry, mult: f64) -> Option<SoundscapeEntry> {
-    let mut out = entry.clone();
-    match &mut out {
+    let (low, high) = match entry {
         SoundscapeEntry::Loop { volume, .. } | SoundscapeEntry::Event { volume, .. } => {
-            *volume *= mult;
-            volume.is_finite().then_some(out)
+            (volume * mult, 0.0)
         }
         SoundscapeEntry::Random {
             volume: (lo, hi), ..
-        } => {
-            *lo *= mult;
-            *hi *= mult;
-            (lo.is_finite() && hi.is_finite()).then_some(out)
-        }
+        } => (lo * mult, hi * mult),
+    };
+    if !(low.is_finite() && high.is_finite()) {
+        return None;
     }
+    let mut out = entry.clone();
+    match &mut out {
+        SoundscapeEntry::Loop { volume, .. } | SoundscapeEntry::Event { volume, .. } => {
+            *volume = low;
+        }
+        SoundscapeEntry::Random { volume, .. } => *volume = (low, high),
+    }
+    Some(out)
 }
 
 struct Flatten<'a> {
