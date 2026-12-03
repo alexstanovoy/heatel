@@ -10,6 +10,41 @@ use heatel::{Budget, Resource, kv3};
 mod wire;
 use wire::{resource, words};
 
+fn kv3_truncated_double_array() -> (Vec<u8>, usize) {
+    let mut buffer = words(&[0, 2]); // Empty string table, two elements.
+    buffer.extend(1.0f64.to_le_bytes()); // Only one element in the 8-byte lane.
+    buffer.extend([10, 5]); // Length32 typed array of Double.
+    buffer.extend(0xFFEE_DD00u32.to_le_bytes());
+    let mut input = words(&[0x4B56_3301]);
+    input.extend([0; 16]);
+    input.extend(words(&[0, 0, 2, 1, buffer.len() as u32]));
+    input.extend(&buffer);
+    (input, buffer.len())
+}
+
+#[test]
+fn kv3_truncated_double_array_reports_the_first_missing_element() {
+    let (input, _) = kv3_truncated_double_array();
+    let error = kv3::decode(&input).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "KV3 values: 8 bytes at 8 run past the end (8)"
+    );
+}
+
+#[test]
+fn kv3_truncated_double_array_charges_each_element_before_reading_it() {
+    let (input, buffer_len) = kv3_truncated_double_array();
+    let node = size_of::<(String, kv3::Value)>();
+    let list = 2 * size_of::<kv3::Value>();
+    let mut budget = Budget::new(buffer_len + list + 2 * node);
+    let error = kv3::decode_in(&input, &mut budget).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("reading: takes {node} bytes more than it may")
+    );
+}
+
 /// The offset from the field at `field` to `to`, as the formats write it.
 fn rel(to: usize, field: usize) -> u32 {
     (to as i64 - field as i64) as i32 as u32

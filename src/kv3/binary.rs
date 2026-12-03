@@ -482,8 +482,44 @@ impl<'a> Decoder<'a, '_> {
         let element = self.read_type()?;
         let aux = aux || encoding == ArrayEncoding::Auxiliary;
         let mut items = list(len, self.budget)?;
-        for _ in 0..len {
-            items.push(self.unflagged_value(element.code, aux, depth + 1)?);
+        let depth = depth + 1;
+        let lanes = self
+            .layout
+            .aux
+            .as_mut()
+            .filter(|_| aux)
+            .unwrap_or(&mut self.layout.main);
+        let filled = match element.code {
+            node::DOUBLE => fill_scalar_array(
+                &mut lanes.b8,
+                &mut items,
+                len,
+                depth,
+                self.budget,
+                |bytes| Value::from(f64::from_le_bytes(bytes)),
+            )?,
+            node::FLOAT => fill_scalar_array(
+                &mut lanes.b4,
+                &mut items,
+                len,
+                depth,
+                self.budget,
+                |bytes| Value::from(f32::from_le_bytes(bytes)),
+            )?,
+            node::UINT32 => fill_scalar_array(
+                &mut lanes.b4,
+                &mut items,
+                len,
+                depth,
+                self.budget,
+                |bytes| Value::from(u32::from_le_bytes(bytes)),
+            )?,
+            _ => false,
+        };
+        if !filled {
+            for _ in 0..len {
+                items.push(self.unflagged_value(element.code, aux, depth)?);
+            }
         }
         Ok(Value::TypedArray {
             encoding,
@@ -509,4 +545,22 @@ impl<'a> Decoder<'a, '_> {
         }
         Ok(Value::Object(object))
     }
+}
+
+fn fill_scalar_array<const WIDTH: usize>(
+    lane: &mut Cursor<'_>,
+    items: &mut Vec<Value>,
+    len: usize,
+    depth: usize,
+    budget: &mut Budget,
+    decode: impl Fn([u8; WIDTH]) -> Value,
+) -> Result<bool> {
+    // Fall back to per-element reads and charges if either check could fail.
+    if len > lane.remaining() / WIDTH || !budget.nodes_fit(len, depth) {
+        return Ok(false);
+    }
+    budget.slots::<(String, Value)>(len)?;
+    let bytes = lane.take(len * WIDTH)?;
+    items.extend(bytes.as_chunks::<WIDTH>().0.iter().copied().map(decode));
+    Ok(true)
 }

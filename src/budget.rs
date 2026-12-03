@@ -84,6 +84,11 @@ impl Budget {
         self.bytes(size_of::<(String, Value)>())
     }
 
+    /// Whether charging `count` nodes at this depth can succeed.
+    pub(crate) fn nodes_fit(&self, count: usize, depth: usize) -> bool {
+        depth <= MAX_DEPTH && count <= self.left / size_of::<(String, Value)>()
+    }
+
     /// Charges `len` copied bytes.
     pub(crate) fn bytes(&mut self, len: usize) -> Result<()> {
         self.left = self
