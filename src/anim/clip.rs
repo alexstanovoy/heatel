@@ -411,9 +411,8 @@ impl ClipSelection<'_> {
                         continue;
                     };
                     let skel_res = Resource::parse_in(&skel_bytes, memory)?;
-                    skeletons
-                        .entry(skel_path.to_owned())
-                        .or_insert(NmSkeleton::read(&skel_res, memory)?)
+                    let skel = NmSkeleton::read(&skel_res, memory)?;
+                    skeletons.entry(skel_path.to_owned()).or_insert(skel)
                 };
                 self.clips
                     .push(nm_clip.decode_for_skeleton(clip_name, skel, bones, memory)?);

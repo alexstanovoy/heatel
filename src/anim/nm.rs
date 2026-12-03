@@ -292,6 +292,10 @@ impl NmClip {
         let mut next_track_offset = 0;
         let mut frame_words = 0;
         for raw in raw_tracks {
+            let translation_x = NmQuantRange::read(raw.get("m_translationRangeX"), 0.0)?;
+            let translation_y = NmQuantRange::read(raw.get("m_translationRangeY"), 0.0)?;
+            let translation_z = NmQuantRange::read(raw.get("m_translationRangeZ"), 0.0)?;
+            let scale = NmQuantRange::read(raw.get("m_scaleRange"), 1.0)?;
             let track_read_offset = match raw.get("m_nTrackReadOffset") {
                 None => next_track_offset,
                 Some(_) => raw
@@ -303,10 +307,10 @@ impl NmClip {
                 None => [0.0, 0.0, 0.0, 1.0],
             };
             let track = NmTrackCompression {
-                translation_x: NmQuantRange::read(raw.get("m_translationRangeX"), 0.0)?,
-                translation_y: NmQuantRange::read(raw.get("m_translationRangeY"), 0.0)?,
-                translation_z: NmQuantRange::read(raw.get("m_translationRangeZ"), 0.0)?,
-                scale: NmQuantRange::read(raw.get("m_scaleRange"), 1.0)?,
+                translation_x,
+                translation_y,
+                translation_z,
+                scale,
                 track_read_offset,
                 constant_rotation,
                 rotation_static: bool_field(raw, "m_bIsRotationStatic", true),
@@ -328,14 +332,14 @@ impl NmClip {
             return Err(malformed(WHAT, "vnmclip too many pose offsets"));
         }
         budget.slots::<usize>(raw_offsets.len())?;
-        let pose_offsets: Vec<usize> = raw_offsets
-            .iter()
-            .map(|value| {
+        let mut pose_offsets = Vec::with_capacity(raw_offsets.len());
+        for value in raw_offsets {
+            pose_offsets.push(
                 value
                     .as_usize()
-                    .ok_or_else(|| malformed(WHAT, "invalid compressed pose offset"))
-            })
-            .collect::<Result<_>>()?;
+                    .ok_or_else(|| malformed(WHAT, "invalid compressed pose offset"))?,
+            );
+        }
 
         let pose_data = decode_pose_words(data.get("m_compressedPoseData"), budget)?;
         let secondary_animations =
@@ -551,6 +555,13 @@ impl NmGraph {
 
     /// Reads an `NmGraph` from a decoded `DATA` tree within `budget`.
     pub fn from_data(data: &Value, budget: &mut Budget) -> Result<Self> {
+        let variation_id = str_copy(data, "m_variationID", budget)?;
+        let skeleton = str_copy(data, "m_skeleton", budget)?;
+        let control_parameters =
+            string_list(data.array("m_controlParameterIDs"), MAX_NODES, budget)?;
+        let virtual_parameters =
+            string_list(data.array("m_virtualParameterIDs"), MAX_NODES, budget)?;
+        let node_paths = string_list(data.array("m_nodePaths"), MAX_NODES, budget)?;
         let raw_nodes = data.array("m_nodes");
         if raw_nodes.len() > MAX_NODES {
             return Err(malformed(
@@ -559,29 +570,21 @@ impl NmGraph {
             ));
         }
         budget.slots::<String>(raw_nodes.len())?;
-        let node_classes = raw_nodes
-            .iter()
-            .map(|node| str_copy(node, "_class", budget))
-            .collect::<Result<_>>()?;
+        let mut node_classes = Vec::with_capacity(raw_nodes.len());
+        for node in raw_nodes {
+            node_classes.push(str_copy(node, "_class", budget)?);
+        }
         Ok(Self {
-            variation_id: str_copy(data, "m_variationID", budget)?,
-            skeleton: str_copy(data, "m_skeleton", budget)?,
+            variation_id,
+            skeleton,
             root_node_idx: data
                 .get("m_nRootNodeIdx")
                 .and_then(Value::as_i64)
                 .and_then(|v| i32::try_from(v).ok())
                 .unwrap_or(-1),
-            control_parameters: string_list(
-                data.array("m_controlParameterIDs"),
-                MAX_NODES,
-                budget,
-            )?,
-            virtual_parameters: string_list(
-                data.array("m_virtualParameterIDs"),
-                MAX_NODES,
-                budget,
-            )?,
-            node_paths: string_list(data.array("m_nodePaths"), MAX_NODES, budget)?,
+            control_parameters,
+            virtual_parameters,
+            node_paths,
             node_classes,
             resources: string_list(data.array("m_resources"), MAX_RESOURCES, budget)?,
             secondary_skeletons: string_list(
@@ -601,7 +604,10 @@ impl NmVariation {
 
     /// Reads an `NmVariation` from a decoded `DATA` tree within `budget`.
     pub fn from_data(data: &Value, budget: &mut Budget) -> Result<Self> {
+        let graph_definition = str_copy(data, "m_graphDefinition", budget)?;
         let dataset = data.get("m_dataSet").unwrap_or(&Value::Null);
+        let variation_id = str_copy(dataset, "m_variationID", budget)?;
+        let skeleton = str_copy(dataset, "m_skeleton", budget)?;
         let entries = dataset.array("m_data");
         if entries.len() > MAX_RESOURCES {
             return Err(malformed(
@@ -619,9 +625,9 @@ impl NmVariation {
             }
         }
         Ok(Self {
-            graph_definition: str_copy(data, "m_graphDefinition", budget)?,
-            variation_id: str_copy(dataset, "m_variationID", budget)?,
-            skeleton: str_copy(dataset, "m_skeleton", budget)?,
+            graph_definition,
+            variation_id,
+            skeleton,
             clip_resources,
         })
     }
@@ -717,14 +723,15 @@ fn decode_pose_words(value: Option<&Value>, budget: &mut Budget) -> Result<Vec<u
             .collect());
     }
     reserve_pose_words(items.len(), budget)?;
-    items
-        .iter()
-        .map(|item| {
+    let mut words = Vec::with_capacity(items.len());
+    for item in items {
+        words.push(
             item.as_u64()
                 .and_then(|v| u16::try_from(v).ok())
-                .ok_or_else(|| malformed(WHAT, "invalid word in m_compressedPoseData"))
-        })
-        .collect()
+                .ok_or_else(|| malformed(WHAT, "invalid word in m_compressedPoseData"))?,
+        );
+    }
+    Ok(words)
 }
 
 fn opt_transform8(poses: &[Value], i: usize) -> Result<([f32; 3], f32, [f32; 4])> {
@@ -737,12 +744,16 @@ fn opt_transform8(poses: &[Value], i: usize) -> Result<([f32; 3], f32, [f32; 4])
 }
 
 fn read_f32_array<const N: usize>(value: &Value) -> Result<[f32; N]> {
-    value.f32_array().ok_or_else(|| {
-        malformed(
+    let len = value.slice().len();
+    if len != N {
+        return Err(malformed(
             WHAT,
-            format!("expected {N}-element finite AnimGraph2 vector"),
-        )
-    })
+            format!("expected {N}-element vector, got {len}"),
+        ));
+    }
+    value
+        .f32_array()
+        .ok_or_else(|| malformed(WHAT, "non-finite float in AnimGraph2 vector"))
 }
 
 fn opt_f32(value: Option<&Value>, default: f32) -> Result<f32> {
@@ -762,10 +773,11 @@ fn string_list(items: &[Value], max: usize, budget: &mut Budget) -> Result<Vec<S
         ));
     }
     budget.slots::<String>(items.len())?;
-    items
-        .iter()
-        .map(|item| budget.copy(item.as_str().unwrap_or_default()))
-        .collect()
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(budget.copy(item.as_str().unwrap_or_default())?);
+    }
+    Ok(out)
 }
 
 fn constant_track(
@@ -819,6 +831,78 @@ fn reduce_keys<const N: usize>(times: &[f32], values: &[[f32; N]]) -> Keys<N> {
 mod tests {
     use super::*;
     use crate::kv3::parse_text;
+
+    #[test]
+    fn decoded_pose_vectors_reserve_only_the_slots_charged_to_the_budget() {
+        let data = Value::object([
+            ("m_nNumFrames", Value::from(5)),
+            ("m_compressedPoseOffsets", Value::from_array([0; 5])),
+            ("m_compressedPoseData", Value::from_array([256; 5])),
+        ]);
+        let mut budget = Budget::new(5 * (size_of::<usize>() + size_of::<u16>()));
+        let clip = NmClip::from_data(&data, &mut budget).unwrap();
+        assert_eq!(
+            (clip.pose_offsets.capacity(), clip.pose_data.capacity()),
+            (5, 5)
+        );
+    }
+
+    #[test]
+    fn malformed_tracks_report_invalid_quantization_before_invalid_offsets() {
+        let doc = parse_text(
+            br#"{m_nNumFrames = 1 m_trackCompressionSettings = [
+                { m_nTrackReadOffset = -1 m_translationRangeX = { m_flRangeStart = "bad" } }
+            ]}"#,
+        )
+        .unwrap();
+        let error = NmClip::from_data(&doc.root, &mut Budget::default()).unwrap_err();
+        assert_eq!(error.to_string(), "animgraph2: non-finite AnimGraph2 float");
+    }
+
+    #[test]
+    fn malformed_pose_vectors_report_length_and_non_finite_components_separately() {
+        for (data, expected) in [
+            (
+                Value::from_array([0.0; 3]),
+                "animgraph2: expected 4-element vector, got 3",
+            ),
+            (
+                Value::from_array([f32::INFINITY; 4]),
+                "animgraph2: non-finite float in AnimGraph2 vector",
+            ),
+        ] {
+            assert_eq!(
+                read_f32_array::<4>(&data).unwrap_err().to_string(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn graph_and_variation_charge_identifiers_before_later_tables() {
+        let graph = Value::object([
+            ("m_variationID", Value::from("a")),
+            ("m_nodes", Value::from_array([Value::Null])),
+        ]);
+        let variation = Value::object([
+            ("m_graphDefinition", Value::from("a")),
+            (
+                "m_dataSet",
+                Value::object([(
+                    "m_data",
+                    Value::from_array([Value::object([("m_hAnimation", "b")])]),
+                )]),
+            ),
+        ]);
+        let graph_error = NmGraph::from_data(&graph, &mut Budget::new(0)).unwrap_err();
+        let variation_error = NmVariation::from_data(&variation, &mut Budget::new(0)).unwrap_err();
+        for error in [graph_error, variation_error] {
+            assert_eq!(
+                error.to_string(),
+                "reading: takes 17 bytes more than it may"
+            );
+        }
+    }
 
     #[test]
     fn quaternion48_decodes_w_largest_and_non_w_largest_vectors() {
