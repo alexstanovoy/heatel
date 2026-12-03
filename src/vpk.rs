@@ -134,7 +134,11 @@ impl Vpk {
         let (dir, file) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
         let (name, ext) = file.rsplit_once('.').unwrap_or((file, ""));
         let key = path_key(dir, name, ext);
-        let hash = self.hasher.hash_one(key);
+        let mut hasher = self.hasher.build_hasher();
+        for part in key {
+            part.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
         let &(_, i) = self.index.find(hash, |&(h, i)| {
             let entry = self.entry(i);
             h == hash && path_key(entry.dir(), entry.name(), entry.ext()) == key
@@ -370,6 +374,10 @@ fn strip_ascii_suffix<'a>(name: &'a str, suffix: &str) -> &'a str {
 struct PathPart<'a>(&'a str);
 
 impl<'a> PathPart<'a> {
+    fn directory(dir: &'a str) -> Self {
+        Self(dir.trim_start_matches(['/', '\\']))
+    }
+
     fn bytes(self) -> impl Iterator<Item = u8> + 'a {
         self.0.bytes().map(|byte| {
             if byte == b'\\' {
@@ -402,16 +410,8 @@ impl Hash for PathPart<'_> {
     }
 }
 
-fn path_key<'a>(
-    dir: &'a str,
-    name: &'a str,
-    ext: &'a str,
-) -> (PathPart<'a>, PathPart<'a>, PathPart<'a>) {
-    (
-        PathPart(dir.trim_start_matches(['/', '\\'])),
-        PathPart(name),
-        PathPart(ext),
-    )
+fn path_key<'a>(dir: &'a str, name: &'a str, ext: &'a str) -> [PathPart<'a>; 3] {
+    [PathPart(ext), PathPart::directory(dir), PathPart(name)]
 }
 
 /// Walks the tree (extension → directory → name → record), checking every bound.
@@ -430,6 +430,10 @@ fn index_tree(
             return Ok((files, index));
         }
         let ext = text(ext)?;
+        // Reuse the shared prefix of each entry's hash in directory order.
+        let extension_part = PathPart(ext);
+        let mut extension_hash = hasher.build_hasher();
+        extension_part.hash(&mut extension_hash);
         loop {
             let dir_at = c.pos() as u32;
             let dir = c.cstr()?;
@@ -437,6 +441,9 @@ fn index_tree(
                 break;
             }
             let dir = text(dir)?;
+            let directory_part = PathPart::directory(dir);
+            let mut directory_hash = extension_hash.clone();
+            directory_part.hash(&mut directory_hash);
             loop {
                 let name_at = c.pos() as u32;
                 let name = c.cstr()?;
@@ -460,8 +467,11 @@ fn index_tree(
                 }
                 c.take(preload)?;
                 let name = text(name)?;
-                let key = path_key(dir, name, ext);
-                let hash = hasher.hash_one(key);
+                let name_part = PathPart(name);
+                let key = [extension_part, directory_part, name_part];
+                let mut entry_hash = directory_hash.clone();
+                name_part.hash(&mut entry_hash);
+                let hash = entry_hash.finish();
                 // Copies of one path share a hash and would make every insert walk all of them.
                 let listed = index.find(hash, |&(h, i)| {
                     let r = files[i as usize];
