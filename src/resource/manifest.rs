@@ -35,7 +35,10 @@ fn read_group(bytes: &[u8], groups: &mut Cursor, budget: &mut Budget) -> Result<
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let start = entries.rel_offset32()?;
-        let name = Cursor::at(bytes, start, MANIFEST)?.cstr()?;
+        let tail = bytes
+            .get(start..)
+            .ok_or_else(|| malformed(MANIFEST, "resource name outside DATA"))?;
+        let name = Cursor::new(tail, MANIFEST).cstr()?;
         out.push(Value::String(budget.text(name)?));
     }
     Ok(out)
@@ -48,4 +51,30 @@ fn table(bytes: &[u8], start: usize, count: usize, width: usize) -> Result<Curso
         .filter(|&end| end <= bytes.len())
         .ok_or_else(|| malformed(MANIFEST, "table outside its block"))?;
     Cursor::at(bytes, start, MANIFEST)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_manifest_name_outside_data() {
+        let bytes = [8_i32, 1, 8, 1, 5].map(i32::to_le_bytes).concat();
+        let error = read(&bytes, &mut Budget::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "resource manifest: resource name outside DATA"
+        );
+    }
+
+    #[test]
+    fn reports_unterminated_manifest_name_at_start_of_its_slice() {
+        let mut bytes = [8_i32, 1, 8, 1, 4].map(i32::to_le_bytes).concat();
+        bytes.push(b'x');
+        let error = read(&bytes, &mut Budget::default()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "resource manifest: unterminated string at 0"
+        );
+    }
 }

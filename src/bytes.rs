@@ -124,11 +124,15 @@ impl<'a> Cursor<'a> {
 
     /// A signed `i32` offset counted from its own field.
     pub(crate) fn rel_offset32(&mut self) -> Result<usize> {
+        self.rel_offset32_or_none()?
+            .ok_or_else(|| malformed(self.what, "relative offset overflow"))
+    }
+
+    /// Reads a signed relative offset, returning `None` if its target cannot fit a `usize`.
+    pub(crate) fn rel_offset32_or_none(&mut self) -> Result<Option<usize>> {
         let field = self.pos;
         let delta = self.i32()?;
-        field
-            .checked_add_signed(delta as isize)
-            .ok_or_else(|| malformed(self.what, "relative offset overflow"))
+        Ok(field.checked_add_signed(delta as isize))
     }
 
     /// A count or size field that must not be negative.

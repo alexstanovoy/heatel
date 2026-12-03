@@ -233,9 +233,9 @@ impl<'a> Resource<'a> {
             for _ in 0..count {
                 budget.charge(16)?;
                 row.take(4)?; // Description string offset.
-                let at = row.rel_offset32()?;
-                let offset = redi
-                    .get(at..)
+                let offset = row
+                    .rel_offset32_or_none()?
+                    .and_then(|at| redi.get(at..))
                     .ok_or_else(|| malformed("REDI", "compiler identifier outside block"))?;
                 if let Some(kind) = BinaryData::compiler_cstr(offset) {
                     return Ok(Some(kind));
@@ -350,4 +350,32 @@ fn parse_blocks(body: &[u8], table_at: usize, count: usize) -> Result<Vec<Block>
 
 pub(crate) fn kind_name(kind: &[u8; 4]) -> String {
     String::from_utf8_lossy(kind).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_compiler_identifier_outside_redi() {
+        let mut bytes = [0; 48];
+        bytes[24..28].copy_from_slice(&8_u32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&1_i32.to_le_bytes());
+        bytes[36..40].copy_from_slice(&(-37_i32).to_le_bytes());
+        let resource = Resource {
+            bytes: &bytes,
+            file_size: 48,
+            version: 0,
+            blocks: vec![Block {
+                kind: *b"REDI",
+                offset: 0,
+                size: 48,
+            }],
+        };
+        let error = resource
+            .binary_data_kind(&mut Budget::default())
+            .err()
+            .expect("invalid REDI");
+        assert_eq!(error.to_string(), "REDI: compiler identifier outside block");
+    }
 }

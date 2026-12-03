@@ -84,8 +84,9 @@ fn read_stack_table(data: &[u8], budget: &mut Budget) -> Result<Value> {
 }
 
 fn stack_string<'a>(data: &'a [u8], c: &mut Cursor, budget: &mut Budget) -> Result<&'a str> {
-    let start = data
-        .get(c.rel_offset32()?..)
+    let start = c
+        .rel_offset32_or_none()?
+        .and_then(|at| data.get(at..))
         .ok_or_else(|| malformed("vsndstck", "string outside stack table"))?;
     // Shared pointers may name the same long script repeatedly. Bound and charge each scan.
     let limit = start.len().min(1 + (16 << 20)).min(budget.left());
@@ -159,7 +160,8 @@ mod tests {
         }
         let mut bad = data.clone();
         bad[8..12].copy_from_slice(&i32::MIN.to_le_bytes());
-        assert!(read_stack_table(&bad, &mut Budget::default()).is_err());
+        let error = read_stack_table(&bad, &mut Budget::default()).unwrap_err();
+        assert_eq!(error.to_string(), "vsndstck: string outside stack table");
         assert!(read_stack_table(&data, &mut Budget::new(64)).is_err());
     }
 }

@@ -135,12 +135,13 @@ fn list<'a>(
     held: usize,
     budget: &mut Budget,
 ) -> Result<(Cursor<'a>, usize)> {
-    let start = c.rel_offset32()?;
+    let start = c.rel_offset32_or_none()?;
     let count = c.u32()? as usize;
     if count.saturating_mul(item_len) > file.len() {
         return Err(malformed("NTRO", format!("a list of {count}")));
     }
     budget.bytes(count.saturating_mul(held))?;
+    let start = start.ok_or_else(|| malformed("NTRO", "list before the file"))?;
     Ok((at(file, if count == 0 { 0 } else { start })?, count))
 }
 
@@ -451,5 +452,36 @@ impl<'a> Reader<'a> {
                 ));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_list_count_before_invalid_offset() {
+        let file = [(-1_i32).to_le_bytes(), 9_u32.to_le_bytes()].concat();
+        let error = list(
+            &file,
+            &mut Cursor::new(&file, "NTRO"),
+            1,
+            1,
+            &mut Budget::default(),
+        )
+        .expect_err("invalid list");
+        assert_eq!(error.to_string(), "NTRO: a list of 9");
+    }
+
+    #[test]
+    fn reports_list_before_start_after_charging_budget() {
+        let file = [(-1_i32).to_le_bytes(), 1_u32.to_le_bytes()].concat();
+        let mut budget = Budget::new(1);
+        let error = list(&file, &mut Cursor::new(&file, "NTRO"), 1, 1, &mut budget)
+            .expect_err("list before the file");
+        assert_eq!(
+            (error.to_string().as_str(), budget.spent()),
+            ("NTRO: list before the file", 1)
+        );
     }
 }
