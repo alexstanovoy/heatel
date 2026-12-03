@@ -3,7 +3,9 @@
 //! abilities a script defines. No input panics, and the work stays linear in the text.
 #![no_main]
 
-use heatel::keyvalues::{localization_table, parse_kv, parse_kv_repeats, parse_ordered, text, tokens};
+use heatel::keyvalues::{
+    localization_table, parse_kv, parse_kv_repeats, parse_ordered, text, tokens,
+};
 use heatel::scripts::entries;
 use libfuzzer_sys::fuzz_target;
 

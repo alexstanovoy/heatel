@@ -26,7 +26,8 @@ DATA = os.environ.get("FUZZ_DATA") or os.path.join(
 KINDS = {
     "vmat_c": 6, "vmdl_c": 6, "vpcf_c": 6, "vsndevts_c": 3, "vdata_c": 3, "vphys_c": 3,
     "vanim_c": 3, "vagrp_c": 3, "vseq_c": 3, "vmorf_c": 3, "vrman_c": 3, "vents_c": 3,
-    "vsnap_c": 3, "vpost_c": 3, "vnmgraph_c": 3, "vmix_c": 3, "vjs_c": 2, "vcss_c": 2,
+    "vsnap_c": 3, "vpost_c": 3, "vnmgraph_c": 3, "vnmclip_c": 3, "vnmskel_c": 3, "vnmvar_c": 3,
+    "vcdlist_c": 3, "vmix_c": 3, "vjs_c": 3, "vcss_c": 3, "vxml_c": 3,
 }
 MAX_RESOURCE = 64 << 10
 MAX_TEXTURE = 128 << 10
@@ -214,8 +215,10 @@ def formats(pak):
             write("vsnd", name, data)
         else:
             write("resource", name, data)
-            if ext in ("vsndevts_c", "vrr_c", "vpcf_c"):
+            if ext in ("vsndevts_c", "vrr_c", "vpcf_c", "vxml_c", "vcss_c", "vjs_c"):
                 write("presentation", name, data)
+            if ext in ("vnmgraph_c", "vnmclip_c", "vnmskel_c", "vnmvar_c"):
+                write("animgraph2", name, data)
             if ext == "vsndevts_c":
                 write("sound_graph", name, data)
         for kind, block, _ in blocks(data):
@@ -432,6 +435,17 @@ def texts(pak):
     write("portraits", "excerpt", read("scripts/npc/portraits.txt")[: 200 << 10].encode())
     write("shop", "shops", shops.encode())
     write("soundmixer", "soundmixers", read("scripts/soundmixers.txt").encode())
+    soundscape_files = sorted(
+        p for p in getattr(pak, "files", ()) if p.startswith("scripts/soundscapes") and p.endswith(".txt")
+    )
+    if soundscape_files:
+        sc_parts = []
+        for path in soundscape_files[:8]:
+            body = pak.read(path)
+            if body:
+                sc_parts.append((path, body[: 64 << 10]))
+        if sc_parts:
+            write("soundscapes", "dota", bundle(sc_parts))
     items = read("scripts/items/items_game.txt")
     start = items.find('\t"items"')
     write("items_game", "items", ("\"items_game\"\n{\n" + items[start : start + (200 << 10)]).encode())

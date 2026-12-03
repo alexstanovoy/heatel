@@ -3,7 +3,7 @@
 //! with their CRC. No input panics.
 #![no_main]
 
-use heatel::{SliceSource, Vpk};
+use heatel::{Budget, SliceSource, Vpk};
 use libfuzzer_sys::fuzz_target;
 
 /// Entries read back at most: enough to reach every kind of location.
@@ -23,6 +23,11 @@ fuzz_target!(|data: &[u8]| {
         let Ok(vpk) = Vpk::open(&src, dir) else {
             continue;
         };
+        let _ = vpk.verify_directory_md5();
+        let mut budget = Budget::new(4 << 20);
+        for archive in [0u16, 1] {
+            let _ = vpk.verify_numbered_chunks_in(&src, archive, &mut budget);
+        }
         for entry in vpk.entries().take(READS) {
             let path = entry.path();
             let _ = (entry.size(), vpk.get(&path).is_some());

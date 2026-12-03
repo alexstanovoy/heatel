@@ -4,7 +4,8 @@
 
 use heatel::Resource;
 use heatel::panorama::{
-    SourceKind, layout_from_resource, source_from_resource, style_from_resource,
+    SourceKind, layout_from_kv3, layout_from_resource, parse_css_in, read_layout_in, read_style_in,
+    source_from_resource, style_from_resource,
 };
 use heatel::particle::control_point_configurations;
 use heatel::sound::read_sound_events;
@@ -12,6 +13,15 @@ use heatel::talker::read_response_rules;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    let mut budget = heatel::Budget::new(4 << 20);
+    let _ = read_layout_in(data, &mut budget);
+    let _ = read_style_in(data, &mut budget);
+    if let Ok(css) = std::str::from_utf8(data) {
+        let _ = parse_css_in(css, &mut budget);
+    }
+    if let Ok(doc) = heatel::kv3::decode_in(data, &mut budget) {
+        let _ = layout_from_kv3(&doc.root, &mut budget);
+    }
     let Ok(resource) = Resource::parse(data) else {
         return;
     };

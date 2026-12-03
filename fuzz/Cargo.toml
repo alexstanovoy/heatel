@@ -272,3 +272,17 @@ path = "fuzz_targets/world_descriptors.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "animgraph2"
+path = "fuzz_targets/animgraph2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "soundscapes"
+path = "fuzz_targets/soundscapes.rs"
+test = false
+doc = false
+bench = false

@@ -3,8 +3,8 @@
 //! panics, and the work stays within the bounds of the format.
 #![no_main]
 
-use heatel::anim::read_sequences;
 use heatel::Resource;
+use heatel::anim::read_sequences;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
