@@ -14,6 +14,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+
+use hashbrown::HashTable;
 
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
@@ -86,7 +89,8 @@ pub enum Kv {
 #[derive(Default)]
 pub struct Block {
     items: Vec<(String, Kv)>,
-    first: HashMap<String, usize>,
+    first: HashTable<usize>,
+    hasher: RandomState,
     conditions: Vec<(usize, String)>,
 }
 
@@ -111,11 +115,21 @@ impl Block {
     }
 
     fn position(&self, key: &str) -> Option<usize> {
-        self.first.get(key).copied()
+        self.first
+            .find(self.hasher.hash_one(key), |&at| self.items[at].0 == key)
+            .copied()
     }
 
     fn push(&mut self, key: String, value: Kv) {
-        self.first.entry(key.clone()).or_insert(self.items.len());
+        let items = &self.items;
+        let hasher = &self.hasher;
+        self.first
+            .entry(
+                hasher.hash_one(key.as_str()),
+                |&at| items[at].0 == key,
+                |&at| hasher.hash_one(items[at].0.as_str()),
+            )
+            .or_insert(items.len());
         self.items.push((key, value));
     }
 
@@ -334,10 +348,8 @@ pub fn parse_kv_repeats(text: &str) -> Result<Kv> {
     parse(text, true, &mut Budget::new(usize::MAX))
 }
 
-/// What pushing an item of a key of `key` bytes into `block` makes: the key's copy as the index's
-/// (the item's own was charged as it was read), the items' growth (a list doubles, from four),
-/// and the index's (a table of a power of two buckets past 8/7 of what it holds, doubling from
-/// three, an entry and a control byte each).
+/// Item storage and index growth. Retain the conservative charge for an index with owned keys
+/// so callers' budgets cover the same scripts.
 fn push_cost(block: &Block, key: usize) -> usize {
     let mut bytes = key + 16;
     let items = block.items.capacity();
