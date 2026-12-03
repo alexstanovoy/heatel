@@ -173,14 +173,14 @@ fn sequence(
     left: &mut Remaining,
     budget: &mut Budget,
 ) -> Result<VTexSequence> {
-    let mut seq = Cursor::at(data, at, WHAT)?;
+    let mut seq = cursor(data, at)?;
     let id = seq.u32()?;
     let flags = seq.array::<4>()?;
-    let frames_at = seq.rel_offset32()?;
+    let frames_at = relative(at + 8, seq.i32()?)?;
     let count = seq.u32()? as usize;
-    let total_time = seq.finite_f32()?;
+    let total_time = float(&mut seq)?;
     let name = budget.copy(super::offset_string(data, at + 20, seq.i32()?, WHAT)?)?;
-    let params_at = seq.rel_offset32()?;
+    let params_at = relative(at + 24, seq.i32()?)?;
     let param_count = seq.u32()? as usize;
     if param_count > MAX_PARAMETERS {
         return Err(malformed(
@@ -197,10 +197,10 @@ fn sequence(
     let mut float_parameters = Vec::with_capacity(param_count);
     for index in 0..param_count {
         let field = params_at + index * 8;
-        let mut param = Cursor::at(data, field, WHAT)?;
+        let mut param = cursor(data, field)?;
         float_parameters.push((
             budget.copy(super::offset_string(data, field, param.i32()?, WHAT)?)?,
-            param.finite_f32()?,
+            float(&mut param)?,
         ));
     }
     left.frames = left
@@ -246,11 +246,11 @@ fn frame(
     images_left: &mut usize,
     budget: &mut Budget,
 ) -> Result<VTexFrame> {
-    let mut frame = Cursor::at(data, at, WHAT)?;
-    let display_time = frame.finite_f32()?;
-    let images_at = frame.rel_offset32()?;
+    let mut frame = cursor(data, at)?;
+    let display_time = float(&mut frame)?;
+    let images_at = relative(at + 4, frame.i32()?)?;
     let count = frame.u32()? as usize;
-    let mut image = Cursor::at(data, images_at, WHAT)?;
+    let mut image = cursor(data, images_at)?;
     if count == 0 || count > image.remaining() / 32 {
         return Err(malformed(WHAT, format!("{count} images in a frame")));
     }
@@ -262,7 +262,7 @@ fn frame(
     for _ in 0..count {
         let mut rects = [[0.0; 4]; 2];
         for value in rects.iter_mut().flatten() {
-            *value = image.finite_f32()?;
+            *value = float(&mut image)?;
         }
         images.push(FrameImage {
             cropped: rects[0],
@@ -273,4 +273,48 @@ fn frame(
         display_time,
         images,
     })
+}
+
+fn float(cursor: &mut Cursor<'_>) -> Result<f32> {
+    let value = cursor.f32()?;
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or_else(|| malformed(WHAT, "a value is not a number"))
+}
+
+fn cursor(data: &[u8], pos: usize) -> Result<Cursor<'_>> {
+    data.get(pos..)
+        .map(|rest| Cursor::new(rest, WHAT))
+        .ok_or_else(|| malformed(WHAT, format!("offset {pos} runs past the end")))
+}
+
+fn relative(field: usize, delta: i32) -> Result<usize> {
+    field
+        .checked_add_signed(delta as isize)
+        .ok_or_else(|| malformed(WHAT, "offset overflows"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sprite_frame_reports_invalid_numbers_and_offsets() {
+        for (words, expected) in [
+            (
+                [f32::NAN.to_bits(), 0, 0],
+                "vtex sprite sheet: a value is not a number",
+            ),
+            (
+                [0, (-5_i32) as u32, 0],
+                "vtex sprite sheet: offset overflows",
+            ),
+            ([0, 9, 0], "vtex sprite sheet: offset 13 runs past the end"),
+        ] {
+            let bytes = words.map(u32::to_le_bytes).concat();
+            let error = frame(&bytes, 0, &mut 16, &mut Budget::default()).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 }

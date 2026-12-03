@@ -259,6 +259,14 @@ impl GroundLayerLook {
             let f = |key: &str, default: f32, label: &str| {
                 finite_float(material, key, default, "ground layer", label)
             };
+            let tint_a = v3(
+                &format!("g_vColorTint{i}"),
+                &format!("layer {i} primary tint"),
+            )?;
+            let tint_b = v3(
+                &format!("g_vColorTintB{i}"),
+                &format!("layer {i} secondary tint"),
+            )?;
             let scale = f(
                 &format!("g_flTexCoordScale{i}"),
                 1.0,
@@ -271,14 +279,8 @@ impl GroundLayerLook {
                 ));
             }
             *slot = Self {
-                tint_a: v3(
-                    &format!("g_vColorTint{i}"),
-                    &format!("layer {i} primary tint"),
-                )?,
-                tint_b: v3(
-                    &format!("g_vColorTintB{i}"),
-                    &format!("layer {i} secondary tint"),
-                )?,
+                tint_a,
+                tint_b,
                 scale,
                 rotation: f(
                     &format!("g_flTexCoordRotate{i}"),
@@ -425,5 +427,29 @@ fn finite_vec<const N: usize>(
         Some(v) if v[..N].iter().all(|c| c.is_finite()) => Ok(std::array::from_fn(|i| v[i])),
         Some(_) => Err(malformed(what, format!("non-finite {label}"))),
         None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv3::Value;
+
+    #[test]
+    fn ground_layer_reports_invalid_tint_before_invalid_scale() {
+        let mut material = Material::from_vmat(
+            "ground.vmat",
+            &Value::object([("m_shaderName", "multiblend.vfx")]),
+        )
+        .unwrap();
+        material
+            .vectors
+            .push(("g_vColorTint0".to_owned(), [f32::NAN; 4]));
+        material.floats.push(("g_flTexCoordScale0".to_owned(), 0.0));
+        let error = material.ground_layers().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ground layer: non-finite layer 0 primary tint"
+        );
     }
 }

@@ -2,7 +2,6 @@
 //! uncompressed in the container (no supercompression).
 
 use super::format::PixelFormat;
-use crate::bytes::Cursor;
 use crate::error::{Result, malformed};
 
 const WHAT: &str = "ktx2";
@@ -335,12 +334,12 @@ pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
     if !bytes.starts_with(&IDENTIFIER) {
         return Err(malformed(WHAT, "not a KTX2 file"));
     }
-    let mut head = Cursor::at(bytes, 12, WHAT)?;
-    let vk = head.u32()?;
-    head.u32()?; // typeSize
-    let (width, height) = (head.u32()?, head.u32()?);
-    head.take(12)?; // depth, layers, faces
-    let levels = head.u32()? as usize;
+    let word = |at| word_at(bytes, at).map(u32::from_le_bytes);
+    let long = |at| {
+        usize::try_from(u64::from_le_bytes(word_at(bytes, at)?))
+            .map_err(|_| malformed(WHAT, "cut short"))
+    };
+    let (vk, width, height, levels) = (word(12)?, word(20)?, word(24)?, word(40)? as usize);
     let (format, srgb) = format_of(vk).ok_or_else(|| malformed(WHAT, format!("format {vk}")))?;
     let plain = match format {
         PixelFormat::Bc4 | PixelFormat::R8 => PixelFormat::R8,
@@ -359,12 +358,10 @@ pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
     if decoded > MAX_DECODED {
         return Err(malformed(WHAT, format!("decodes to {decoded} bytes")));
     }
-    let mut table = Cursor::at(bytes, HEADER, WHAT)?;
     let mut mips = Vec::with_capacity(levels.max(1));
     for level in 0..levels.max(1) {
-        let offset = usize::try_from(table.u64()?).map_err(|_| malformed(WHAT, "cut short"))?;
-        let length = usize::try_from(table.u64()?).map_err(|_| malformed(WHAT, "cut short"))?;
-        table.u64()?; // uncompressedByteLength
+        let at = HEADER + 24 * level;
+        let (offset, length) = (long(at)?, long(at + 8)?);
         let data = offset
             .checked_add(length)
             .and_then(|end| bytes.get(offset..end))
@@ -397,6 +394,14 @@ pub fn to_plain(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(write(width, height, plain, encoding, &mips))
 }
 
+fn word_at<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N]> {
+    bytes
+        .get(at..)
+        .and_then(<[u8]>::first_chunk)
+        .copied()
+        .ok_or_else(|| malformed(WHAT, "cut short"))
+}
+
 /// The pixel format, and whether sRGB, of a `vkFormat` this crate writes.
 fn format_of(vk: u32) -> Option<(PixelFormat, bool)> {
     use PixelFormat as P;
@@ -420,7 +425,23 @@ fn format_of(vk: u32) -> Option<(PixelFormat, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Encoding, PixelFormat, write};
+    use super::{Encoding, HEADER, IDENTIFIER, PixelFormat, to_plain, write};
+
+    #[test]
+    fn plain_reader_uses_offset_and_length_without_requiring_the_unused_level_word() {
+        let expected = write(1, 1, PixelFormat::R8, Encoding::Linear, &[vec![9]]);
+        let mut input = expected[..HEADER + 16].to_vec();
+        input[HEADER..HEADER + 8].copy_from_slice(&12_u64.to_le_bytes());
+        assert_eq!(to_plain(&input).unwrap(), expected);
+    }
+
+    #[test]
+    fn plain_reader_reports_a_truncated_header() {
+        assert_eq!(
+            to_plain(&IDENTIFIER).unwrap_err().to_string(),
+            "ktx2: cut short"
+        );
+    }
 
     #[test]
     fn audit_plain_single_and_dual_channel_decoding_is_idempotent() {
