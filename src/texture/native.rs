@@ -1,6 +1,6 @@
 //! Typed Source 2 texture headers and native mip images.
 
-use super::convert::{Content, bc5_normal_z};
+use super::convert::{TextureContent, bc5_normal_z};
 use super::format::{PixelFormat, Stored, VTexFormat};
 use super::ktx2::Encoding;
 use super::rgba::{copy_blocks, decode_blocks, linear_to_srgb, srgb_to_linear, unorm8};
@@ -168,7 +168,7 @@ pub fn embedded_image(bytes: &[u8]) -> Result<Option<EmbeddedImage<'_>>> {
 pub struct VTex {
     meta: TextureMeta,
     format: PixelFormat,
-    content: Content,
+    content: TextureContent,
     levels: Vec<Vec<u8>>,
 }
 
@@ -185,7 +185,7 @@ impl VTex {
         let header = Header::from_resource_for_mips(resource, budget)?;
         let stored = Stored::from_format(header.meta.format)?;
         let (format, levels) = header.load_levels(resource.trailing(), stored, true, budget)?;
-        let content = Content::of(resource, stored, budget)?;
+        let content = TextureContent::of(resource, stored, budget)?;
         Ok(Self {
             meta: header.meta,
             format,
@@ -203,6 +203,12 @@ impl VTex {
     /// such as alpha in an A8 resource or intensity and alpha in IA88.
     pub fn pixel_format(&self) -> PixelFormat {
         self.format
+    }
+
+    /// What the channels of the stored texels represent. The mips are never unpacked: a caller
+    /// that uploads them as stored undoes the packing in its shader.
+    pub fn content(&self) -> TextureContent {
+        self.content
     }
 
     /// Borrows authored mip `level`, where zero is the largest.
@@ -360,7 +366,7 @@ impl<'a> TextureMip<'a> {
         let source = self.texture.meta.format;
         let content = self.texture.content;
         data.chunks_exact(format.block().2).map(move |pixel| {
-            if format == PixelFormat::Rgba8 && content != Content::Colour {
+            if format == PixelFormat::Rgba8 && content != TextureContent::Colour {
                 content
                     .unpack([pixel[0], pixel[1], pixel[2], pixel[3]])
                     .map(|v| f32::from(v) / 255.0)
@@ -376,7 +382,7 @@ pub(super) fn rgba8(
     data: &[u8],
     (w, h): (u32, u32),
     (format, source): (PixelFormat, VTexFormat),
-    content: Content,
+    content: TextureContent,
     normal: bool,
     transfer: fn(f32) -> f32,
 ) -> Result<Vec<u8>> {
@@ -407,7 +413,7 @@ pub(super) fn rgba8(
         }
         let convert = |pixel: [u8; 4]| {
             let [r, g, mut b, a] = content.unpack(pixel);
-            if normal && format == PixelFormat::Bc5 && content == Content::Colour {
+            if normal && format == PixelFormat::Bc5 && content == TextureContent::Colour {
                 b = bc5_normal_z(r, g);
             }
             [

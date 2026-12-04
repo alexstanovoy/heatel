@@ -13,9 +13,11 @@ const HEMI_OCT_ISO: &str = "Texture Compiler Version Mip HemiOctIsoRoughness_RG_
 const HEMI_OCT_ANISO: &str = "Texture Compiler Version Mip HemiOctAnisoRoughness";
 const ANISO_ROUGHNESS: &str = "Texture Compiler Version Mip AnisoRoughness_RG";
 
-/// What the stored channels represent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Content {
+/// What the stored channels of a texture represent, as its texture compiler packed them. A GPU
+/// shader undoes the packing when it samples the texture as stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TextureContent {
     /// Red, green, blue and alpha.
     Colour,
     /// Colour as luma in alpha, chroma in red and green, a scale in blue.
@@ -23,10 +25,13 @@ pub(super) enum Content {
     /// A normal's x in alpha and y in green.
     Normal,
     /// Hemi-octahedral tangent normal in RG, optionally with roughness in blue.
-    HemiOct { blue_to_alpha: bool },
+    HemiOct {
+        /// Whether the texture's blue (roughness) is the alpha of the unpacked texels.
+        blue_to_alpha: bool,
+    },
 }
 
-impl Content {
+impl TextureContent {
     /// What the texture compiler was told to do with the image, read from the resource's edit
     /// info: the description and compiler strings in the old `REDI` records or the new
     /// `RED2` KV3 list.
@@ -111,22 +116,22 @@ impl Processors {
         }
     }
 
-    fn content(&self, format: PixelFormat) -> Content {
+    fn content(&self, format: PixelFormat) -> TextureContent {
         // A roughness-only derivative inherits processors from the normal that produced it.
         if !self.roughness_only && (self.hemi_oct || self.hemi_roughness) {
-            return Content::HemiOct {
+            return TextureContent::HemiOct {
                 blue_to_alpha: self.hemi_roughness && format != PixelFormat::Bc5,
             };
         }
         if format == PixelFormat::Bc3 {
             if self.ycocg {
-                return Content::YCoCg;
+                return TextureContent::YCoCg;
             }
             if self.normal && !self.roughness_only {
-                return Content::Normal;
+                return TextureContent::Normal;
             }
         }
-        Content::Colour
+        TextureContent::Colour
     }
 
     fn read_legacy(&mut self, data: &[u8], budget: &mut Budget) -> Result<()> {

@@ -6,6 +6,10 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `VTex::content` and `TextureContent` tell how a texture compiler packed the channels (DXT5nm and hemi-octahedral normals, scaled YCoCg) of mips that `VTex` keeps as stored, for callers that upload block-compressed textures untouched and undo the packing in a shader.
+
 ### Changed
 
 - `ExportedTexture::to_ktx2` writes a Basis Universal UASTC companion image for `KHR_texture_basisu` and is available without `encode`. Use `Texture::to_ktx2` for direct native Vulkan export, or `ExportedTexture::to_native_ktx2` with `encode` for standalone images that need channel packing or BC compression.

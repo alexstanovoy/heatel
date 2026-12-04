@@ -11,6 +11,7 @@ mod sheet;
 pub(crate) mod uastc;
 mod vtex;
 
+pub use convert::TextureContent;
 pub use format::{PixelFormat, VTexFormat};
 pub use ktx2::{Encoding, to_plain as ktx2_to_plain};
 pub use native::{

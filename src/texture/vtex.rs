@@ -1,6 +1,6 @@
 use std::io::Cursor as IoCursor;
 
-use super::convert::Content;
+use super::convert::TextureContent;
 use super::format::{PixelFormat, Stored, VTexFormat};
 use super::ktx2::{self, Encoding};
 use super::native::{self, TextureFlags, TextureMeta};
@@ -68,8 +68,8 @@ impl Texture {
             return Err(malformed(WHAT, "a cube map, volume or array"));
         }
         let stored = Stored::from_format(meta.format)?;
-        let content = Content::of(resource, stored, budget)?;
-        if content != Content::Colour {
+        let content = TextureContent::of(resource, stored, budget)?;
+        if content != TextureContent::Colour {
             // A block-compressed normal may fit as stored but exceed the cap once unpacked.
             let mut total = 0usize;
             for level in 0..meta.mip_count {
@@ -83,7 +83,7 @@ impl Texture {
         }
         let (mut format, mut mips) =
             header.load_levels(resource.trailing(), stored, false, budget)?;
-        if content != Content::Colour {
+        if content != TextureContent::Colour {
             for (level, mip) in mips.iter_mut().enumerate() {
                 let [w, h, _] = meta.mip_dimensions(level as u8);
                 *mip = native::rgba8(mip, (w, h), (format, meta.format), content, false, |v| v)?;
@@ -302,7 +302,7 @@ impl Texture {
             &self.mips[level],
             (w, h),
             (self.format, self.source_format),
-            Content::Colour, // The 2D reader already unpacked compiler-specific channels.
+            TextureContent::Colour, // The 2D reader already unpacked compiler-specific channels.
             normal,
             |component| component,
         )
