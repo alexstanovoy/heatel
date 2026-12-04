@@ -21,9 +21,9 @@ pub use emitter::Emitter;
 pub use field::{Field, SetMethod};
 pub use function::{EndCap, FadeTimeModifiers, Function, Timing};
 pub use initializer::{
-    DistanceToCp, Epitrochoid, Hitbox, Initializer, NamedModelSequence, PlaceOnGround, Ring,
-    SkinnedSnapshotOptions, SnapshotAttribute, SnapshotIndexType, Sphere, TraceMiss,
-    TransformToVector, Warp, WithinBox,
+    Detail2Combo, DistanceToCp, Epitrochoid, Hitbox, Initializer, NamedModelSequence,
+    PlaceOnGround, Ring, SkinnedSnapshotOptions, SnapshotAttribute, SnapshotIndexType, Sphere,
+    StatusEffectInit, TraceMiss, TransformToVector, Warp, WithinBox,
 };
 pub use input::{Bias, Curve, FloatInput, Mapping, ParticleNoise, VectorInput};
 pub use models::{LockToBone, Models, OnModel};
@@ -42,7 +42,7 @@ pub use preview::{ControlPointConfig, ControlPointDriver, control_point_configur
 pub use read::MAX_CONTROL_POINT;
 pub use renderer::{
     Blend, ColorBlend, DeferredLight, DepthFeathering, LayerBlend, Look, Orientation, Projected,
-    Renderer, Ropes, Sprites, TextureChannels, TextureLayer, Trails,
+    Renderer, Ropes, Sprites, StatusEffectRenderer, TextureChannels, TextureLayer, Trails,
 };
 pub use system::{BOUNDS, Child, Constants, MAX_CHILDREN, MAX_PARTICLES, SLEEP_AFTER, System};
 pub use transform::{ControlPoint, Transform};

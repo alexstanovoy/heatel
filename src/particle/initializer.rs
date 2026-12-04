@@ -283,6 +283,8 @@ pub enum Initializer {
     },
     /// `C_INIT_CreateOnModel`: a position in the hitboxes of the model a control point carries.
     CreateOnModel(Box<OnModel>),
+    /// `C_INIT_StatusEffect`: hero material status-effect parameters.
+    StatusEffect(Box<StatusEffectInit>),
     /// A class this crate does not read.
     Unsupported(String),
     /// Positions from an authored root-skinned snapshot.
@@ -848,6 +850,7 @@ impl Initializer {
             "C_INIT_RandomNamedModelSequence" => {
                 Self::RandomNamedModelSequence(Box::new(named_model_sequence(obj)?))
             }
+            "C_INIT_StatusEffect" => Self::StatusEffect(Box::new(status_effect(obj)?)),
             other => Self::Unsupported(other.to_owned()),
         })
     }
@@ -863,6 +866,7 @@ impl Initializer {
                 Err(malformed(WHAT, "a snapshot subset name is too long"))
             }
             Self::RandomNamedModelSequence(sequence) => sequence.validate(),
+            Self::StatusEffect(status) => status.validate(),
             _ => Ok(()),
         }
     }
@@ -1414,6 +1418,136 @@ fn age_noise(obj: &Obj<'_>) -> Result<Initializer> {
         scale: obj.float("m_flNoiseScale", 1.0)?,
         scale_location: obj.float("m_flNoiseScaleLoc", 1.0)?,
         offset_location: obj.vec3("m_vecOffsetLoc", [0.0; 3])?,
+    })
+}
+
+/// How `C_INIT_StatusEffect`'s detail-2 texture blends onto the hero (`Detail2Combo_t`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum Detail2Combo {
+    /// Detail-2 blending is disabled.
+    #[default]
+    Off,
+    /// Additive detail-2 overlay.
+    Add,
+    /// Additive self-illuminated detail-2 overlay.
+    AddSelfIllum,
+    /// Modulate-2x detail-2 overlay.
+    Mod2x,
+    /// Multiplicative detail-2 overlay.
+    Mul,
+    /// Crossfade detail-2 overlay.
+    Crossfade,
+}
+
+const DETAIL2_COMBOS: [(&str, Detail2Combo); 7] = [
+    ("DETAIL_2_COMBO_UNINITIALIZED", Detail2Combo::Off),
+    ("DETAIL_2_COMBO_OFF", Detail2Combo::Off),
+    ("DETAIL_2_COMBO_ADD", Detail2Combo::Add),
+    ("DETAIL_2_COMBO_ADD_SELF_ILLUM", Detail2Combo::AddSelfIllum),
+    ("DETAIL_2_COMBO_MOD2X", Detail2Combo::Mod2x),
+    ("DETAIL_2_COMBO_MUL", Detail2Combo::Mul),
+    ("DETAIL_2_COMBO_CROSSFADE", Detail2Combo::Crossfade),
+];
+
+/// `C_INIT_StatusEffect`'s hero-material tint parameters.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct StatusEffectInit {
+    /// Blend weight of `m_pTextureColorWarp` (0..1).
+    pub color_warp_intensity: f32,
+    /// Blend mode for `m_pTextureDetail2`.
+    pub detail2_combo: Detail2Combo,
+    /// Blend factor for `m_pTextureDetail2`.
+    pub detail2_blend_factor: f32,
+    /// UV tiling scale for `m_pTextureDetail2`.
+    pub detail2_scale: f32,
+    /// Rim-light sRGB colour (0..1) when authored.
+    pub rim_light_color: Option<[f32; 3]>,
+    /// Rim-light intensity scale.
+    pub rim_light_scale: f32,
+    /// Specular sRGB colour (0..1) when authored.
+    pub specular_color: Option<[f32; 3]>,
+    /// Specular intensity scale.
+    pub specular_scale: f32,
+    /// Specular exponent override.
+    pub specular_exponent: f32,
+    /// Blend factor pushing specular mask toward full (0..1).
+    pub specular_blend_to_full: f32,
+    /// Blend factor pushing specular exponent mask toward full (0..1).
+    pub specular_exponent_blend_to_full: f32,
+    /// Blend factor pushing metalness mask toward full (0..1).
+    pub metalness_blend_to_full: f32,
+    /// Blend factor pushing self-illumination toward full (0..1).
+    pub self_illum_blend_to_full: f32,
+    /// Blend factor pushing diffuse warp toward full (0..1).
+    pub diffuse_warp_blend_to_full: f32,
+    /// Ambient light multiplier.
+    pub ambient_scale: f32,
+    /// Environment map reflection intensity.
+    pub env_map_intensity: f32,
+}
+
+impl StatusEffectInit {
+    fn validate(&self) -> Result<()> {
+        let scalars = [
+            self.color_warp_intensity,
+            self.detail2_blend_factor,
+            self.detail2_scale,
+            self.rim_light_scale,
+            self.specular_scale,
+            self.specular_exponent,
+            self.specular_blend_to_full,
+            self.specular_exponent_blend_to_full,
+            self.metalness_blend_to_full,
+            self.self_illum_blend_to_full,
+            self.diffuse_warp_blend_to_full,
+            self.ambient_scale,
+            self.env_map_intensity,
+        ];
+        if !scalars.iter().all(|v| v.is_finite())
+            || self
+                .rim_light_color
+                .is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+            || self
+                .specular_color
+                .is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+        {
+            return Err(malformed(WHAT, "a status effect value that is no number"));
+        }
+        Ok(())
+    }
+}
+
+fn status_effect(obj: &Obj<'_>) -> Result<StatusEffectInit> {
+    let rim_light_color = if obj.has("m_rimLightColor") {
+        Some(obj.color("m_rimLightColor", [0.0; 3])?)
+    } else {
+        None
+    };
+    let specular_color = if obj.has("m_specularColor") {
+        Some(obj.color("m_specularColor", [0.0; 3])?)
+    } else {
+        None
+    };
+    Ok(StatusEffectInit {
+        color_warp_intensity: obj.float("m_flColorWarpIntensity", 0.0)?,
+        detail2_combo: obj.choice_of("m_nDetail2Combo", &DETAIL2_COMBOS, 0)?,
+        detail2_blend_factor: obj.float("m_flDetail2BlendFactor", 0.0)?,
+        detail2_scale: obj.float("m_flDetail2Scale", 1.0)?,
+        rim_light_color,
+        rim_light_scale: obj.float("m_flRimLightScale", 0.0)?,
+        specular_color,
+        specular_scale: obj.float("m_flSpecularScale", 0.0)?,
+        specular_exponent: obj.float("m_flSpecularExponent", 0.0)?,
+        specular_blend_to_full: obj.float("m_flSpecularBlendToFull", 0.0)?,
+        specular_exponent_blend_to_full: obj.float("m_flSpecularExponentBlendToFull", 0.0)?,
+        metalness_blend_to_full: obj.float("m_flMetalnessBlendToFull", 0.0)?,
+        self_illum_blend_to_full: obj.float("m_flSelfIllumBlendToFull", 0.0)?,
+        diffuse_warp_blend_to_full: obj.float("m_flDiffuseWarpBlendToFull", 0.0)?,
+        ambient_scale: obj.float("m_flAmbientScale", 0.0)?,
+        env_map_intensity: obj.float("m_flEnvMapIntensity", 0.0)?,
     })
 }
 

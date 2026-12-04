@@ -58,6 +58,8 @@ impl Field {
     pub const PITCH: Self = Self(20);
     /// Normal (vector).
     pub const NORMAL: Self = Self(21);
+    /// Glow colour, 0..1 per channel (vector, used by status effects).
+    pub const GLOW_RGB: Self = Self(22);
     /// Second scratch float.
     pub const SCRATCH_FLOAT_1: Self = Self(26);
     /// Third scratch float.

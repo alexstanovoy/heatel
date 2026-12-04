@@ -33,6 +33,8 @@ pub enum Renderer {
         /// Added to the roll, in degrees.
         forward_degrees: f32,
     },
+    /// `C_OP_RenderStatusEffect`: model-wide material tint / color-warp / detail-2 overlay.
+    StatusEffect(Box<StatusEffectRenderer>),
     /// A class this crate does not read.
     Unsupported(String),
 }
@@ -393,6 +395,20 @@ impl Renderer {
                 }
                 Ok(())
             }
+            Self::StatusEffect(status) => {
+                for tex in [
+                    status.texture_color_warp.as_deref(),
+                    status.texture_detail2.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if tex.len() > MAX_NAME {
+                        return Err(malformed(WHAT, "a status effect texture path is too long"));
+                    }
+                }
+                Ok(())
+            }
             Self::Unsupported(_) => Ok(()),
         }
     }
@@ -662,6 +678,16 @@ impl Renderer {
             "C_OP_RenderScreenVelocityRotate" => Self::ScreenVelocityRotate {
                 forward_degrees: obj.float("m_flForwardDegrees", -90.0)?,
             },
+            "C_OP_RenderStatusEffect" => Self::StatusEffect(Box::new(StatusEffectRenderer {
+                texture_color_warp: obj
+                    .bounded_str("m_pTextureColorWarp", "a status effect texture path")?
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                texture_detail2: obj
+                    .bounded_str("m_pTextureDetail2", "a status effect texture path")?
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            })),
             other => Self::Unsupported(other.to_owned()),
         })
     }
@@ -676,9 +702,20 @@ impl Renderer {
             Self::DeferredLight(_)
             | Self::Models(_)
             | Self::ScreenVelocityRotate { .. }
+            | Self::StatusEffect(_)
             | Self::Unsupported(_) => None,
         }
     }
+}
+
+/// `C_OP_RenderStatusEffect`'s texture bindings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct StatusEffectRenderer {
+    /// 3D colour-warp LUT texture path (`m_pTextureColorWarp`).
+    pub texture_color_warp: Option<String>,
+    /// 2D detail-2 overlay texture path (`m_pTextureDetail2`).
+    pub texture_detail2: Option<String>,
 }
 
 fn deferred_light(obj: &Obj<'_>) -> Result<DeferredLight> {
