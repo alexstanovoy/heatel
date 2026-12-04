@@ -146,7 +146,19 @@ impl Model {
     /// Like [`read`](Self::read), charging decoded KV3 blocks, buffers and vertices to `budget`.
     pub fn read_in(resource: &Resource, budget: &mut Budget) -> Result<Self> {
         let (data, ctrl) = Self::decode_blocks(resource, budget)?;
-        Self::read_parts(resource, &data, &ctrl, None, None, budget)
+        let selection = MeshSelection::new(&data, None);
+        Self::read_parts(resource, &data, &ctrl, selection, None, budget)
+    }
+
+    /// Reads the most detailed embedded meshes for a caller that selects bodygroups itself.
+    pub fn read_all_bodygroups(resource: &Resource) -> Result<Self> {
+        let mut budget = Budget::with_limit("model", MAX_MODEL_BYTES);
+        let (data, ctrl) = Self::decode_blocks(resource, &mut budget)?;
+        let selection = MeshSelection {
+            group_defaults: None,
+            ..MeshSelection::new(&data, None)
+        };
+        Self::read_parts(resource, &data, &ctrl, selection, None, &mut budget)
     }
 
     pub(crate) fn decode_blocks(
@@ -176,7 +188,7 @@ impl Model {
             &resource,
             &data,
             &ctrl,
-            None,
+            MeshSelection::new(&data, None),
             Some(&mut |path, budget| {
                 crate::export::read_from_in(src, packages, path, budget).map(Some)
             }),
@@ -188,7 +200,7 @@ impl Model {
         resource: &Resource,
         data: &Value,
         ctrl: &Value,
-        names: Option<&[&str]>,
+        selection: MeshSelection<'_>,
         mut load_mesh: Option<&mut LoadMesh<'_>>,
         budget: &mut Budget,
     ) -> Result<Self> {
@@ -231,13 +243,12 @@ impl Model {
             ));
         }
         let bones = skeleton(data, budget)?;
-        let selected = MeshSelection::new(data, names);
         let remap = Remap::read(data, bones.len(), budget)?;
         for (i, embedded) in ctrl.array("embedded_meshes").iter().enumerate() {
             let index = number(embedded, &["m_nMeshIndex", "mesh_index"])
                 .and_then(|index| usize::try_from(index).ok())
                 .unwrap_or(i);
-            if !selected.includes(index, embedded_name(embedded)) {
+            if !selection.includes(index, embedded_name(embedded)) {
                 continue;
             }
             budget.slots::<Mesh>(1)?;
@@ -260,7 +271,7 @@ impl Model {
             for (index, path) in referenced_meshes(references) {
                 let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
                 let name = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-                if !selected.includes(index, name) {
+                if !selection.includes(index, name) {
                     continue;
                 }
                 if let Some((mesh, mesh_data)) = read_referenced(
@@ -301,7 +312,7 @@ fn mask_at(field: &Value, index: usize) -> Option<u64> {
     }
 }
 
-struct MeshSelection<'a> {
+pub(crate) struct MeshSelection<'a> {
     lod_masks: &'a Value,
     lod_bit: u64,
     group_masks: &'a Value,
@@ -310,7 +321,7 @@ struct MeshSelection<'a> {
 }
 
 impl<'a> MeshSelection<'a> {
-    fn new(data: &'a Value, names: Option<&'a [&'a str]>) -> Self {
+    pub(crate) fn new(data: &'a Value, names: Option<&'a [&'a str]>) -> Self {
         let lod_masks = data.get("m_refLODGroupMasks").unwrap_or(&Value::Null);
         let lods = if let Some(bytes) = lod_masks.as_blob() {
             u64::from(bytes.iter().fold(0, |all, &bits| all | bits))

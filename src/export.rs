@@ -8,7 +8,7 @@ use crate::budget::Budget;
 use crate::error::{Error, Result, malformed};
 use crate::gltf::{GltfOptions, write_glb_in};
 use crate::material::{Material, Pack};
-use crate::model::Model;
+use crate::model::{MeshSelection, Model};
 use crate::resource::Resource;
 use crate::source::Source;
 #[cfg(feature = "encode")]
@@ -193,7 +193,7 @@ pub fn export_model_in_group(
         &resource,
         &data,
         &ctrl,
-        meshes,
+        MeshSelection::new(&data, meshes),
         Some(
             &mut |path, budget| match read_from_in(src, packages, path, budget) {
                 Err(Error::NotFound(_)) if skeleton && !anims.is_empty() => Ok(None),

@@ -429,14 +429,21 @@ fn synthetic_wave3_model_default_body_group_controls_exported_draws() {
             "m_meshGroups",
             K::Arr(vec![s("kit_@0_#&light"), s("kit_@1_#&heavy")]),
         ),
-        ("m_refMeshGroupMasks", K::Arr(vec![K::UInt(1), K::UInt(2)])),
+        (
+            "m_refMeshGroupMasks",
+            K::Arr(vec![K::UInt(1), K::UInt(2), K::UInt(2)]),
+        ),
         ("m_nDefaultMeshGroupMask", K::UInt(1)),
-        ("m_refLODGroupMasks", K::Arr(vec![K::UInt(1), K::UInt(1)])),
+        (
+            "m_refLODGroupMasks",
+            K::Arr(vec![K::UInt(1), K::UInt(1), K::UInt(2)]),
+        ),
     ]);
     let descriptor = buffer(3, 12, 3, vec![layout_field("POSITION", 6, 0)]);
     let meshes = vec![
         embedded_mesh("light", descriptor.clone()),
-        embedded_mesh("heavy", descriptor),
+        embedded_mesh("heavy", descriptor.clone()),
+        embedded_mesh("heavy_low_detail", descriptor),
     ];
     let bytes = compiled_model(
         data,
@@ -445,6 +452,10 @@ fn synthetic_wave3_model_default_body_group_controls_exported_draws() {
         triangle_positions(),
     );
     let resource = Resource::parse(&bytes).expect("compiled model with body groups");
+    let all = Model::read_all_bodygroups(&resource).expect("embedded geometry in all bodygroups");
+    let all_names: Vec<_> = all.meshes.iter().map(|mesh| mesh.name.as_str()).collect();
+    assert_eq!(all_names, ["light", "heavy"]);
+
     let model = Model::read(&resource).expect("compiled embedded geometry");
     let (bytes, _) = write_glb(&model, &options(&HashMap::new(), &str::to_owned))
         .expect("model export selecting the authored defaults");
