@@ -41,8 +41,8 @@ pub use pre_emission::{
 pub use preview::{ControlPointConfig, ControlPointDriver, control_point_configurations};
 pub use read::MAX_CONTROL_POINT;
 pub use renderer::{
-    Blend, ColorBlend, DeferredLight, LayerBlend, Look, Orientation, Projected, Renderer, Ropes,
-    Sprites, TextureChannels, TextureLayer, Trails,
+    Blend, ColorBlend, DeferredLight, DepthFeathering, LayerBlend, Look, Orientation, Projected,
+    Renderer, Ropes, Sprites, TextureChannels, TextureLayer, Trails,
 };
 pub use system::{BOUNDS, Child, Constants, MAX_CHILDREN, MAX_PARTICLES, SLEEP_AFTER, System};
 pub use transform::{ControlPoint, Transform};

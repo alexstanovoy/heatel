@@ -59,6 +59,22 @@ pub enum Blend {
     Lighten,
 }
 
+/// Whether a renderer fades where it meets the scene's depth (`ParticleDepthFeatheringMode_t`).
+///
+/// The engine's default, the mode every renderer without the key has, is `Off`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum DepthFeathering {
+    /// Hard-edged where it meets the scene.
+    #[default]
+    Off,
+    /// Fades when the scene's depth is available (every desktop host has it).
+    Optional,
+    /// Fades, and asks the engine to keep the depth around for it.
+    Required,
+}
+
 /// How a card faces (`ParticleOrientationChoiceList_t`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -253,6 +269,17 @@ pub struct Look {
     /// keeps a card lying on the ground from sinking into it.
     #[cfg_attr(feature = "serde", serde(default = "no_depth_bias"))]
     pub depth_bias: FloatInput,
+    /// Whether the card fades into the scene where it meets it (`m_nFeatheringMode`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub feathering: DepthFeathering,
+    /// The distance from the scene's surface, along the view, at and below which a feathered card
+    /// is gone (`m_flFeatheringMinDist`).
+    #[cfg_attr(feature = "serde", serde(default = "feathering_min"))]
+    pub feathering_min_distance: FloatInput,
+    /// The distance from the scene's surface at and above which a feathered card is not faded
+    /// (`m_flFeatheringMaxDist`).
+    #[cfg_attr(feature = "serde", serde(default = "feathering_max"))]
+    pub feathering_max_distance: FloatInput,
 }
 
 impl Look {
@@ -280,7 +307,9 @@ impl Look {
         self.alpha_scale.validate()?;
         self.radius_scale.validate()?;
         self.color_scale.validate()?;
-        self.depth_bias.validate()
+        self.depth_bias.validate()?;
+        self.feathering_min_distance.validate()?;
+        self.feathering_max_distance.validate()
     }
 }
 
@@ -372,6 +401,21 @@ impl Renderer {
 #[cfg(feature = "serde")]
 fn no_depth_bias() -> FloatInput {
     FloatInput::Literal(0.0)
+}
+
+/// The engine's default `m_flFeatheringMinDist`.
+const FEATHERING_MIN_DISTANCE: f32 = 0.0;
+/// The engine's default `m_flFeatheringMaxDist`, read from `CBaseRendererSource2`'s constructor.
+const FEATHERING_MAX_DISTANCE: f32 = 15.0;
+
+#[cfg(feature = "serde")]
+fn feathering_min() -> FloatInput {
+    FloatInput::Literal(FEATHERING_MIN_DISTANCE)
+}
+
+#[cfg(feature = "serde")]
+fn feathering_max() -> FloatInput {
+    FloatInput::Literal(FEATHERING_MAX_DISTANCE)
 }
 
 /// `C_OP_RenderSprites`' parameters.
@@ -546,6 +590,18 @@ const BLENDS: [(&str, Blend); 7] = [
     ),
     ("PARTICLE_OUTPUT_BLEND_MODE_MOD2X", Blend::Mod2x),
     ("PARTICLE_OUTPUT_BLEND_MODE_LIGHTEN", Blend::Lighten),
+];
+
+const FEATHERINGS: [(&str, DepthFeathering); 3] = [
+    ("PARTICLE_DEPTH_FEATHERING_OFF", DepthFeathering::Off),
+    (
+        "PARTICLE_DEPTH_FEATHERING_ON_OPTIONAL",
+        DepthFeathering::Optional,
+    ),
+    (
+        "PARTICLE_DEPTH_FEATHERING_ON_REQUIRED",
+        DepthFeathering::Required,
+    ),
 ];
 
 const ORIENTATIONS: [(&str, Orientation); 6] = [
@@ -747,6 +803,17 @@ impl Look {
             orientation: obj.choice_of("m_nOrientationType", &ORIENTATIONS, 0)?,
             refract: obj.bool("m_bRefract", false)?,
             depth_bias: FloatInput::read(obj, "m_flDepthBias", 0.0)?,
+            feathering: obj.choice_of("m_nFeatheringMode", &FEATHERINGS, 0)?,
+            feathering_min_distance: FloatInput::read(
+                obj,
+                "m_flFeatheringMinDist",
+                FEATHERING_MIN_DISTANCE,
+            )?,
+            feathering_max_distance: FloatInput::read(
+                obj,
+                "m_flFeatheringMaxDist",
+                FEATHERING_MAX_DISTANCE,
+            )?,
         })
     }
 }
