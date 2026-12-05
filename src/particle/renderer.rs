@@ -254,6 +254,8 @@ pub struct Look {
     pub radius_scale: FloatInput,
     /// The colour's scale.
     pub color_scale: VectorInput,
+    /// How the colour scale combines with the particle's colour.
+    pub color_blend: ColorBlend,
     /// Drawn over everything, not hidden by what is in front.
     pub no_depth_test: bool,
     /// The sprite sheet's frames a second (or per lifetime, see `animate_in_fps`).
@@ -833,6 +835,7 @@ impl Look {
             alpha_scale: FloatInput::read(obj, "m_flAlphaScale", 1.0)?,
             radius_scale: FloatInput::read(obj, "m_flRadiusScale", 1.0)?,
             color_scale: VectorInput::read(obj, "m_vecColorScale", [1.0; 3])?,
+            color_blend: obj.choice_of("m_nColorBlendType", &COLOR_BLENDS, 0)?,
             no_depth_test: obj.bool("m_bDisableZBuffering", false)?,
             animation_rate: obj.float("m_flAnimationRate", 0.1)?,
             animate_in_fps: obj.bool("m_bAnimateInFPS", false)?,
