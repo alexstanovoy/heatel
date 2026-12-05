@@ -346,6 +346,19 @@ pub enum Operator {
     },
     /// `C_OP_MovementPlaceOnGround`: particles kept on the ground below them.
     MovementPlaceOnGround(Box<GroundMovement>),
+    /// `C_OP_MovementMaintainOffset`: the particles of a system stand in a row, one offset apart,
+    /// centred on where they are as a whole: the particle `i` of `n` at
+    /// `((n - 1) / 2 - i) * offset` from the middle of their positions, and the same from the
+    /// middle of their previous ones, which carries the whole row along with the motion of its
+    /// mean.
+    MovementMaintainOffset {
+        /// Between one particle and the next.
+        offset: [f32; 3],
+        /// The offset is turned with this control point; none leaves it in world axes.
+        control_point: Option<ControlPoint>,
+        /// The offset is times the particle's radius.
+        radius_scale: bool,
+    },
     /// `C_OP_InheritFromParentParticles`: an attribute copied from the parent system's
     /// particles.
     InheritFromParentParticles {
@@ -1115,6 +1128,11 @@ impl Operator {
             "C_OP_DistanceToCP" | "C_OP_DistanceToTransform" if !obj.bool("m_bLOS", false)? => {
                 Self::DistanceToTransform(Box::new(distance_to_transform(obj)?))
             }
+            "C_OP_MovementMaintainOffset" => Self::MovementMaintainOffset {
+                offset: obj.vec3("m_vecOffset", [0.0; 3])?,
+                control_point: obj.optional_control_point("m_nCP", -1)?,
+                radius_scale: obj.bool("m_bRadiusScale", false)?,
+            },
             "C_OP_MovementPlaceOnGround" => {
                 Self::MovementPlaceOnGround(Box::new(ground_movement(obj)?))
             }

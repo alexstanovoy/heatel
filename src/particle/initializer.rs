@@ -297,6 +297,17 @@ pub enum Initializer {
     CreateOnModel(Box<OnModel>),
     /// `C_INIT_StatusEffect`: hero material status-effect parameters.
     StatusEffect(Box<StatusEffectInit>),
+    /// `C_INIT_SequenceFromCP`: the sprite sheet sequence from the components of a control
+    /// point, which spell a message. The particles of one batch take the component with the
+    /// highest index that still holds a value of one or more, least significant digit first:
+    /// sequence `10 * component + digit`. A particle left over keeps the system's sequence, or
+    /// is killed.
+    SequenceFromCp {
+        /// The control point whose vector spells the message.
+        control_point: ControlPoint,
+        /// The particles beyond what the message spells are killed.
+        kill_unused: bool,
+    },
     /// A class this crate does not read.
     Unsupported(String),
     /// Positions from an authored root-skinned snapshot.
@@ -870,6 +881,13 @@ impl Initializer {
                 Self::RandomNamedModelSequence(Box::new(named_model_sequence(obj)?))
             }
             "C_INIT_StatusEffect" => Self::StatusEffect(Box::new(status_effect(obj)?)),
+            // The game can also lay the batch out in a row; no stock system asks it to.
+            "C_INIT_SequenceFromCP" if obj.vec3("m_vecOffset", [0.0; 3])? == [0.0; 3] => {
+                Self::SequenceFromCp {
+                    control_point: obj.control_point("m_nCP", 1)?,
+                    kill_unused: obj.bool("m_bKillUnused", false)?,
+                }
+            }
             other => Self::Unsupported(other.to_owned()),
         })
     }
