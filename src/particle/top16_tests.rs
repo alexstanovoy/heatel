@@ -806,7 +806,7 @@ fn legacy_random_initializers_keep_source_field_range_and_exponent() {
                 min: 2.0,
                 max: 6.0,
                 bias: Some(super::Bias {
-                    exponential: true,
+                    kind: super::BiasKind::Exponential,
                     parameter: -1.0
                 }),
                 varying: false,

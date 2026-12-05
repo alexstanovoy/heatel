@@ -25,7 +25,7 @@ pub use initializer::{
     PlaceOnGround, Ring, SkinnedSnapshotOptions, SnapshotAttribute, SnapshotIndexType, Sphere,
     StatusEffectInit, TraceMiss, TransformToVector, Warp, WithinBox,
 };
-pub use input::{Bias, Curve, FloatInput, Mapping, ParticleNoise, VectorInput};
+pub use input::{Bias, BiasKind, Curve, FloatInput, Mapping, ParticleNoise, VectorInput};
 pub use models::{LockToBone, Models, OnModel};
 pub use noise::{CreationNoise, CurlNoise, DirectionNoise, NoiseEmitter};
 pub use operator::{

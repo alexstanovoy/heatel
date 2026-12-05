@@ -136,10 +136,22 @@ impl Default for ParticleNoise {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Bias {
-    /// Exponential rather than standard (gain).
-    pub exponential: bool,
+    /// The curve.
+    pub kind: BiasKind,
     /// The bias parameter, -1..1.
     pub parameter: f32,
+}
+
+/// The curve of a bias (`PF_BIAS_TYPE_...`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum BiasKind {
+    /// Pushes the values toward one end.
+    Standard,
+    /// Pushes the values toward the ends, or toward the middle.
+    Gain,
+    /// A power of the value.
+    Exponential,
 }
 
 /// How an input's raw value becomes its value (`PF_MAP_TYPE_...`).
@@ -610,7 +622,11 @@ impl Bias {
             "PF_BIAS_TYPE_EXPONENTIAL",
         ];
         Ok(Self {
-            exponential: obj.choice("m_nBiasType", &kinds, 0)? == 2,
+            kind: match obj.choice("m_nBiasType", &kinds, 0)? {
+                1 => BiasKind::Gain,
+                2 => BiasKind::Exponential,
+                _ => BiasKind::Standard,
+            },
             parameter: obj.float("m_flBiasParameter", 0.0)?,
         })
     }

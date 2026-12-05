@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{Result, malformed};
 
 use super::field::{Field, SetMethod};
-use super::input::{Bias, FloatInput, VectorInput};
+use super::input::{Bias, BiasKind, FloatInput, VectorInput};
 use super::models::{OnModel, set_name};
 use super::noise::CreationNoise;
 use super::path::SequentialPath;
@@ -1020,7 +1020,7 @@ fn legacy_init_float(
                 1.0 - e.max(0.0)
             };
             Some(Bias {
-                exponential: true,
+                kind: BiasKind::Exponential,
                 parameter,
             })
         } else {

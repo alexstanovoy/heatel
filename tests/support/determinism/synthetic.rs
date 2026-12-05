@@ -4,7 +4,7 @@ use heatel::export::ExportedTexture;
 use heatel::keyvalues;
 use heatel::kv3;
 use heatel::panorama::{self, SourceKind};
-use heatel::particle::{FloatInput, Initializer, Snapshot, System};
+use heatel::particle::{BiasKind, FloatInput, Initializer, Snapshot, System};
 use heatel::sound::{Sound, SoundFormat};
 use heatel::texture::{Encoding, Role, Texture, VTexFormat};
 use heatel::{Budget, Resource, SliceSource, Vpk};
@@ -222,7 +222,7 @@ fn particles() -> Outputs {
                 "random",
                 min.to_bits(),
                 max.to_bits(),
-                bias.map(|b| (b.exponential, b.parameter.to_bits())),
+                bias.map(|b| (b.kind == BiasKind::Exponential, b.parameter.to_bits())),
                 varying,
                 sign_flip
             ]),
