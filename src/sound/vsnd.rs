@@ -397,6 +397,12 @@ impl<'a> Info<'a> {
         if matches!(codec, Codec::Pcm(bits) if bits != 8 && bits != 16) {
             return Err(malformed(WHAT, "PCM that is not 8 or 16 bits"));
         }
+        // The first layout has no loop end, and its compiler wrote 0 into the loop start of every
+        // MP3 clip (27 442 of them in build 6997, 26 767 of them voice lines; none holds -1 or a
+        // later start, as a PCM clip of the same layout does). A loop that begins at the first
+        // frame and never ends cannot be told from that, so it is no loop.
+        let loop_start =
+            loop_start.filter(|&start| start > 0 || version > 1 || !matches!(codec, Codec::Mp3));
         Ok(Self {
             codec,
             rate,
@@ -536,6 +542,81 @@ mod tests {
             file[40..44].copy_from_slice(&value.to_le_bytes());
             assert!(Sound::parse(&file, &mut Budget::default()).is_err());
         }
+    }
+
+    /// A sound without audio samples that is described by a `DATA` block: of version 1 (the first
+    /// layout) with a PCM or an MP3 stream, or of version 4 with PCM; `loop_end` is only read by
+    /// version 4.
+    fn data_sound(version: u16, mp3: bool, loop_start: i32, loop_end: i32) -> Vec<u8> {
+        let packed = match (version, mp3) {
+            (4, _) => 8000u32 | 1 << 24,
+            (_, true) => 2 | 44100 << 14,
+            (_, false) => 1 | 16 << 2 | 1 << 7 | 8000 << 14,
+        };
+        let size = if mp3 { 4 } else { 0 };
+        let words = [
+            packed,
+            loop_start as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            size,
+            0,
+            0,
+            0,
+            loop_end as u32,
+        ];
+        let mut file = 76u32.to_le_bytes().to_vec();
+        file.extend(12u16.to_le_bytes());
+        file.extend(version.to_le_bytes());
+        file.extend([8u32, 1].into_iter().flat_map(u32::to_le_bytes));
+        file.extend(b"DATA");
+        file.extend([8u32, 48].into_iter().flat_map(u32::to_le_bytes));
+        file.extend(words.into_iter().flat_map(u32::to_le_bytes));
+        if mp3 {
+            file.extend([0xFF, 0xFB, 0x90, 0xC4]);
+        }
+        file
+    }
+
+    fn loop_points(file: &[u8]) -> (Option<u32>, Option<u32>) {
+        let sound = Sound::parse(file, &mut Budget::default()).unwrap();
+        (sound.loop_start(), sound.loop_end())
+    }
+
+    #[test]
+    fn first_layout_mp3_loop_start_zero_is_the_compilers_no_loop() {
+        assert_eq!(loop_points(&data_sound(1, true, 0, 0)), (None, None));
+    }
+
+    #[test]
+    fn first_layout_mp3_loop_start_after_the_first_frame_is_a_loop() {
+        assert_eq!(loop_points(&data_sound(1, true, 120, 0)), (Some(120), None));
+    }
+
+    #[test]
+    fn first_layout_pcm_loop_start_zero_is_a_loop_from_the_first_frame() {
+        assert_eq!(loop_points(&data_sound(1, false, 0, 0)), (Some(0), None));
+    }
+
+    #[test]
+    fn first_layout_pcm_loop_start_minus_one_is_no_loop() {
+        assert_eq!(loop_points(&data_sound(1, false, -1, 0)), (None, None));
+    }
+
+    #[test]
+    fn version_four_loop_from_the_first_frame_keeps_its_end() {
+        assert_eq!(
+            loop_points(&data_sound(4, false, 0, 99)),
+            (Some(0), Some(99))
+        );
+    }
+
+    #[test]
+    fn version_four_loop_start_minus_one_is_no_loop() {
+        assert_eq!(loop_points(&data_sound(4, false, -1, 0)), (None, Some(0)));
     }
 
     #[test]

@@ -11,6 +11,10 @@ All notable changes to this crate are documented here. The format follows
 - `Model::hitbox_bounds` gives the box a game picks a compiled model by: the union of the hitboxes of its default set, carried into the model's own space by their bones at rest. `Resource::kv3_blocks_in` decodes every block of a kind, as a model with several embedded meshes has several `MDAT`.
 - `VTex::content` and `TextureContent` tell how a texture compiler packed the channels (DXT5nm and hemi-octahedral normals, scaled YCoCg) of mips that `VTex` keeps as stored, for callers that upload block-compressed textures untouched and undo the packing in a shader.
 
+### Fixed
+
+- `Sound::loop_start` no longer reports a loop for an MP3 sound of the first `vsnd` layout that starts it at the first frame: that layout has no loop end, and its compiler wrote 0 into the loop start of every MP3 clip (27 442 of build 6997, 26 767 of them voice lines), so a player that repeated what loops repeated each of those lines forever. A PCM sound of that layout, and a later start, still read as loops.
+
 ### Changed
 
 - `C_OP_SetChildControlPoints` and `C_OP_SetControlPointsToParticle` that turn their points by the particle's normal (`m_nOrientation`, `m_nOrientationMode`) read as `Operator::Unsupported`, as the ones that set a parent's points did: `ControlPointsFromParticles::orientation` always means the velocity.
