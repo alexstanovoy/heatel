@@ -724,7 +724,7 @@ impl ScalingValue {
             .unwrap_or(1)
             .max(1);
         let growth = self.attribute("hero_levelup").and_then(finite)?;
-        Some(growth * (level.saturating_sub(1) / interval) as f64)
+        Some(growth * (level / interval) as f64)
     }
 }
 
@@ -1702,6 +1702,32 @@ mod tests {
             &context,
         );
         assert_eq!(plain(&rendered), "Gains 20 / 20% damage.");
+    }
+
+    #[test]
+    fn hero_levelup_adds_its_growth_once_per_whole_interval_of_hero_levels() {
+        let localization = br#""DOTA_Tooltip_ability_leaf" "Leaf""#;
+        let hero = br#""DOTAHeroes" { "npc_dota_hero_example" {
+            "Ability1" "leaf"
+            "AbilityDefinitions" { "leaf" { "AbilityValues" {
+                "every_level" { "value" "3.45" "hero_levelup" "+0.05" }
+                "every_third" { "value" "24" "hero_levelup" "2" "levelup_interval" "3" }
+            } } }
+        } }"#;
+        let catalog = TooltipCatalog::read(localization, b"", &[hero]).unwrap();
+        let leaf = catalog.ability("leaf").unwrap();
+        let resolve = |name: &str, level: usize| {
+            let context = Context {
+                hero_level: Some(level),
+                ..Context::default()
+            };
+            leaf.value(name).unwrap().resolve(&context)
+        };
+        // Dota shows 3.75% for Static Field at hero level 6 and 28% for Hunter in the Night.
+        assert!((resolve("every_level", 6)[0] - 3.75).abs() < 1e-9);
+        assert_eq!(resolve("every_third", 6), [28.0]);
+        assert_eq!(resolve("every_third", 5), [26.0]);
+        assert_eq!(resolve("every_third", 2), [24.0]);
     }
 
     #[test]
