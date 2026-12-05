@@ -1153,7 +1153,7 @@ fn epitrochoid(obj: &Obj<'_>) -> Result<Epitrochoid> {
     })
 }
 
-fn transform_to_vector(obj: &Obj<'_>) -> Result<TransformToVector> {
+pub(super) fn transform_to_vector(obj: &Obj<'_>) -> Result<TransformToVector> {
     // Before `vpcf46` the transform was the control point `m_nCPInput`, and a local frame the
     // control point `m_nLocalSpaceCP` when set.
     let local = if obj.has("m_LocalSpaceTransform") {

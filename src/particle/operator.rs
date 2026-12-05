@@ -9,7 +9,7 @@ use crate::kv3::Value;
 
 use super::field::{Field, SetMethod};
 use super::function::FadeTimeModifiers;
-use super::initializer::TraceMiss;
+use super::initializer::{TraceMiss, TransformToVector};
 use super::input::{FloatInput, VectorInput};
 use super::models::{LockToBone, model_control_point, set_name};
 use super::noise::CurlNoise;
@@ -168,6 +168,51 @@ pub enum Operator {
     },
     /// `C_OP_OscillateVector`: a vector attribute oscillates.
     OscillateVector(Box<Oscillate>),
+    /// `C_OP_OscillateVectorSimple`: a vector attribute oscillates with the system's age, with the
+    /// one rate and frequency of every particle.
+    OscillateVectorSimple {
+        /// The attribute.
+        field: Field,
+        /// The rate per axis.
+        rate: [f32; 3],
+        /// The frequency per axis.
+        frequency: [f32; 3],
+        /// The phase's multiplier.
+        multiplier: f32,
+        /// The phase's offset.
+        offset: f32,
+    },
+    /// `C_OP_ClampVector`: a vector attribute held within bounds per axis.
+    ClampVector {
+        /// The attribute.
+        field: Field,
+        /// The least corner.
+        min: [f32; 3],
+        /// The largest corner.
+        max: [f32; 3],
+    },
+    /// `C_OP_LerpVector`: a vector attribute moves toward a value over a time window.
+    LerpVector {
+        /// The attribute.
+        field: Field,
+        /// The target value.
+        target: [f32; 3],
+        /// Start and end of the window.
+        time: [f32; 2],
+    },
+    /// `C_OP_LerpEndCapVector`: a vector attribute moves to a value over a time from the end cap
+    /// on.
+    LerpEndCapVector {
+        /// The attribute.
+        field: Field,
+        /// The value it moves to.
+        output: [f32; 3],
+        /// The time it takes.
+        lerp_time: f32,
+    },
+    /// `C_OP_RemapTransformToVector` (`C_OP_RemapCPtoVector` before `vpcf46`): a vector attribute
+    /// from a transform's position, remapped per axis, each step.
+    RemapTransformToVector(Box<TransformToVector>),
     /// `C_OP_VectorNoise`: a vector attribute from noise at the particle's position.
     VectorNoise {
         /// The attribute.
@@ -1254,6 +1299,31 @@ impl Operator {
                 additive: obj.bool("m_bAdditive", false)?,
             },
             "C_OP_OscillateVector" => Self::OscillateVector(Box::new(oscillate(obj)?)),
+            "C_OP_OscillateVectorSimple" => Self::OscillateVectorSimple {
+                field: obj.field("m_nField", Field::POSITION)?,
+                rate: obj.vec3("m_Rate", [0.0; 3])?,
+                frequency: obj.vec3("m_Frequency", [1.0; 3])?,
+                multiplier: obj.float("m_flOscMult", 2.0)?,
+                offset: obj.float("m_flOscAdd", 0.5)?,
+            },
+            "C_OP_ClampVector" => Self::ClampVector {
+                field: obj.field("m_nFieldOutput", Field::POSITION)?,
+                min: obj.vec3("m_vecOutputMin", [0.0; 3])?,
+                max: obj.vec3("m_vecOutputMax", [1.0; 3])?,
+            },
+            "C_OP_LerpVector" => Self::LerpVector {
+                field: obj.field("m_nFieldOutput", Field::POSITION)?,
+                target: obj.vec3("m_vecOutput", [0.0; 3])?,
+                time: obj.float_pair("m_flStartTime", 0.0, "m_flEndTime", 1.0)?,
+            },
+            "C_OP_LerpEndCapVector" => Self::LerpEndCapVector {
+                field: obj.field("m_nFieldOutput", Field::POSITION)?,
+                output: obj.vec3("m_vecOutput", [0.0; 3])?,
+                lerp_time: obj.float("m_flLerpTime", 1.0)?,
+            },
+            "C_OP_RemapTransformToVector" | "C_OP_RemapCPtoVector" => Self::RemapTransformToVector(
+                Box::new(super::initializer::transform_to_vector(obj)?),
+            ),
             // The points turn to the particle's velocity; one that turns by its normal or its
             // rotation (`m_nOrientation`, `m_nOrientationMode`), or is set on a parent, is not read.
             "C_OP_SetChildControlPoints" if !obj.has("m_nOrientation") => {

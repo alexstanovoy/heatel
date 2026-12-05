@@ -54,3 +54,5 @@ pub use snapshot::{
 
 #[cfg(test)]
 mod top16_tests;
+#[cfg(test)]
+mod vector_operator_tests;
