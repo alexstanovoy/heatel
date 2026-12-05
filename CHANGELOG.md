@@ -12,6 +12,7 @@ All notable changes to this crate are documented here. The format follows
 
 ### Changed
 
+- `C_OP_SetChildControlPoints` and `C_OP_SetControlPointsToParticle` that turn their points by the particle's normal (`m_nOrientation`, `m_nOrientationMode`) read as `Operator::Unsupported`, as the ones that set a parent's points did: `ControlPointsFromParticles::orientation` always means the velocity.
 - `ExportedTexture::to_ktx2` writes a Basis Universal UASTC companion image for `KHR_texture_basisu` and is available without `encode`. Use `Texture::to_ktx2` for direct native Vulkan export, or `ExportedTexture::to_native_ktx2` with `encode` for standalone images that need channel packing or BC compression.
 - `Sound::loop_start` and `Sound::loop_end` expose authored loop metadata. PCM WAV exports carry a `smpl` chunk when the loop fits the sample stream. `SoundEvent` literals now require `volume_range`, and both `SoundEvent` and `SoundPlayback` expose authored range endpoints there.
 - Converter revision 31 refreshes cached GLBs, their companion textures, and exported WAV files.

@@ -616,3 +616,45 @@ fn renderer_depth_bias_and_end_cap_states() {
         "{refused}"
     );
 }
+
+#[test]
+fn control_points_from_particles_are_unread_when_they_turn_by_anything_but_velocity() {
+    let operator = |class: &str, fields: Vec<(&'static str, K)>| {
+        system(with_op("m_Operators", class, fields)).operators[0]
+            .class
+            .clone()
+    };
+    for class in [
+        "C_OP_SetChildControlPoints",
+        "C_OP_SetControlPointsToParticle",
+    ] {
+        let velocity = operator(class, vec![("m_bSetOrientation", K::Bool(true))]);
+        assert!(
+            !matches!(velocity, Operator::Unsupported(_)),
+            "{class} turning by velocity is read"
+        );
+    }
+    assert_eq!(
+        operator(
+            "C_OP_SetChildControlPoints",
+            vec![
+                ("m_bSetOrientation", K::Bool(true)),
+                ("m_nOrientation", s("PARTICLE_ORIENTATION_NORMAL")),
+            ],
+        ),
+        Operator::Unsupported("C_OP_SetChildControlPoints".to_owned())
+    );
+    assert_eq!(
+        operator(
+            "C_OP_SetControlPointsToParticle",
+            vec![
+                ("m_bSetOrientation", K::Bool(true)),
+                (
+                    "m_nOrientationMode",
+                    s("PARTICLE_ORIENTATION_SET_FROM_NORMAL")
+                ),
+            ],
+        ),
+        Operator::Unsupported("C_OP_SetControlPointsToParticle".to_owned())
+    );
+}

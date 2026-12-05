@@ -1254,8 +1254,14 @@ impl Operator {
                 additive: obj.bool("m_bAdditive", false)?,
             },
             "C_OP_OscillateVector" => Self::OscillateVector(Box::new(oscillate(obj)?)),
-            "C_OP_SetChildControlPoints" => Self::SetChildControlPoints(from_particles(obj)?),
-            "C_OP_SetControlPointsToParticle" if !obj.has("m_nSetParent") => {
+            // The points turn to the particle's velocity; one that turns by its normal or its
+            // rotation (`m_nOrientation`, `m_nOrientationMode`), or is set on a parent, is not read.
+            "C_OP_SetChildControlPoints" if !obj.has("m_nOrientation") => {
+                Self::SetChildControlPoints(from_particles(obj)?)
+            }
+            "C_OP_SetControlPointsToParticle"
+                if !obj.has("m_nSetParent") && !obj.has("m_nOrientationMode") =>
+            {
                 Self::SetControlPointsToParticle(from_particles(obj)?)
             }
             "C_OP_SetPerChildControlPoint" => per_child(obj)?,
