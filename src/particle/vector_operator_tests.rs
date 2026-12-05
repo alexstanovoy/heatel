@@ -1,6 +1,6 @@
 use crate::kv3::{Document, Object, Value};
 
-use super::{Field, Operator, System};
+use super::{Field, Initializer, Operator, System};
 
 fn operator(class: &str, members: &[(&str, Value)]) -> Operator {
     let mut function = Object::from([("_class", class)]);
@@ -135,4 +135,33 @@ fn remap_control_point_to_vector_reads_as_an_operator_with_the_initializers_rang
     assert_eq!(remap.field, Field::HITBOX_OFFSET_POSITION);
     assert_eq!(remap.input, [[-1.0; 3], [2.0, 1.0, 2.0]]);
     assert_eq!(remap.output, [[-1.0, 0.0, -1.0], [2.0, 1.0, 2.0]]);
+}
+
+#[test]
+fn random_vector_component_reads_its_field_component_and_bounds() {
+    let function = Object::from([
+        ("_class", Value::from("C_INIT_RandomVectorComponent")),
+        ("m_nFieldOutput", 21.into()),
+        ("m_nComponent", 2.into()),
+        ("m_flMin", 21.0f32.into()),
+        ("m_flMax", 22.0f32.into()),
+    ]);
+    let root = Object::from([("m_Initializers", Value::from([function]))]);
+    let mut system = System::from_document(&Document {
+        format: [0; 16],
+        root: root.into(),
+    })
+    .expect("a system with one initializer");
+    let Initializer::RandomVectorComponent {
+        field,
+        component,
+        min,
+        max,
+    } = system.initializers.remove(0).class
+    else {
+        panic!("expected a random vector component");
+    };
+    assert_eq!(field, Field::NORMAL);
+    assert_eq!(component, 2);
+    assert_eq!((min, max), (21.0, 22.0));
 }

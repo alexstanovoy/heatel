@@ -63,6 +63,18 @@ pub enum Initializer {
         /// The share.
         percent: f32,
     },
+    /// `C_INIT_RandomVectorComponent`: one component of a vector attribute drawn between two
+    /// values.
+    RandomVectorComponent {
+        /// The attribute.
+        field: Field,
+        /// The component: 0..2 for X, Y, Z.
+        component: u8,
+        /// The least value.
+        min: f32,
+        /// The largest value.
+        max: f32,
+    },
     /// `C_INIT_CreateWithinSphere(Transform)`: a position in a shell about a transform and a
     /// velocity out of it.
     CreateWithinSphere(Box<Sphere>),
@@ -729,6 +741,13 @@ impl Initializer {
             },
             "C_INIT_RandomYawFlip" => Self::RandomYawFlip {
                 percent: obj.float("m_flPercent", 0.5)?,
+            },
+            "C_INIT_RandomVectorComponent" => Self::RandomVectorComponent {
+                field: obj.field("m_nFieldOutput", Field::POSITION)?,
+                component: u8::try_from(obj.int_clamped("m_nComponent", 0, 0, 2)?)
+                    .unwrap_or_default(),
+                min: obj.float("m_flMin", 0.0)?,
+                max: obj.float("m_flMax", 1.0)?,
             },
             "C_INIT_CreateWithinSphere" | "C_INIT_CreateWithinSphereTransform" => {
                 Self::CreateWithinSphere(Box::new(sphere(obj, format)?))
