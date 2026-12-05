@@ -66,6 +66,10 @@ impl Field {
     pub const SCRATCH_FLOAT_2: Self = Self(27);
     /// Second scratch vector.
     pub const SCRATCH_VECTOR_2: Self = Self(30);
+    /// The first extra number a shader reads.
+    pub const SHADER_EXTRA_DATA_1: Self = Self(39);
+    /// The second extra number a shader reads.
+    pub const SHADER_EXTRA_DATA_2: Self = Self(40);
     /// The index of the parent's particle a particle was made from.
     pub const PARENT_PARTICLE_INDEX: Self = Self(33);
     /// How much forces move the particle.
