@@ -8,6 +8,7 @@ All notable changes to this crate are documented here. The format follows
 
 ### Added
 
+- `Model::hitbox_bounds` gives the box a game picks a compiled model by: the union of the hitboxes of its default set, carried into the model's own space by their bones at rest. `Resource::kv3_blocks_in` decodes every block of a kind, as a model with several embedded meshes has several `MDAT`.
 - `VTex::content` and `TextureContent` tell how a texture compiler packed the channels (DXT5nm and hemi-octahedral normals, scaled YCoCg) of mips that `VTex` keeps as stored, for callers that upload block-compressed textures untouched and undo the packing in a shader.
 
 ### Changed

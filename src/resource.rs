@@ -179,6 +179,24 @@ impl<'a> Resource<'a> {
         }))
     }
 
+    /// Every block of `kind` as KV3, in file order: a model with several embedded meshes has one
+    /// `MDAT` for each. A block with an unsupported encoding is an error in its place.
+    pub fn kv3_blocks_in(&self, kind: &[u8; 4], budget: &mut Budget) -> Vec<Result<kv3::Document>> {
+        self.blocks
+            .iter()
+            .filter(|block| &block.kind == kind)
+            .map(|block| {
+                let bytes = self.bytes(block)?;
+                parse_kv3_block(bytes, budget).unwrap_or_else(|| {
+                    Err(malformed(
+                        "resource KV3",
+                        format!("{} block has an unsupported encoding", kind_name(kind)),
+                    ))
+                })
+            })
+            .collect()
+    }
+
     /// The `DATA` block as a tree: binary or text KV3, an `NTRO`-described struct, or a
     /// version-one resource manifest or choreography list. `None` when a tree encoding is unavailable.
     pub fn data(&self) -> Option<Result<Value>> {

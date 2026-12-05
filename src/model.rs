@@ -10,7 +10,9 @@ pub(crate) use rig::bone_indices;
 pub use rig::{AttachmentInfluence, ModelRig, WeightedAttachment, default_wearables};
 
 use crate::budget::Budget;
-use crate::coords::{SCALE, bone_to_gltf, finite, rotate, unit_rotation, valid_bone_scale};
+use crate::coords::{
+    SCALE, bone_to_gltf, bounds, finite, multiply, rotate, unit_rotation, valid_bone_scale,
+};
 use crate::error::{Error, Result, malformed};
 use crate::face::{MorphSet, Target};
 use crate::kv3::{self, Value};
@@ -148,6 +150,24 @@ impl Model {
         let (data, ctrl) = Self::decode_blocks(resource, budget)?;
         let selection = MeshSelection::new(&data, None);
         Self::read_parts(resource, &data, &ctrl, selection, None, budget)
+    }
+
+    /// The box Dota picks the model by: the union of the hitboxes of its default hitbox set, in
+    /// the model's own Source space (inches) with the skeleton at rest. `None` for a model that
+    /// has no hitboxes.
+    pub fn hitbox_bounds(resource: &Resource) -> Result<Option<[[f32; 3]; 2]>> {
+        let mut budget = Budget::with_limit("model hitboxes", MAX_MODEL_BYTES);
+        let data = resource
+            .data_in(&mut budget)
+            .ok_or_else(|| malformed("model", "no DATA"))??;
+        let bones = source_skeleton(&data, &mut budget)?;
+        for document in resource.kv3_blocks_in(b"MDAT", &mut budget) {
+            let hitboxes = default_hitboxes(&document?.root);
+            if let Some(bounds) = hitbox_union(&bones, &hitboxes) {
+                return Ok(Some(bounds));
+            }
+        }
+        Ok(None)
     }
 
     /// Reads the most detailed embedded meshes for a caller that selects bodygroups itself.
@@ -295,6 +315,81 @@ impl Model {
             attachments,
         })
     }
+}
+
+/// A hitbox as the model's mesh data states it: the bone that carries it and its box in that
+/// bone's space.
+struct Hitbox {
+    bone: String,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+/// The hitboxes of a mesh data block's set named `default`, else of its first set.
+fn default_hitboxes(data: &Value) -> Vec<Hitbox> {
+    let sets = data.array("m_hitboxsets");
+    let set = sets
+        .iter()
+        .find(|set| {
+            set.get("value")
+                .and_then(|value| value.str_field("m_name"))
+                .is_some_and(|name| name == "default")
+        })
+        .or_else(|| sets.first());
+    let Some(value) = set.map(|set| set.get("value").unwrap_or(set)) else {
+        return Vec::new();
+    };
+    value
+        .array("m_HitBoxes")
+        .iter()
+        .filter_map(|hitbox| {
+            Some(Hitbox {
+                bone: hitbox.str_field("m_sBoneName")?.to_owned(),
+                min: floats::<3>(hitbox.get("m_vMinBounds")).ok()?,
+                max: floats::<3>(hitbox.get("m_vMaxBounds")).ok()?,
+            })
+        })
+        .collect()
+}
+
+/// The bounds of every hitbox carried into the model's space by its bone at rest.
+fn hitbox_union(bones: &[SourceBone], hitboxes: &[Hitbox]) -> Option<[[f32; 3]; 2]> {
+    // Parents come before their children, so each bone's place in the model is its parent's
+    // place carrying its own rest pose.
+    let mut places: Vec<([f32; 3], [f32; 4], f32)> = Vec::with_capacity(bones.len());
+    for bone in bones {
+        let (origin, turn, scale) = bone
+            .parent
+            .and_then(|parent| places.get(parent).copied())
+            .unwrap_or(([0.0; 3], [0.0, 0.0, 0.0, 1.0], 1.0));
+        let offset = rotate(turn, bone.position.map(|value| value * scale));
+        places.push((
+            std::array::from_fn(|axis| origin[axis] + offset[axis]),
+            multiply(turn, bone.rotation),
+            scale * bone.scale,
+        ));
+    }
+    let mut corners = Vec::with_capacity(hitboxes.len() * 8);
+    for hitbox in hitboxes {
+        // A hitbox on a bone the model lacks has nothing to stand on and is left out.
+        let Some(index) = bones.iter().position(|bone| bone.name == hitbox.bone) else {
+            continue;
+        };
+        let (origin, turn, scale) = places[index];
+        for corner in 0..8 {
+            let local: [f32; 3] = std::array::from_fn(|axis| {
+                let bound = if corner >> axis & 1 == 0 {
+                    hitbox.min[axis]
+                } else {
+                    hitbox.max[axis]
+                };
+                bound * scale
+            });
+            let carried = rotate(turn, local);
+            corners.push(std::array::from_fn(|axis| origin[axis] + carried[axis]));
+        }
+    }
+    bounds(&corners)
 }
 
 fn mask(value: &Value) -> Option<u64> {
@@ -1063,6 +1158,59 @@ fn draw_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bone(name: &str, parent: Option<usize>, rotation: [f32; 4]) -> SourceBone {
+        SourceBone {
+            name: name.to_owned(),
+            parent,
+            position: [0.0; 3],
+            rotation,
+            scale: 1.0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn hitbox_union_turns_a_y_up_box_into_a_z_up_one_by_the_root_bone() {
+        let quarter_about_x = std::f32::consts::FRAC_1_SQRT_2;
+        let bones = [
+            bone("root", None, [quarter_about_x, 0.0, 0.0, quarter_about_x]),
+            bone("tower", Some(0), [0.0, 0.0, 0.0, 1.0]),
+        ];
+        let hitboxes = [Hitbox {
+            bone: "tower".to_owned(),
+            min: [-63.0, 18.0, -46.0],
+            max: [62.0, 249.0, 47.0],
+        }];
+        let [min, max] = hitbox_union(&bones, &hitboxes).expect("a hitbox on a known bone");
+        let near = |value: f32, expected: f32| (value - expected).abs() < 1e-3;
+        assert!(near(min[2], 18.0) && near(max[2], 249.0), "{min:?} {max:?}");
+        assert!(near(min[0], -63.0) && near(max[0], 62.0), "{min:?} {max:?}");
+        assert!(near(min[1], -47.0) && near(max[1], 46.0), "{min:?} {max:?}");
+    }
+
+    #[test]
+    fn hitbox_union_leaves_out_a_hitbox_whose_bone_the_model_lacks() {
+        let bones = [bone("root", None, [0.0, 0.0, 0.0, 1.0])];
+        let on = |name: &str, max: f32| Hitbox {
+            bone: name.to_owned(),
+            min: [0.0; 3],
+            max: [max; 3],
+        };
+        let hitboxes = [on("missing", 100.0), on("root", 1.0)];
+        assert_eq!(hitbox_union(&bones, &hitboxes), Some([[0.0; 3], [1.0; 3]]));
+    }
+
+    #[test]
+    fn hitbox_union_is_none_when_no_hitbox_names_a_bone() {
+        let bones = [bone("root", None, [0.0, 0.0, 0.0, 1.0])];
+        let hitboxes = [Hitbox {
+            bone: "missing".to_owned(),
+            min: [0.0; 3],
+            max: [1.0; 3],
+        }];
+        assert_eq!(hitbox_union(&bones, &hitboxes), None);
+    }
 
     fn model() -> Model {
         let call = |material: &str| Primitive {
