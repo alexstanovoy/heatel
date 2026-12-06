@@ -68,6 +68,14 @@ fn operator(class: &str, members: &[(&str, Value)]) -> Operator {
         .class
 }
 
+fn pre_emission(class: &str, members: &[(&str, Value)]) -> PreEmission {
+    read(PRE_EMISSION, class, members)
+        .expect(class)
+        .pre_emission
+        .remove(0)
+        .class
+}
+
 fn initializer(class: &str, members: &[(&str, Value)]) -> Initializer {
     read(INITIALIZERS, class, members)
         .expect(class)
@@ -866,4 +874,63 @@ fn simplex_inputs_preserve_sampling_scale_octaves_and_mapping() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn selective_children_take_the_first_from_a_control_point_and_run_one_by_default() {
+    let class = "C_OP_SelectivelyEnableChildren";
+    let PreEmission::SelectivelyEnableChildren {
+        group,
+        first_child,
+        count,
+        play_end_cap,
+        destroy_immediately,
+    } = pre_emission(class, &[("m_nFirstChild", cp_component(2, 0))])
+    else {
+        panic!("selective children")
+    };
+    assert_eq!(group, 0);
+    let FloatInput::ControlPointComponent {
+        control_point,
+        component,
+        mapping,
+    } = first_child
+    else {
+        panic!("first child input")
+    };
+    assert_eq!(
+        (control_point.index(), component, mapping),
+        (2, 0, Mapping::Direct)
+    );
+    assert_eq!(count, FloatInput::Literal(1.0));
+    assert!(!play_end_cap);
+    assert!(!destroy_immediately);
+}
+
+#[test]
+fn selective_children_keep_their_group_range_and_stop_flags() {
+    let PreEmission::SelectivelyEnableChildren {
+        group,
+        first_child,
+        count,
+        play_end_cap,
+        destroy_immediately,
+    } = pre_emission(
+        "C_OP_SelectivelyEnableChildren",
+        &[
+            ("m_nChildGroupID", 3.into()),
+            ("m_nFirstChild", literal(4.0)),
+            ("m_nNumChildrenToEnable", literal(2.0)),
+            ("m_bPlayEndcapOnStop", true.into()),
+            ("m_bDestroyImmediately", true.into()),
+        ],
+    )
+    else {
+        panic!("selective children")
+    };
+    assert_eq!(group, 3);
+    assert_eq!(first_child, FloatInput::Literal(4.0));
+    assert_eq!(count, FloatInput::Literal(2.0));
+    assert!(play_end_cap);
+    assert!(destroy_immediately);
 }

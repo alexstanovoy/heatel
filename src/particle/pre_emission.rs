@@ -72,6 +72,22 @@ pub enum PreEmission {
         /// The orientation is taken too.
         orientation: bool,
     },
+    /// `C_OP_SelectivelyEnableChildren`: only `count` children of a group run, from the
+    /// `first_child`-th of the group on (the children are counted in the order the system lists
+    /// them). A system that holds a child per item chooses by a control point which one the
+    /// game's item uses.
+    SelectivelyEnableChildren {
+        /// The children's group.
+        group: i32,
+        /// The first child that runs, counted from zero within the group.
+        first_child: FloatInput,
+        /// How many children run.
+        count: FloatInput,
+        /// A child that stops plays its end cap.
+        play_end_cap: bool,
+        /// A child that stops takes its particles with it.
+        destroy_immediately: bool,
+    },
     /// `C_OP_SetCPOrientationToPointAtCP`: a control point turned to face another.
     SetCpOrientationToPointAtCp {
         /// The control point faced.
@@ -501,6 +517,13 @@ impl PreEmission {
                     orientation: obj.bool("m_bSetOrientation", false)?,
                 }
             }
+            "C_OP_SelectivelyEnableChildren" => Self::SelectivelyEnableChildren {
+                group: obj.int_in("m_nChildGroupID", 0, -1, 1 << 16)? as i32,
+                first_child: FloatInput::read(obj, "m_nFirstChild", 0.0)?,
+                count: FloatInput::read(obj, "m_nNumChildrenToEnable", 1.0)?,
+                play_end_cap: obj.bool("m_bPlayEndcapOnStop", false)?,
+                destroy_immediately: obj.bool("m_bDestroyImmediately", false)?,
+            },
             "C_OP_SetCPOrientationToPointAtCP" => Self::SetCpOrientationToPointAtCp {
                 input: obj.control_point("m_nInputCP", 1)?,
                 output: obj.control_point("m_nOutputCP", 0)?,
