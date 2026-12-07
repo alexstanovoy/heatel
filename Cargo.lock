@@ -1137,6 +1137,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "heatel_dota"
+version = "0.2.3"
+dependencies = [
+ "heatel",
+ "serde_json",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

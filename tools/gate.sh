@@ -49,23 +49,23 @@ repeat_pins() {
     local run
     for run in 2 3; do
         echo "Pin process $run of 3 (synthetic)"
-        cargo test --profile test-release --all-features --test determinism_pins || return
+        cargo test --workspace --profile test-release --all-features --test determinism_pins || return
         echo "Pin process $run of 3 (Dota and Source2Viewer)"
-        cargo test --release --all-features --test determinism_pins -- --ignored || return
+        cargo test --workspace --release --all-features --test determinism_pins -- --ignored || return
     done
 }
 
 step ignored-audit tools/ignored_audit.sh
 step fuzz-check fuzz/fuzz.sh check
-step clippy cargo clippy --all-targets --all-features -- -D warnings
-step test cargo test --profile test-release --all-features
+step clippy cargo clippy --workspace --all-targets --all-features -- -D warnings
+step test cargo test --workspace --profile test-release --all-features
 if ! has_install; then
     echo "GATE-FAIL install-tests (no Dota 2 install: the ignored tests that read it cannot run)"
     exit 1
 fi
 step s2v-verify tools/fetch_s2v_fixtures.sh --verify
-step install-tests cargo test --release --all-features -- --ignored
+step install-tests cargo test --workspace --release --all-features -- --ignored
 step determinism-pins repeat_pins
 step deny cargo deny check
-step fmt cargo fmt --check
+step fmt cargo fmt --all --check
 echo "GATE-OK"

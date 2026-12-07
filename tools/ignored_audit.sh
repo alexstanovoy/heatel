@@ -9,8 +9,8 @@ cd "$here"
 bad=0
 while IFS= read -r file; do
     case "$file" in
-        tests/determinism_pins.rs) ;; # install-tests plus two additional runs after s2v-verify
-        src/*.rs | tests/*.rs) ;;   # cargo test -- --ignored runs library and integration tests
+        tests/determinism_pins.rs | crates/heatel_dota/tests/determinism_pins.rs) ;; # install-tests plus two additional runs after s2v-verify
+        src/*.rs | src/*/*.rs | tests/*.rs | crates/heatel_dota/src/*.rs | crates/heatel_dota/src/*/*.rs | crates/heatel_dota/tests/*.rs) ;; # cargo test --workspace -- --ignored runs library and integration tests
         *) echo "ignored_audit: $file has ignored tests that no gate step runs"; bad=1 ;;
     esac
 done < <(git ls-files '*.rs' | xargs grep -l '#\[ignore')

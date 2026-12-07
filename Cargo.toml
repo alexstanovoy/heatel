@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/heatel_dota"]
+exclude = ["fuzz"]
+
 [package]
 name = "heatel"
 version = "0.2.3"

@@ -1,0 +1,29 @@
+[package]
+name = "heatel_dota"
+version = "0.2.3"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Dota 2 file parsers built on heatel: scripts, shops, portraits, items_game, raw tooltips, GridNav, map lighting, surfaces, materials, animation events and sound opvars."
+repository = "https://github.com/alexstanovoy/heatel"
+readme = "README.md"
+keywords = ["dota2", "source2", "valve", "vpk", "keyvalues"]
+categories = ["parser-implementations", "game-development"]
+
+[features]
+default = []
+# Forward `serde::Serialize` for underlying `heatel` KV3 and particle types.
+serde = ["heatel/serde"]
+
+[dependencies]
+heatel = { path = "../..", default-features = false }
+
+[dev-dependencies]
+serde_json = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
