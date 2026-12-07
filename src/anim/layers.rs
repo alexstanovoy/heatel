@@ -412,7 +412,7 @@ fn animation_info(value: &Value, budget: &mut Budget, events: &mut usize) -> Res
         activity_entries: activity_entries(value, budget)?,
         frames: frames(value),
         fps: frame_rate(value),
-        events: read_events(value, events)?,
+        events: read_events(value, events, budget)?,
     })
 }
 

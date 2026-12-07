@@ -187,32 +187,38 @@ impl Kv {
             .map(|(_, condition)| condition.as_str())
     }
 
-    pub(crate) fn children(&self) -> &[(String, Kv)] {
+    /// A block's keys and values in file order, or an empty slice for a string value.
+    pub fn children(&self) -> &[(String, Kv)] {
         self.block().unwrap_or_default()
     }
 
-    pub(crate) fn children_of(&self, key: &str) -> &[(String, Kv)] {
+    /// The children of child block `key`, or an empty slice when `key` is absent or not a block.
+    pub fn children_of(&self, key: &str) -> &[(String, Kv)] {
         self.get(key).map_or(&[], Self::children)
     }
 
-    pub(crate) fn trimmed(&self, key: &str) -> Option<&str> {
+    /// The trimmed string value of child `key`, or `None` when absent or a block.
+    pub fn trimmed(&self, key: &str) -> Option<&str> {
         self.get(key)?.as_str().map(str::trim)
     }
 
-    pub(crate) fn nonempty(&self, key: &str) -> Option<&str> {
+    /// The trimmed non-empty string value of child `key`.
+    pub fn nonempty(&self, key: &str) -> Option<&str> {
         self.trimmed(key).filter(|value| !value.is_empty())
     }
 
-    pub(crate) fn is_truthy(value: &str) -> bool {
+    /// Whether a KeyValues flag string is truthy (`"1"` or ASCII case-insensitive `"true"`).
+    pub fn is_truthy(value: &str) -> bool {
         value == "1" || value.eq_ignore_ascii_case("true")
     }
 
-    pub(crate) fn flag(&self, key: &str) -> bool {
+    /// Whether child `key` holds a truthy string flag (`"1"` or `"true"`).
+    pub fn flag(&self, key: &str) -> bool {
         self.trimmed(key).is_some_and(Self::is_truthy)
     }
 
     /// Visits every nested block under `self` in depth-first file order.
-    pub(crate) fn walk_blocks<'a>(
+    pub fn walk_blocks<'a>(
         &'a self,
         mut visit: impl FnMut(&'a str, &'a Kv) -> Result<()>,
     ) -> Result<()> {

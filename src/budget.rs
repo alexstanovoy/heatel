@@ -46,12 +46,12 @@ impl Budget {
     }
 
     /// The budget of one decoded document, its errors naming `what`.
-    pub(crate) fn named(what: &'static str) -> Self {
+    pub fn named(what: &'static str) -> Self {
         Self::with_limit(what, MAX_TREE_BYTES)
     }
 
-    /// A budget of `limit` bytes.
-    pub(crate) fn with_limit(what: &'static str, limit: usize) -> Self {
+    /// A budget of `limit` bytes, its errors naming `what`.
+    pub fn with_limit(what: &'static str, limit: usize) -> Self {
         Self {
             what,
             limit,
@@ -62,6 +62,33 @@ impl Budget {
     /// The bytes charged so far.
     pub fn spent(&self) -> usize {
         self.limit - self.left
+    }
+
+    /// Charges `count` slots of `T`, as a collection reserving them takes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the byte count overflows or exceeds the remaining budget.
+    pub fn charge_slots<T>(&mut self, count: usize) -> Result<()> {
+        self.slots::<T>(count)
+    }
+
+    /// Charges a string allocation of `bytes` plus per-allocation overhead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fewer bytes remain in the budget.
+    pub fn charge_string(&mut self, bytes: usize) -> Result<()> {
+        self.string_of(bytes)
+    }
+
+    /// Returns an owned copy of `text`, charging its bytes plus allocation overhead first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if fewer bytes remain in the budget.
+    pub fn copy_str(&mut self, text: &str) -> Result<String> {
+        self.copy(text)
     }
 
     /// Charges `count` slots of `T`, as a list reserving them takes.

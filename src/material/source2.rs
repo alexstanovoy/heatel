@@ -4,7 +4,7 @@ use crate::error::{Result, malformed};
 use crate::kv3::Value;
 use crate::{Budget, Resource};
 
-use super::look::shader_stem;
+use super::shader_stem;
 use super::vmat::param_entries;
 
 /// The authored `DATA` of a compiled Source 2 material.

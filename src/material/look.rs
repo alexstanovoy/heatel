@@ -3,6 +3,7 @@
 
 use serde_json::{Value as Json, json};
 
+use super::shader_stem;
 use super::vmat::Material;
 use crate::error::{Result, malformed};
 use crate::texture::Texture;
@@ -396,10 +397,6 @@ pub fn sample_fresnel_lut(texture: &Texture) -> Result<[[u8; 3]; FRESNEL_LUT_POI
         *entry = [pixel[0], pixel[1], pixel[2]];
     }
     Ok(table)
-}
-
-pub(super) fn shader_stem(shader: &str) -> &str {
-    shader.rsplit_once('.').map_or(shader, |(stem, _)| stem)
 }
 
 fn finite_float(

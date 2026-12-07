@@ -3,6 +3,8 @@
 
 mod keys;
 
+pub use keys::EntityKeyTable;
+
 use std::borrow::Cow;
 
 use crate::budget::Budget;
@@ -35,21 +37,53 @@ impl EntityLump {
 
     /// [`Self::read`] within a caller-supplied budget for DATA and the entity projection.
     pub fn read_in(resource: &Resource, budget: &mut Budget) -> Result<Self> {
+        Self::read_in_with_keys_opt(resource, None, budget)
+    }
+
+    /// Like [`Self::read`], resolving binary entity key tokens through `keys`.
+    pub fn read_with_keys(resource: &Resource, keys: &EntityKeyTable) -> Result<Self> {
+        Self::read_in_with_keys(resource, keys, &mut Budget::named(WHAT))
+    }
+
+    /// Like [`Self::read_in`], resolving binary entity key tokens through `keys`.
+    pub fn read_in_with_keys(
+        resource: &Resource,
+        keys: &EntityKeyTable,
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        Self::read_in_with_keys_opt(resource, Some(keys), budget)
+    }
+
+    fn read_in_with_keys_opt(
+        resource: &Resource,
+        keys: Option<&EntityKeyTable>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
         let data = resource
             .data_in(budget)
             .ok_or_else(|| malformed(WHAT, "no DATA"))??;
-        Self::from_data(data, budget)
+        Self::from_data_with_keys(data, keys, budget)
     }
 
     /// Moves the entity values and connections out of a decoded `DATA` block.
-    pub(crate) fn from_data(mut data: Value, budget: &mut Budget) -> Result<Self> {
+    pub(crate) fn from_data(data: Value, budget: &mut Budget) -> Result<Self> {
+        Self::from_data_with_keys(data, None, budget)
+    }
+
+    /// Moves the entity values and connections out of a decoded `DATA` block, resolving binary
+    /// field tokens through `keys` when supplied.
+    pub(crate) fn from_data_with_keys(
+        mut data: Value,
+        keys: Option<&EntityKeyTable>,
+        budget: &mut Budget,
+    ) -> Result<Self> {
         let rows = take(&mut data, "m_entityKeyValues")
             .and_then(Value::into_array)
             .unwrap_or_default();
         budget.slots::<Value>(rows.len())?;
         let mut entities = Vec::with_capacity(rows.len());
         for row in rows {
-            if let Some(entity) = entity_values(row, budget)? {
+            if let Some(entity) = entity_values(row, keys, budget)? {
                 entities.push(entity);
             }
         }
@@ -82,7 +116,11 @@ fn take(value: &mut Value, key: &str) -> Option<Value> {
     value.as_object_mut()?.remove(key)
 }
 
-fn entity_values(mut row: Value, budget: &mut Budget) -> Result<Option<Value>> {
+fn entity_values(
+    mut row: Value,
+    keys: Option<&EntityKeyTable>,
+    budget: &mut Budget,
+) -> Result<Option<Value>> {
     let mut values =
         match take(&mut row, "keyValues3Data").and_then(|mut kv3| take(&mut kv3, "values")) {
             Some(values) => values,
@@ -94,7 +132,7 @@ fn entity_values(mut row: Value, budget: &mut Budget) -> Result<Option<Value>> {
                 else {
                     return Ok(None);
                 };
-                Value::Object(read_binary(&binary, budget)?)
+                Value::Object(read_binary(&binary, keys, budget)?)
             }
         };
     let connection_name = "m_connections";
@@ -129,7 +167,7 @@ fn binary_payload<'a>(value: &'a Value, budget: &mut Budget) -> Result<Option<Co
     Ok(Some(Cow::Owned(bytes)))
 }
 
-fn read_binary(bytes: &[u8], budget: &mut Budget) -> Result<Object> {
+fn read_binary(bytes: &[u8], keys: Option<&EntityKeyTable>, budget: &mut Budget) -> Result<Object> {
     let mut cursor = Cursor::new(bytes, WHAT);
     let version = cursor.u32()?;
     if version != 1 {
@@ -160,7 +198,7 @@ fn read_binary(bytes: &[u8], budget: &mut Budget) -> Result<Object> {
     let mut values = Object::with_capacity(fields);
     for _ in 0..fields {
         let hash = cursor.u32()?;
-        let key = keys::name(hash, budget)?;
+        let key = keys::name(hash, keys, budget)?;
         let value = read_field(&mut cursor, budget)?;
         values.push(key, value);
     }

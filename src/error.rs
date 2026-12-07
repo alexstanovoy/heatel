@@ -51,9 +51,16 @@ pub enum Error {
 /// A result of this crate's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-pub(crate) fn malformed(what: &'static str, detail: impl Into<String>) -> Error {
-    Error::Malformed {
-        what,
-        detail: detail.into(),
+impl Error {
+    /// Constructs [`Error::Malformed`] for reader `what` with a specific `detail` message.
+    pub fn malformed(what: &'static str, detail: impl Into<String>) -> Self {
+        Self::Malformed {
+            what,
+            detail: detail.into(),
+        }
     }
+}
+
+pub(crate) fn malformed(what: &'static str, detail: impl Into<String>) -> Error {
+    Error::malformed(what, detail)
 }

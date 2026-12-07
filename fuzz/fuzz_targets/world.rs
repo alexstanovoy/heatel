@@ -27,6 +27,7 @@ fuzz_target!(|data: &[u8]| {
         let options = WorldOptions {
             band,
             exclude: &["tree_"],
+            layered_shaders: &[],
             scene: "w",
             bin_uri: "w.bin",
             texture_uri: &uri,

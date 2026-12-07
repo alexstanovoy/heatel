@@ -171,11 +171,53 @@ impl WorldDescriptors {
     ) -> Result<Self> {
         let mut load = |file: &str, budget: &mut Budget| data_in(src, packages, file, budget);
         let world = load(path, budget)?.ok_or_else(|| Error::NotFound(path.to_owned()))?;
-        let lumps = active_entity_lumps_from_world(&world, budget, &mut load)?;
-        let environment = WorldEnvironment::from_lumps_in(&lumps, budget)?;
+        let lumps = active_entity_lumps_from_world(&world, None, budget, &mut load)?;
+        Self::from_world_data_and_lumps(src, packages, &world, &lumps, budget)
+    }
+
+    /// Reads world descriptors using entity lumps already loaded by the caller (for example via
+    /// [`active_entity_lumps_with_keys`](super::active_entity_lumps_with_keys)), avoiding reading
+    /// the entity lumps a second time.
+    pub fn from_world_and_lumps(
+        src: &(impl Source + ?Sized),
+        packages: &[&Vpk],
+        world: &str,
+        lumps: &[EntityLump],
+    ) -> Result<Self> {
+        Self::from_world_and_lumps_in(
+            src,
+            packages,
+            world,
+            lumps,
+            &mut Budget::named("world descriptors"),
+        )
+    }
+
+    /// Like [`Self::from_world_and_lumps`], charging scene and descriptor storage to `budget`.
+    pub fn from_world_and_lumps_in(
+        src: &(impl Source + ?Sized),
+        packages: &[&Vpk],
+        path: &str,
+        lumps: &[EntityLump],
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let world = data_in(src, packages, path, budget)?
+            .ok_or_else(|| Error::NotFound(path.to_owned()))?;
+        Self::from_world_data_and_lumps(src, packages, &world, lumps, budget)
+    }
+
+    fn from_world_data_and_lumps(
+        src: &(impl Source + ?Sized),
+        packages: &[&Vpk],
+        world: &Value,
+        lumps: &[EntityLump],
+        budget: &mut Budget,
+    ) -> Result<Self> {
+        let mut load = |file: &str, budget: &mut Budget| data_in(src, packages, file, budget);
+        let environment = WorldEnvironment::from_lumps_in(lumps, budget)?;
         let mut geometry = WorldGeometry::default();
-        geometry.read_nodes(&world, &lumps, &mut load, budget)?;
-        let particles = geometry.read_entities(&lumps, budget)?;
+        geometry.read_nodes(world, lumps, &mut load, budget)?;
+        let particles = geometry.read_entities(lumps, budget)?;
         surface::resolve(&mut geometry, src, packages, budget)?;
         Ok(Self {
             environment,

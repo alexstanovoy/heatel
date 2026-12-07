@@ -145,6 +145,7 @@ fn world(pins: &mut Pins, install: &Install) {
     let options = WorldOptions {
         band: None,
         exclude: &[],
+        layered_shaders: &["multiblend.vfx", "water_dota.vfx"],
         scene: "creeptests",
         bin_uri: "creeptests.bin",
         texture_uri: &|path| format!("{path}.png"),

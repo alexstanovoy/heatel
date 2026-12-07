@@ -902,6 +902,7 @@ fn end_to_end_budget_is_shared_across_readers_and_exporters() {
     let wopts = WorldOptions {
         band: None,
         exclude: &[],
+        layered_shaders: &[],
         scene: "w",
         bin_uri: "w.bin",
         texture_uri: &uri,

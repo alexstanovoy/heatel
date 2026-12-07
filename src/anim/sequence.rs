@@ -7,7 +7,7 @@ use super::clip::{block, listing};
 use crate::budget::Budget;
 use crate::coords::finite;
 use crate::error::{Result, malformed};
-use crate::kv3::Value;
+use crate::kv3::{Flag, FlaggedValue, Value};
 use crate::resource::Resource;
 
 /// Most sequences a model has (the largest hero here has about 700).
@@ -145,8 +145,9 @@ pub enum EventData {
         /// Off (true) or on.
         suppress: bool,
     },
-    /// Any other event (cloth, footstep dust, ...): only its name and moment are read.
-    Other,
+    /// Any other event (cloth, footstep dust, game-specific events, ...): carries the raw
+    /// `m_EventData` value when present.
+    Other(Option<Value>),
 }
 
 /// The sequences of the model `resource`, in the order the model lists them (its sequences,
@@ -176,7 +177,7 @@ pub fn read_sequences(resource: &Resource) -> Result<Vec<Sequence>> {
             Some(seq) => (seq.get("m_flags"), seq.get("m_activityArray")),
             None => (desc.get("m_flags"), desc.get("m_activityArray")),
         };
-        let own = read_events(desc, &mut events)?;
+        let own = read_events(desc, &mut events, &mut budget)?;
         budget.slots::<Sequence>(1)?;
         out.push(Sequence {
             name: budget.copy(name)?,
@@ -282,74 +283,126 @@ pub(super) fn check_activity_count(entries: &[Value]) -> Result<()> {
     Ok(())
 }
 
-/// The events of an animation, charged to `total`, sorted by frame (stably).
-pub(super) fn read_events(desc: &Value, total: &mut usize) -> Result<Vec<AnimEvent>> {
+/// The events of an animation, charged to `total` and `budget`, sorted by frame (stably).
+pub(super) fn read_events(
+    desc: &Value,
+    total: &mut usize,
+    budget: &mut Budget,
+) -> Result<Vec<AnimEvent>> {
     let list = desc.array("m_eventArray");
     *total += list.len();
     if *total > MAX_EVENTS {
         return Err(malformed("animation", "more events than any model has"));
     }
-    let mut out: Vec<AnimEvent> = list.iter().map(event).collect();
+    budget.slots::<AnimEvent>(list.len())?;
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        out.push(event(entry, budget)?);
+    }
     out.sort_by_key(|e| e.frame);
     Ok(out)
 }
 
-fn event(value: &Value) -> AnimEvent {
+fn event(value: &Value, budget: &mut Budget) -> Result<AnimEvent> {
     let name = value.str_field("m_sEventName").unwrap_or_default();
     let frame = |key| value.usize_field(key).and_then(|f| u32::try_from(f).ok());
-    AnimEvent {
-        name: name.to_owned(),
+    let data = match value.get("m_EventData") {
+        Some(d) => event_data(name, d, budget)?,
+        None => EventData::Other(None),
+    };
+    Ok(AnimEvent {
+        name: budget.copy(name)?,
         frame: frame("m_nFrame").unwrap_or(0),
         end_frame: frame("m_nEndFrame"),
         cycle: value.f32_field("m_flCycle").unwrap_or(0.0),
-        data: value
-            .get("m_EventData")
-            .map_or(EventData::Other, |d| event_data(name, d)),
-    }
+        data,
+    })
 }
 
-fn event_data(name: &str, d: &Value) -> EventData {
-    let text = |key: &str| d.str_field(key).unwrap_or_default().to_owned();
+fn event_data(name: &str, d: &Value, budget: &mut Budget) -> Result<EventData> {
     let flag = |key: &str| d.get(key).and_then(Value::as_bool) == Some(true);
-    let some = |key: &str| {
-        d.str_field(key)
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-    };
     match name {
-        "AE_CL_PLAYSOUND" => EventData::PlaySound {
-            sound: text("name"),
+        "AE_CL_PLAYSOUND" => Ok(EventData::PlaySound {
+            sound: budget.copy(d.str_field("name").unwrap_or_default())?,
             stop_on_seq_change: flag("stop_on_seq_change"),
-            tag: some("tags"),
-        },
-        "AE_DOTA_PLAY_SOUND_ATTACK" => EventData::AttackSound {
-            sound: text("name"),
-        },
-        "AE_CL_CREATE_PARTICLE_EFFECT_CFG" => EventData::Particle {
-            particle: text("name"),
-            config: text("config"),
+            tag: opt_text(d, "tags", budget)?,
+        }),
+        "AE_DOTA_PLAY_SOUND_ATTACK" => Ok(EventData::AttackSound {
+            sound: budget.copy(d.str_field("name").unwrap_or_default())?,
+        }),
+        "AE_CL_CREATE_PARTICLE_EFFECT_CFG" => Ok(EventData::Particle {
+            particle: budget.copy(d.str_field("name").unwrap_or_default())?,
+            config: budget.copy(d.str_field("config").unwrap_or_default())?,
             detach_from_owner: flag("detach_from_owner"),
             always_run: flag("always_run"),
             stop_on_seq_change: flag("stop_on_seq_change"),
             stop_immediately: flag("stop_immediately"),
             aggregate: flag("aggregate"),
-            tag: some("tags"),
-        },
-        "AE_CL_SPEECH" => EventData::Speech {
-            concept: text("concept"),
-            criteria: text("criteria"),
-        },
-        "AE_CL_CREATE_ANIM_SCOPE_PROP" => EventData::Prop {
-            model: text("name"),
-            attachment: some("attachment"),
-            activity: text("activity"),
+            tag: opt_text(d, "tags", budget)?,
+        }),
+        "AE_CL_SPEECH" => Ok(EventData::Speech {
+            concept: budget.copy(d.str_field("concept").unwrap_or_default())?,
+            criteria: budget.copy(d.str_field("criteria").unwrap_or_default())?,
+        }),
+        "AE_CL_CREATE_ANIM_SCOPE_PROP" => Ok(EventData::Prop {
+            model: budget.copy(d.str_field("name").unwrap_or_default())?,
+            attachment: opt_text(d, "attachment", budget)?,
+            activity: budget.copy(d.str_field("activity").unwrap_or_default())?,
             parent: flag("parent"),
-            material_group: text("materialgroup"),
-        },
-        "AE_CL_SUPPRESS_EVENTS_WITH_TAG" => EventData::SuppressTag {
-            tag: text("tag"),
+            material_group: budget.copy(d.str_field("materialgroup").unwrap_or_default())?,
+        }),
+        "AE_CL_SUPPRESS_EVENTS_WITH_TAG" => Ok(EventData::SuppressTag {
+            tag: budget.copy(d.str_field("tag").unwrap_or_default())?,
             suppress: flag("suppress"),
-        },
-        _ => EventData::Other,
+        }),
+        _ => {
+            charge_value(d, budget)?;
+            Ok(EventData::Other(Some(d.clone())))
+        }
     }
+}
+
+fn opt_text(d: &Value, key: &str, budget: &mut Budget) -> Result<Option<String>> {
+    d.str_field(key)
+        .filter(|t| !t.is_empty())
+        .map(|t| budget.copy(t))
+        .transpose()
+}
+
+fn charge_value(root: &Value, budget: &mut Budget) -> Result<()> {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::UInt(_) | Value::Float(_) => {}
+            Value::String(text) => {
+                if !text.is_empty() {
+                    budget.string_of(text.len())?;
+                }
+            }
+            Value::Blob(bytes) => budget.bytes(bytes.len())?,
+            Value::Array(items) | Value::TypedArray { items, .. } => {
+                budget.slots::<Value>(items.len())?;
+                stack.extend(items.iter());
+            }
+            Value::Flagged(flagged) => {
+                budget.slots::<FlaggedValue>(1)?;
+                if let Flag::Text(name) = &flagged.flag
+                    && !name.is_empty()
+                {
+                    budget.string_of(name.len())?;
+                }
+                stack.push(&flagged.value);
+            }
+            Value::Object(object) => {
+                budget.slots::<(String, Value)>(object.len())?;
+                for (key, member) in object.iter() {
+                    if !key.is_empty() {
+                        budget.string_of(key.len())?;
+                    }
+                    stack.push(member);
+                }
+            }
+        }
+    }
+    Ok(())
 }

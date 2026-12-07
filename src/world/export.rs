@@ -12,9 +12,6 @@ use crate::model::Model;
 use crate::source::Source;
 use crate::vpk::Vpk;
 
-/// Shaders whose materials blend several layers (terrain) or animate (water): their textures
-/// are exported whole, beside the glTF that carries only one layer.
-const LAYERED: [&str; 2] = ["multiblend.vfx", "water_dota.vfx"];
 /// Decoded models kept while the band is written (its nodes come model by model).
 const MODEL_CACHE: usize = 8;
 /// Most live decoded bytes held in the model cache at once.
@@ -28,6 +25,9 @@ pub struct WorldOptions<'a> {
     /// Nodes left out by name prefix (`tree_`, `radiant_tower`, ...). The lower-detail layers
     /// (`n0_lr1_...` and up) are always left out.
     pub exclude: &'a [&'a str],
+    /// Shader names (such as `"multiblend.vfx"`) whose referenced textures should also be listed
+    /// whole in [`ExportedWorld::layers`].
+    pub layered_shaders: &'a [&'a str],
     /// The name of the document's scene.
     pub scene: &'a str,
     /// The file name of the geometry, as the document's buffer names it.
@@ -114,7 +114,7 @@ pub fn export_world(
         .materials
         .iter()
         .map(|&m| &scene.materials[m])
-        .filter(|m| LAYERED.contains(&m.shader.as_str()))
+        .filter(|m| options.layered_shaders.contains(&m.shader.as_str()))
         .flat_map(|m| m.textures.iter())
         .cloned()
         .collect();

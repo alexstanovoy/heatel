@@ -617,6 +617,7 @@ fn export<'a>(
     let options = WorldOptions {
         band: Some(band),
         exclude: &[],
+        layered_shaders: &[],
         scene: "w",
         bin_uri: "w.bin",
         texture_uri: &uri,

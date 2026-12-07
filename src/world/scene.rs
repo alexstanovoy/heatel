@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
-use super::entities::EntityLump;
+use super::entities::{EntityKeyTable, EntityLump};
 use super::export::SkippedModel;
 use super::place::{self, Affine, IDENTITY};
 use crate::budget::Budget;
@@ -63,7 +63,31 @@ pub fn active_entity_lumps_in(
     path: &str,
     budget: &mut Budget,
 ) -> Result<Vec<EntityLump>> {
-    active_entity_lumps_with(path, budget, &mut |file, budget| {
+    active_entity_lumps_with(path, None, budget, &mut |file, budget| {
+        data_in(src, packages, file, budget)
+    })
+}
+
+/// Like [`active_entity_lumps`], resolving binary entity key tokens through `keys`.
+pub fn active_entity_lumps_with_keys(
+    src: &(impl Source + ?Sized),
+    packages: &[&Vpk],
+    path: &str,
+    keys: &EntityKeyTable,
+) -> Result<Vec<EntityLump>> {
+    let mut budget = Budget::with_limit("world", MAX_SCENE_BYTES);
+    active_entity_lumps_in_with_keys(src, packages, path, keys, &mut budget)
+}
+
+/// Like [`active_entity_lumps_in`], resolving binary entity key tokens through `keys`.
+pub fn active_entity_lumps_in_with_keys(
+    src: &(impl Source + ?Sized),
+    packages: &[&Vpk],
+    path: &str,
+    keys: &EntityKeyTable,
+    budget: &mut Budget,
+) -> Result<Vec<EntityLump>> {
+    active_entity_lumps_with(path, Some(keys), budget, &mut |file, budget| {
         data_in(src, packages, file, budget)
     })
 }
@@ -88,15 +112,17 @@ pub(super) fn data_in(
 
 fn active_entity_lumps_with(
     path: &str,
+    keys: Option<&EntityKeyTable>,
     budget: &mut Budget,
     load: &mut impl FnMut(&str, &mut Budget) -> Result<Option<Value>>,
 ) -> Result<Vec<EntityLump>> {
     let world = load(path, budget)?.ok_or_else(|| Error::NotFound(path.to_owned()))?;
-    active_entity_lumps_from_world(&world, budget, load)
+    active_entity_lumps_from_world(&world, keys, budget, load)
 }
 
 pub(super) fn active_entity_lumps_from_world(
     world: &Value,
+    keys: Option<&EntityKeyTable>,
     budget: &mut Budget,
     load: &mut impl FnMut(&str, &mut Budget) -> Result<Option<Value>>,
 ) -> Result<Vec<EntityLump>> {
@@ -119,7 +145,7 @@ pub(super) fn active_entity_lumps_from_world(
                 format!("more than {MAX_ENTITY_LUMPS} entity lumps"),
             ));
         }
-        let lump = EntityLump::from_data(data, budget)?;
+        let lump = EntityLump::from_data_with_keys(data, keys, budget)?;
         for child in enabled_child_lumps(&lump)? {
             enqueue_lump(child, &mut visited, &mut queue, budget)?;
         }
@@ -1391,7 +1417,8 @@ mod tests {
         let mut load = |p: &str, _: &mut Budget| Ok(files.get(p).cloned());
         let mut budget = Budget::with_limit("world", MAX_SCENE_BYTES);
         let lumps =
-            active_entity_lumps_with("maps/test/world.vwrld_c", &mut budget, &mut load).unwrap();
+            active_entity_lumps_with("maps/test/world.vwrld_c", None, &mut budget, &mut load)
+                .unwrap();
         assert_eq!(lumps.len(), 3);
         assert_eq!(
             lumps[1].entities[0].str_field("classname"),
@@ -1427,7 +1454,8 @@ mod tests {
         let mut load = |p: &str, _: &mut Budget| Ok(files.get(p).cloned());
         let mut budget = Budget::with_limit("world", MAX_SCENE_BYTES);
         assert!(
-            active_entity_lumps_with("maps/test/world.vwrld_c", &mut budget, &mut load).is_err()
+            active_entity_lumps_with("maps/test/world.vwrld_c", None, &mut budget, &mut load)
+                .is_err()
         );
 
         // Path traversal, backslash, leading slash, dot, empty segment, and control chars rejected.
@@ -1450,7 +1478,7 @@ mod tests {
             let mut load = |p: &str, _: &mut Budget| Ok(bad.get(p).cloned());
             let mut budget = Budget::with_limit("world", MAX_SCENE_BYTES);
             assert!(
-                active_entity_lumps_with("maps/test/world.vwrld_c", &mut budget, &mut load)
+                active_entity_lumps_with("maps/test/world.vwrld_c", None, &mut budget, &mut load)
                     .is_err(),
                 "expected {bad_path:?} to be rejected"
             );
@@ -1474,7 +1502,8 @@ mod tests {
         let mut load = |p: &str, _: &mut Budget| Ok(many.get(p).cloned());
         let mut budget = Budget::with_limit("world", MAX_SCENE_BYTES);
         assert!(
-            active_entity_lumps_with("maps/test/world.vwrld_c", &mut budget, &mut load).is_err()
+            active_entity_lumps_with("maps/test/world.vwrld_c", None, &mut budget, &mut load)
+                .is_err()
         );
 
         // Visited path cap enforced even when all referenced lumps are missing.
@@ -1491,7 +1520,7 @@ mod tests {
         );
         let mut load = |p: &str, _: &mut Budget| Ok(missing_world.get(p).cloned());
         let mut budget = Budget::with_limit("world", MAX_SCENE_BYTES);
-        let err = active_entity_lumps_with("maps/test/world.vwrld_c", &mut budget, &mut load)
+        let err = active_entity_lumps_with("maps/test/world.vwrld_c", None, &mut budget, &mut load)
             .err()
             .expect("visited cap exceeded")
             .to_string();
@@ -1499,10 +1528,11 @@ mod tests {
 
         // Tight budget rejects queueing lump paths before inserting.
         let mut tiny_budget = Budget::with_limit("world", 32);
-        let err = active_entity_lumps_with("maps/test/world.vwrld_c", &mut tiny_budget, &mut load)
-            .err()
-            .expect("budget exceeded")
-            .to_string();
+        let err =
+            active_entity_lumps_with("maps/test/world.vwrld_c", None, &mut tiny_budget, &mut load)
+                .err()
+                .expect("budget exceeded")
+                .to_string();
         assert!(err.contains("more than it may"), "{err}");
     }
     #[test]

@@ -199,6 +199,81 @@ struct Reader<'a, S: ?Sized> {
     bytes_read: u64,
 }
 
+/// Effective draw-call material bindings resolved across all model placements in a
+/// [`WorldGeometry`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResolvedDrawMaterials {
+    /// Unique material paths referenced by resolved draws, in first-seen order.
+    pub materials: Vec<String>,
+    /// `(draw, material_index)` pairs indexing into [`Self::materials`], in placement/mesh/draw
+    /// order.
+    pub draws: Vec<(WorldDrawRef, usize)>,
+    /// Compiled model paths (`.vmdl_c`) that could not be found in the provided packages.
+    pub missing_models: Vec<String>,
+}
+
+impl ResolvedDrawMaterials {
+    /// Iterates every resolved `(draw, material_path)` pair in placement order.
+    pub fn iter(&self) -> impl Iterator<Item = (WorldDrawRef, &str)> {
+        self.draws
+            .iter()
+            .map(|&(draw, index)| (draw, self.materials[index].as_str()))
+    }
+}
+
+/// Resolves every placed model's draw calls in `geometry` to its effective material path,
+/// applying placement skins and per-mesh/per-draw material overrides.
+pub fn resolve_draw_materials(
+    src: &(impl Source + ?Sized),
+    packages: &[&Vpk],
+    geometry: &WorldGeometry,
+    budget: &mut Budget,
+) -> Result<ResolvedDrawMaterials> {
+    let mut reader = Reader {
+        src,
+        packages,
+        budget,
+        bytes_read: 0,
+    };
+    let mut models = HashMap::new();
+    let mut material_index: HashMap<String, usize> = HashMap::new();
+    let mut resolved = ResolvedDrawMaterials::default();
+    for (index, placement) in geometry.placements.iter().enumerate() {
+        if !models.contains_key(placement.model.as_str()) {
+            reader.budget.slots::<(&str, Option<ModelDraws>)>(1)?;
+            let model = reader.model_missing(&placement.model, &mut resolved.missing_models)?;
+            models.insert(placement.model.as_str(), model);
+        }
+        let Some(model) = &models[placement.model.as_str()] else {
+            continue;
+        };
+        reader.budget.slots::<((usize, usize), &str)>(
+            placement.material_overrides.len().saturating_mul(2),
+        )?;
+        model.visit(placement, index, |draw, path| {
+            if path.is_empty() {
+                return Ok(());
+            }
+            let mat = if let Some(&idx) = material_index.get(path) {
+                idx
+            } else {
+                let idx = resolved.materials.len();
+                let owned = reader.budget.copy(path)?;
+                reader.budget.slots::<String>(1)?;
+                resolved.materials.push(owned.clone());
+                reader.budget.slots::<(String, usize)>(1)?;
+                material_index.insert(owned, idx);
+                idx
+            };
+            reader.budget.slots::<(WorldDrawRef, usize)>(1)?;
+            resolved.draws.push((draw, mat));
+            Ok(())
+        })?;
+    }
+    Ok(resolved)
+}
+
 pub(super) fn resolve(
     geometry: &mut WorldGeometry,
     src: &(impl Source + ?Sized),
@@ -261,6 +336,14 @@ pub(super) fn resolve(
 
 impl<S: Source + ?Sized> Reader<'_, S> {
     fn model(&mut self, path: &str, geometry: &mut WorldGeometry) -> Result<Option<ModelDraws>> {
+        self.model_missing(path, &mut geometry.missing_resources)
+    }
+
+    fn model_missing(
+        &mut self,
+        path: &str,
+        missing: &mut Vec<String>,
+    ) -> Result<Option<ModelDraws>> {
         let path = compiled(path);
         let mut scratch = Budget::with_limit("world model", MAX_WORLD_MODEL_BYTES);
         let parsed = Model::read_from_in(self.src, self.packages, &path, &mut scratch);
@@ -268,7 +351,9 @@ impl<S: Source + ?Sized> Reader<'_, S> {
         match parsed {
             Ok(model) => Ok(Some(ModelDraws::from_model(model, self.budget)?)),
             Err(Error::NotFound(_)) => {
-                self.record_missing(path, geometry)?;
+                self.budget.slots::<String>(1)?;
+                self.budget.string_of(path.len())?;
+                missing.push(path);
                 Ok(None)
             }
             Err(error) => Err(error),

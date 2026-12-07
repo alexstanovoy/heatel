@@ -15,5 +15,10 @@ pub use source2::{
 };
 pub use vmat::{Alpha, Material};
 
+/// Returns the shader name without its file extension (for example `"hero.vfx"` → `"hero"`).
+pub fn shader_stem(shader: &str) -> &str {
+    shader.rsplit_once('.').map_or(shader, |(stem, _)| stem)
+}
+
 #[cfg(test)]
 mod source2_tests;
