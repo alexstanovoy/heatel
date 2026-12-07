@@ -21,10 +21,10 @@ const MAX_BIN: usize = 1 << 30;
 /// pieces over one large buffer must not cost without bound before the output fills.
 const MAX_WORK: usize = 1 << 31;
 
-/// A band along the map's diagonal (the direction Dota's mid lane runs), in Dota units:
+/// A band along the map's main XY diagonal, in Source world units:
 /// `|x - y| / √2 <= half_width` across it and `v_min <= (x + y) / √2 <= v_max` along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Band {
+pub struct DiagonalBand {
     /// Half its width, across the diagonal.
     pub half_width: f64,
     /// Where it starts along the diagonal.
@@ -44,7 +44,7 @@ fn excluded(name: &str, exclude: &[&str]) -> bool {
 }
 
 /// Whether `bounds` placed by `matrix` (glTF, column major) touch `band`.
-fn touches(matrix: &[f32; 16], bounds: &Bounds, band: &Band) -> bool {
+fn touches(matrix: &[f32; 16], bounds: &Bounds, band: &DiagonalBand) -> bool {
     let m = matrix.map(f64::from);
     let (mut u, mut v) = (
         [f64::INFINITY, f64::NEG_INFINITY],
@@ -54,8 +54,11 @@ fn touches(matrix: &[f32; 16], bounds: &Bounds, band: &Band) -> bool {
         let [x, y, z] = [0, 1, 2].map(|i| f64::from(bounds[(corner >> (2 - i)) & 1][i]));
         let wx = m[0] * x + m[4] * y + m[8] * z + m[12];
         let wz = m[2] * x + m[6] * y + m[10] * z + m[14];
-        let (dota_x, dota_y) = (wz / f64::from(SCALE), wx / f64::from(SCALE));
-        let (cu, cv) = ((dota_x - dota_y) / SQRT_2, (dota_x + dota_y) / SQRT_2);
+        let (source_x, source_y) = (wz / f64::from(SCALE), wx / f64::from(SCALE));
+        let (cu, cv) = (
+            (source_x - source_y) / SQRT_2,
+            (source_x + source_y) / SQRT_2,
+        );
         u = [u[0].min(cu), u[1].max(cu)];
         v = [v[0].min(cv), v[1].max(cv)];
     }
@@ -64,7 +67,7 @@ fn touches(matrix: &[f32; 16], bounds: &Bounds, band: &Band) -> bool {
 
 /// What a cropped world keeps and how its document names things.
 pub(super) struct Cut<'a> {
-    pub band: Option<&'a Band>,
+    pub band: Option<&'a DiagonalBand>,
     pub exclude: &'a [&'a str],
     pub scene: &'a str,
     pub bin_uri: &'a str,

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use super::{SourceBone, floats, number, source_skeleton};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
-use crate::items_game::HeroItem;
 use crate::kv3::{self, Value};
 use crate::resource::Resource;
 
@@ -100,24 +99,6 @@ pub(crate) fn bone_indices(bones: &[SourceBone]) -> HashMap<String, usize> {
         names.entry(bone.name.to_lowercase()).or_insert(index);
     }
     names
-}
-
-/// Model-bearing default cosmetics for a hero's base form, in item registry order.
-/// Persona slots target their own skeletons. Pass each model's rig to
-/// [ModelRig::bone_merge_map] to resolve it against the base hero.
-pub fn default_wearables<'a>(
-    items: &'a [HeroItem],
-    hero: &'a str,
-) -> impl Iterator<Item = &'a HeroItem> + 'a {
-    items.iter().filter(move |item| {
-        item.is_default()
-            && item
-                .slot
-                .as_deref()
-                .is_none_or(|slot| !slot.contains("_persona_") && slot != "hero_base")
-            && item.model.as_ref().is_some_and(|path| !path.is_empty())
-            && item.heroes.iter().any(|name| name == hero)
-    })
 }
 
 fn read_attachments(

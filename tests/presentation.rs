@@ -1,4 +1,4 @@
-//! Presentation data of a Dota 2 install: sound events, response rules, hero cosmetics and
+//! Presentation data of a Source 2 install: sound events, response rules, and
 //! particle control point configurations. The tests need a local install and are ignored
 //! without `--ignored`:
 //!
@@ -6,7 +6,6 @@
 //! cargo test --release --test presentation -- --ignored
 //! ```
 
-use heatel::items_game::{HeroItem, ModifierKind, read_hero_items};
 use heatel::particle::control_point_configurations;
 use heatel::sound::{Sound, read_sound_events, read_sound_stacks};
 use heatel::talker::{ResponseKind, read_response_rules};
@@ -19,10 +18,6 @@ fn install() -> (DirSource, Vpk) {
     );
     let pak = Vpk::open(&src, "pak01_dir.vpk").unwrap();
     (src, pak)
-}
-
-fn items(src: &DirSource, pak: &Vpk) -> Vec<HeroItem> {
-    read_hero_items(&pak.read_file(src, "scripts/items/items_game.txt").unwrap()).unwrap()
 }
 
 fn read(src: &DirSource, pak: &Vpk, path: &str) -> Vec<u8> {
@@ -222,90 +217,6 @@ fn shadow_fiend_response_rules() {
     );
 }
 
-/// Shadow Fiend's default cosmetics, and what other items replace of his effects.
-#[test]
-#[ignore = "needs a local Dota 2 install"]
-fn shadow_fiend_cosmetics() {
-    let (src, pak) = install();
-    let all = items(&src, &pak);
-    assert!(all.len() > 10_000, "{}", all.len());
-    let mine: Vec<_> = all
-        .iter()
-        .filter(|i| i.heroes == ["npc_dota_hero_nevermore"])
-        .collect();
-    let defaults: Vec<_> = mine.iter().filter(|i| i.is_default()).collect();
-    let slots: Vec<_> = defaults
-        .iter()
-        .map(|i| i.slot.as_deref().unwrap())
-        .collect();
-    assert_eq!(
-        slots,
-        ["head", "shoulder", "arms", "ambient_effects", "hero_base"]
-    );
-    let head = defaults[0];
-    assert_eq!(
-        head.model.as_deref(),
-        Some("models/heroes/shadow_fiend/shadow_fiend_head.vmdl")
-    );
-    let created = |i: &HeroItem| -> Vec<String> {
-        i.modifiers
-            .iter()
-            .filter(|m| m.kind == ModifierKind::ParticleCreate)
-            .filter_map(|m| m.modifier.clone())
-            .collect()
-    };
-    assert_eq!(
-        created(head),
-        ["particles/units/heroes/hero_nevermore/shadow_fiend_ambient_eyes.vpcf"]
-    );
-    assert_eq!(
-        created(defaults[3]),
-        [
-            "particles/units/heroes/hero_nevermore/nevermore_trail.vpcf",
-            "particles/units/heroes/hero_nevermore/nevermore_ambient_glow.vpcf"
-        ]
-    );
-    let replaced: Vec<&str> = mine
-        .iter()
-        .flat_map(|i| &i.modifiers)
-        .filter(|m| m.kind == ModifierKind::Particle)
-        .filter_map(|m| m.asset.as_deref())
-        .collect();
-    for base in [
-        "nevermore_shadowraze",
-        "nevermore_requiemofsouls",
-        "nvm_atk_blur",
-    ] {
-        let path = format!("particles/units/heroes/hero_nevermore/{base}.vpcf");
-        assert!(replaced.contains(&path.as_str()), "{base}");
-    }
-}
-
-/// Pudge's cosmetics replace his hook and rot effects and his hook sound events, and place control points.
-#[test]
-#[ignore = "needs a local Dota 2 install"]
-fn pudge_cosmetics() {
-    let (src, pak) = install();
-    let all = items(&src, &pak);
-    let mine: Vec<_> = all
-        .iter()
-        .filter(|i| i.heroes.iter().any(|h| h == "npc_dota_hero_pudge"))
-        .flat_map(|i| &i.modifiers)
-        .collect();
-    let replaces = |kind: ModifierKind, what: &str| {
-        mine.iter()
-            .any(|m| m.kind == kind && m.asset.as_deref().is_some_and(|a| a.ends_with(what)))
-    };
-    assert!(replaces(ModifierKind::Particle, "pudge_meathook.vpcf"));
-    assert!(replaces(ModifierKind::Particle, "pudge_rot.vpcf"));
-    assert!(replaces(ModifierKind::Sound, "Hero_Pudge.AttackHookExtend"));
-    let cp = mine
-        .iter()
-        .find(|m| m.kind == ModifierKind::ParticleControlPoint)
-        .unwrap();
-    assert!(cp.extra.iter().any(|(k, _)| k == "control_point_number"));
-}
-
 /// Shadowraze expects control points 0, 3, 60 and 61; Requiem 0, 1 and 3.
 #[test]
 #[ignore = "needs a local Dota 2 install"]
@@ -339,24 +250,4 @@ fn control_point_configurations_of_the_shadow_fiend() {
         Some("PATTACH_WORLDORIGIN")
     );
     assert_eq!(drivers[2].offset, [0.0, 243.0, 0.0]);
-}
-
-/// A hostile `items_game.txt` is an error or a few items, never a panic or an unbounded read.
-#[test]
-fn hostile_items_game_is_bounded() {
-    assert!(read_hero_items(&b"\"a\" {".repeat(100)).is_err());
-    assert!(
-        read_hero_items(b"} } } \"x\" \"y\" { }")
-            .unwrap()
-            .is_empty()
-    );
-    assert!(read_hero_items(b"\xff\xfe").is_err());
-    let item = br#""r" { "items" { "1" { "used_by_heroes" { "h" "1" } "visuals" { "asset_modifier" { "type" "sound" "asset" "a" "modifier" "b" "k" "v" } } } } }"#;
-    let items = read_hero_items(item).unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].modifiers[0].kind, ModifierKind::Sound);
-    assert_eq!(
-        items[0].modifiers[0].extra,
-        [("k".to_owned(), "v".to_owned())]
-    );
 }

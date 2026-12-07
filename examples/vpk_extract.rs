@@ -2,7 +2,7 @@
 //! their `_c` form).
 //!
 //! ```sh
-//! cargo run --example vpk_extract -- "<...>/game/dota" scripts/npc/items.txt items.txt
+//! cargo run --example vpk_extract -- "<...>/game/<mod>" gameinfo.gi gameinfo.gi
 //! ```
 
 use heatel::{DirSource, Vpk};
@@ -10,7 +10,7 @@ use heatel::{DirSource, Vpk};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [game, path, out] = &args[..] else {
-        return Err("usage: vpk_extract <game/dota> <path in the package> <output file>".into());
+        return Err("usage: vpk_extract <game dir> <path in the package> <output file>".into());
     };
     let src = DirSource::new(game);
     let pak = Vpk::open(&src, "pak01_dir.vpk")?;

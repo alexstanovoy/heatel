@@ -136,7 +136,10 @@ fn pudge_sequences() {
     assert!(events(&list).any(|e| matches!(&e.data,
         EventData::Particle { particle, .. } if particle.ends_with("pudge_dismember.vpcf"))));
     let attack_sounds = events(&list)
-        .filter(|e| matches!(&e.data, EventData::AttackSound { sound } if sound.is_empty()))
+        .filter(|e| {
+            e.name == "AE_DOTA_PLAY_SOUND_ATTACK"
+                && matches!(&e.data, EventData::Other(Some(data)) if data.get("name").and_then(heatel::kv3::Value::as_str).unwrap_or("").is_empty())
+        })
         .count();
     assert!(attack_sounds >= 14, "{attack_sounds}");
     let bytes = pak.read_file(&src, PUDGE).unwrap();
@@ -162,6 +165,7 @@ fn creep_and_tower_sequences() {
     let tower = sequences(&src, &pak, TOWER);
     let attack: Vec<_> = events(&tower).collect();
     assert_eq!(attack.len(), 1);
-    assert!(matches!(&attack[0].data, EventData::AttackSound { sound } if sound.is_empty()));
+    assert_eq!(attack[0].name, "AE_DOTA_PLAY_SOUND_ATTACK");
+    assert!(matches!(&attack[0].data, EventData::Other(Some(_))));
     assert_eq!(attack[0].frame, 12);
 }

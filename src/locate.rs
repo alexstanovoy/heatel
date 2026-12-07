@@ -1,8 +1,9 @@
-//! Where a Dota 2 install is: the Steam folders of this machine, every library their
-//! `libraryfolders.vdf` lists, and a folder a person picks by hand. Everything read here is
-//! the player's files, so it is untrusted and every read is bounded: a library list of at most
-//! [`MAX_LIBRARY_FILE`] bytes, at most [`MAX_LIBRARIES`] libraries, a fixed set of places tried
-//! below a picked folder.
+//! Steam and Source 2 game install discovery: locating Steam installations on this machine,
+//! every library their `libraryfolders.vdf` lists, and any Source 2 game directory (Dota 2,
+//! Counter-Strike 2, Deadlock, Artifact 2.0, or an arbitrary `gameinfo.gi` folder picked by hand).
+//! Everything read here is the user's files, so it is untrusted and every read is bounded: a
+//! library list of at most [`MAX_LIBRARY_FILE`] bytes, at most [`MAX_LIBRARIES`] libraries, and a
+//! fixed set of places tried below a picked folder.
 //!
 //! The places depend on the system, which is a parameter ([`Os`]) so that each system's layout
 //! is tested on any machine.

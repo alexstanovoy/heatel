@@ -4,7 +4,7 @@ use heatel::panorama::{Layout, read_layout, read_style};
 use heatel::particle::{FloatInput, Initializer, Snapshot, System};
 use heatel::physics::Physics;
 use heatel::sound::token;
-use heatel::world::{EntityLump, GridNav};
+use heatel::world::EntityLump;
 use heatel::{Budget, Resource, SliceSource, Vpk, read_from};
 
 use crate::fixture::{K, kv3_file, s};
@@ -215,32 +215,6 @@ fn synthetic_wave3_physics_imports_legacy_object_triangle_indices() {
 fn synthetic_wave3_physics_imports_blob_triangle_indices() {
     let physics = triangle_collision(K::Blob(words(&[0, 2, 1]))).expect("binary triangle buffer");
     assert_eq!(physics.meshes[0].triangles, [[0, 2, 1]]);
-}
-
-#[test]
-fn synthetic_wave3_navigation_grid_flags_are_row_major_at_negative_origin() {
-    let mut bytes = words(&[
-        0xFADE_BEAD,
-        64.0f32.to_bits(),
-        32.0f32.to_bits(),
-        32.0f32.to_bits(),
-        2,
-        2,
-        (-1i32) as u32,
-        3,
-    ]);
-    bytes.extend([0x80, 0x01, 0x81, 0x00]);
-    let grid = GridNav::read(&bytes).expect("Dota GNV grid");
-    assert_eq!(
-        (grid.flags(-1, 3), grid.flags(0, 3)),
-        (Some(0x80), Some(0x01))
-    );
-    assert_eq!(
-        (grid.flags(-1, 4), grid.flags(0, 4)),
-        (Some(0x81), Some(0x00))
-    );
-    assert_eq!(grid.flags(1, 3), None);
-    assert!(grid.walkable(-1, 4));
 }
 
 fn snapshot(fields: &[(&str, &[f32])]) -> heatel::Result<Snapshot> {

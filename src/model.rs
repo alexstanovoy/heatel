@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub(crate) use rig::bone_indices;
-pub use rig::{AttachmentInfluence, ModelRig, WeightedAttachment, default_wearables};
+pub use rig::{AttachmentInfluence, ModelRig, WeightedAttachment};
 
 use crate::budget::Budget;
 use crate::coords::{

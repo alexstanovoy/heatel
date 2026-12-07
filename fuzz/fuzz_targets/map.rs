@@ -3,8 +3,8 @@
 #![no_main]
 
 use heatel::physics::Physics;
-use heatel::world::GridNav;
 use heatel::{Budget, Resource};
+use heatel_dota::gridnav::GridNav;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

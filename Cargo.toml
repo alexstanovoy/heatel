@@ -8,10 +8,10 @@ version = "0.2.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Reads Valve's Source 2 formats (VPK, resources, KV3, textures, sounds, models, materials, particles, worlds) and converts them to glTF, KTX2, PNG, WAV, MP3 and JSON; tested on Dota 2."
+description = "Pure-Rust reader and converter for Valve's Source 2 formats (VPK, compiled resources, KV1/KV3/NTRO, textures, sounds, models, materials, particles, worlds, Panorama, physics) to glTF, KTX2, PNG, WAV, MP3 and JSON."
 repository = "https://github.com/alexstanovoy/heatel"
 readme = "README.md"
-keywords = ["source2", "dota2", "valve", "vpk", "gltf"]
+keywords = ["source2", "valve", "vpk", "gltf", "keyvalues"]
 categories = ["parser-implementations", "game-development", "multimedia::images", "rendering::data-formats"]
 include = [
     "/src", "/examples", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE", "/THIRD-PARTY-NOTICES",

@@ -92,12 +92,6 @@ pub enum EventData {
         /// The tag a `SuppressTag` event can switch it off by.
         tag: Option<String>,
     },
-    /// `AE_DOTA_PLAY_SOUND_ATTACK`: the attack sound of the unit's sound set; `sound` names one
-    /// instead when it is not empty.
-    AttackSound {
-        /// The sound event's name, empty for the unit's own.
-        sound: String,
-    },
     /// `AE_CL_CREATE_PARTICLE_EFFECT_CFG`: a particle system, started the way its configuration
     /// says (`absorigin_follow`, `point_follow`: where it is attached and whether it follows).
     Particle {
@@ -326,9 +320,6 @@ fn event_data(name: &str, d: &Value, budget: &mut Budget) -> Result<EventData> {
             sound: budget.copy(d.str_field("name").unwrap_or_default())?,
             stop_on_seq_change: flag("stop_on_seq_change"),
             tag: opt_text(d, "tags", budget)?,
-        }),
-        "AE_DOTA_PLAY_SOUND_ATTACK" => Ok(EventData::AttackSound {
-            sound: budget.copy(d.str_field("name").unwrap_or_default())?,
         }),
         "AE_CL_CREATE_PARTICLE_EFFECT_CFG" => Ok(EventData::Particle {
             particle: budget.copy(d.str_field("name").unwrap_or_default())?,

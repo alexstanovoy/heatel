@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use super::crop::{Band, Cut, crop};
+use super::crop::{Cut, DiagonalBand, crop};
 use super::scene::{Builder, MAX_WORLD_MODEL_BYTES, MAX_WORLD_READ_BYTES, charge_world_read};
 use crate::budget::Budget;
 use crate::error::{Result, malformed};
@@ -20,13 +20,13 @@ const MAX_CACHE_BYTES: usize = 768 << 20;
 /// What [`export_world`] keeps of the world and how it names its files.
 #[derive(Clone, Copy)]
 pub struct WorldOptions<'a> {
-    /// Keeps only the nodes whose bounds touch this band; every node when none.
-    pub band: Option<Band>,
-    /// Nodes left out by name prefix (`tree_`, `radiant_tower`, ...). The lower-detail layers
-    /// (`n0_lr1_...` and up) are always left out.
+    /// Keeps only the nodes whose bounds touch this diagonal band; every node when none.
+    pub band: Option<DiagonalBand>,
+    /// Nodes left out by name prefix. The lower-detail layers (`n0_lr1_...` and up) are always
+    /// left out.
     pub exclude: &'a [&'a str],
-    /// Shader names (such as `"multiblend.vfx"`) whose referenced textures should also be listed
-    /// whole in [`ExportedWorld::layers`].
+    /// Shader names whose referenced textures should also be listed whole in
+    /// [`ExportedWorld::layers`].
     pub layered_shaders: &'a [&'a str],
     /// The name of the document's scene.
     pub scene: &'a str,

@@ -11,7 +11,6 @@ pub fn attack_sound(event: &AnimEvent) -> Option<&str> {
         return None;
     }
     match &event.data {
-        EventData::AttackSound { sound } => Some(sound.as_str()),
         EventData::Other(data) => Some(
             data.as_ref()
                 .and_then(|value| value.get("name"))

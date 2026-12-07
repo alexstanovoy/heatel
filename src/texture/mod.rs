@@ -68,8 +68,5 @@ impl Role {
     }
 }
 
-#[cfg(all(test, any(unix, windows)))]
-mod audit;
-
 #[cfg(test)]
 mod tests;

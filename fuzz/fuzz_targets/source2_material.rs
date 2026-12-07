@@ -3,6 +3,7 @@
 
 use heatel::material::Source2Material;
 use heatel::{Budget, Resource};
+use heatel_dota::material::DotaSource2MaterialExt;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

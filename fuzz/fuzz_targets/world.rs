@@ -5,7 +5,7 @@
 
 use heatel::fuzzing::files;
 
-use heatel::world::{Band, WorldOptions, export_world};
+use heatel::world::{DiagonalBand, WorldOptions, export_world};
 use libfuzzer_sys::fuzz_target;
 
 const WORLD: &str = "maps/w/world.vwrld_c";
@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     let Some(vpk) = files::open(&src, "maps/w.vpk") else {
         return;
     };
-    let band = Band {
+    let band = DiagonalBand {
         half_width: 1e9,
         v_min: -1e9,
         v_max: 1e9,

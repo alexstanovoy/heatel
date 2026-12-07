@@ -6,14 +6,16 @@ Sibling projects: `gemdota` uses `heatel` to load and cook Dota 2 assets, and `b
 
 ## What works today
 
-| Source 2 / Dota 2 format | Read as | Export / output |
+| Source 2 format | Read as | Export / output |
 |---|---|---|
 | `*.vpk`, compiled `*_c`, KV3/NTRO, KV1/localization | [`Vpk`], [`Resource`], [`kv3::Value`], [`keyvalues::Kv`] | extracted bytes, JSON (`serde`) |
 | `vtex_c` textures | [`Texture`] (all mip levels, block formats) | PNG, native KTX2 |
 | `vsnd_c` sounds, `vsndevts_c`, `vrr_c` | [`Sound`], [`Lipsync`], [`read_sound_events`], [`read_response_rules`] | WAV, MP3 |
 | `vmdl_c`, `vmat_c`, animations, sequences, `MRPH`, `vcd_c` | [`Model`], [`Material`], [`Clip`], [`read_sequences`], [`MorphSet`], [`Scene`] | `.glb` with PNG/KTX2 & morphs |
 | `vpcf_c` particles, `vwrld_c`/`vents_c` worlds, `PHYS` | [`System`], [`EntityLump`], [`placements`], [`Physics`] | JSON (`serde`), `.gltf` + `.bin` |
-| Dota 2 helpers (Steam install, scripts, tooltips, shops, portraits, `items_game.txt`, `GridNav`, lighting) | [`find_game_dir`], [`scripts::entries`], [`tooltips`], [`shops::categories`], [`portraits::framings`], [`items_game::read_hero_items`], [`world::GridNav`], [`world::lighting`] | typed structs |
+| Steam / Source 2 install discovery | [`locate`], [`find_game_dir`] | install paths |
+
+Dota 2-specific parsers (scripts, shops, portraits, `items_game.txt`, raw tooltip scripts/localization, `GridNav`, day/night lighting zones, fog-of-war markers, terrain/water surfaces, and Dota shader/sound/anim helpers) live in the companion workspace crate `crates/heatel_dota`.
 
 Cargo features include `encode`, enabled by default for BC1/BC3/BC4/BC5 compression via [`Texture::compressed`] and [`ExportedTexture::to_native_ktx2`], and `serde` for KV3 and particle JSON.
 
@@ -92,13 +94,7 @@ MIT, see the `LICENSE` file.
 [`read_sound_events`]: https://docs.rs/heatel/latest/heatel/sound/fn.read_sound_events.html
 [`read_response_rules`]: https://docs.rs/heatel/latest/heatel/talker/fn.read_response_rules.html
 [`find_game_dir`]: https://docs.rs/heatel/latest/heatel/fn.find_game_dir.html
-[`scripts::entries`]: https://docs.rs/heatel/latest/heatel/scripts/fn.entries.html
-[`tooltips`]: https://docs.rs/heatel/latest/heatel/tooltips/fn.tooltips.html
-[`shops::categories`]: https://docs.rs/heatel/latest/heatel/shops/fn.categories.html
-[`portraits::framings`]: https://docs.rs/heatel/latest/heatel/portraits/fn.framings.html
-[`items_game::read_hero_items`]: https://docs.rs/heatel/latest/heatel/items_game/fn.read_hero_items.html
-[`world::lighting`]: https://docs.rs/heatel/latest/heatel/world/fn.lighting.html
-[`world::GridNav`]: https://docs.rs/heatel/latest/heatel/world/struct.GridNav.html
+[`locate`]: https://docs.rs/heatel/latest/heatel/locate/index.html
 [`Source`]: https://docs.rs/heatel/latest/heatel/source/trait.Source.html
 [`SliceSource`]: https://docs.rs/heatel/latest/heatel/source/struct.SliceSource.html
 [`System::unsupported_classes`]: https://docs.rs/heatel/latest/heatel/particle/struct.System.html#method.unsupported_classes

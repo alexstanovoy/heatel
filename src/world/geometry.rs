@@ -5,7 +5,6 @@ use super::place::{self, IDENTITY};
 use super::scene::{
     active_entity_lumps_from_world, data_in, entity_int, fragment_tint, scene_object_tint,
 };
-use super::surface::{self, TerrainMaterial, TerrainMeshRef, WaterMaterial, WaterSurfaceRef};
 use super::{EntityLump, WorldEnvironment};
 use crate::error::malformed;
 use crate::kv3::Value;
@@ -15,32 +14,22 @@ use crate::{Budget, Error, Result, Source, Vpk};
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct WorldDescriptors {
-    /// Lighting, fog-of-war and colour grading.
+    /// Generic lighting, distance fog, sky, and colour grading.
     pub environment: WorldEnvironment,
-    /// Startup-active model placements and typed surfaces.
+    /// Startup-active world nodes and model placements.
     pub geometry: WorldGeometry,
-    /// Particle effects authored in the active entity lumps.
+    /// Generic `info_particle_system` particle spawns authored in the active entity lumps.
     pub particles: Vec<WorldParticle>,
 }
 
-/// Models placed by the world and terrain and water draws that address those placements.
+/// World nodes and model placements resolved from startup-active layers and entity lumps.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct WorldGeometry {
     /// Mapped world nodes in file order.
     pub nodes: Vec<WorldNodeRef>,
-    /// Model placements from active world nodes and entity lumps, including terrain and water.
+    /// Model placements from active world nodes and entity lumps.
     pub placements: Vec<WorldPropPlacement>,
-    /// Terrain draws using the Dota multiblend shader.
-    pub terrain: Vec<TerrainMeshRef>,
-    /// Water draws using the Dota water shader.
-    pub water: Vec<WaterSurfaceRef>,
-    /// Terrain material table addressed by the terrain draws.
-    pub terrain_materials: Vec<TerrainMaterial>,
-    /// Water material table addressed by the water draws.
-    pub water_materials: Vec<WaterMaterial>,
-    /// Model or material paths that could not be resolved in the provided packages.
-    pub missing_resources: Vec<String>,
 }
 
 /// A node and its associated grass data.
@@ -129,7 +118,7 @@ pub struct WorldMaterialOverride {
     pub linear_tint: Option<[f32; 3]>,
 }
 
-/// A map-authored particle spawn and its visibility flags.
+/// A map-authored `info_particle_system` particle spawn.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct WorldParticle {
@@ -141,17 +130,13 @@ pub struct WorldParticle {
     pub angles: [f64; 3],
     /// Whether it starts playing at map load.
     pub start_active: bool,
-    /// Visibility during day and night, respectively.
-    pub day_night: [bool; 2],
-    /// Visibility through fog of war.
-    pub show_in_fog: bool,
     /// Initial data control-point index and value, when authored.
     pub control_point: Option<(u32, [f64; 3])>,
 }
 
 impl WorldDescriptors {
-    /// Reads the world, startup-active entity lumps and node layers, and resolves terrain and
-    /// water shaders. Pass the map package first for map-local resources to take precedence.
+    /// Reads the world, startup-active entity lumps, world nodes, and model placements. Pass the
+    /// map package first for map-local resources to take precedence.
     pub fn read(src: &(impl Source + ?Sized), packages: &[&Vpk], world: &str) -> Result<Self> {
         Self::read_in(
             src,
@@ -161,8 +146,7 @@ impl WorldDescriptors {
         )
     }
 
-    /// Like read, charging scene and descriptor storage to the supplied budget. Model and
-    /// material reads use bounded per-file scratch budgets and a cumulative read limit.
+    /// Like read, charging scene and descriptor storage to the supplied budget.
     pub fn read_in(
         src: &(impl Source + ?Sized),
         packages: &[&Vpk],
@@ -172,7 +156,7 @@ impl WorldDescriptors {
         let mut load = |file: &str, budget: &mut Budget| data_in(src, packages, file, budget);
         let world = load(path, budget)?.ok_or_else(|| Error::NotFound(path.to_owned()))?;
         let lumps = active_entity_lumps_from_world(&world, None, budget, &mut load)?;
-        Self::from_world_data_and_lumps(src, packages, &world, &lumps, budget)
+        Self::from_world_data_and_lumps(&world, &lumps, &mut load, budget)
     }
 
     /// Reads world descriptors using entity lumps already loaded by the caller (for example via
@@ -201,24 +185,21 @@ impl WorldDescriptors {
         lumps: &[EntityLump],
         budget: &mut Budget,
     ) -> Result<Self> {
-        let world = data_in(src, packages, path, budget)?
-            .ok_or_else(|| Error::NotFound(path.to_owned()))?;
-        Self::from_world_data_and_lumps(src, packages, &world, lumps, budget)
+        let mut load = |file: &str, budget: &mut Budget| data_in(src, packages, file, budget);
+        let world = load(path, budget)?.ok_or_else(|| Error::NotFound(path.to_owned()))?;
+        Self::from_world_data_and_lumps(&world, lumps, &mut load, budget)
     }
 
     fn from_world_data_and_lumps(
-        src: &(impl Source + ?Sized),
-        packages: &[&Vpk],
         world: &Value,
         lumps: &[EntityLump],
+        load: &mut impl FnMut(&str, &mut Budget) -> Result<Option<Value>>,
         budget: &mut Budget,
     ) -> Result<Self> {
-        let mut load = |file: &str, budget: &mut Budget| data_in(src, packages, file, budget);
         let environment = WorldEnvironment::from_lumps_in(lumps, budget)?;
         let mut geometry = WorldGeometry::default();
-        geometry.read_nodes(world, lumps, &mut load, budget)?;
+        geometry.read_nodes(world, lumps, load, budget)?;
         let particles = geometry.read_entities(lumps, budget)?;
-        surface::resolve(&mut geometry, src, packages, budget)?;
         Ok(Self {
             environment,
             geometry,
@@ -484,10 +465,7 @@ fn node_transform(row: &Value) -> Result<[[f32; 4]; 3]> {
 }
 
 fn world_particle(row: &Value, budget: &mut Budget) -> Result<Option<WorldParticle>> {
-    if !matches!(
-        row.str_field("classname"),
-        Some("dota_world_particle_system" | "info_particle_system")
-    ) {
+    if row.str_field("classname") != Some("info_particle_system") {
         return Ok(None);
     }
     let Some(effect) = path_in(text(row, "effect_name"), budget)? else {
@@ -500,8 +478,6 @@ fn world_particle(row: &Value, budget: &mut Budget) -> Result<Option<WorldPartic
         origin: vector(row, "origin").unwrap_or_default(),
         angles: vector(row, "angles").unwrap_or_default(),
         start_active: boolean(row, "start_active").unwrap_or(true),
-        day_night: ["showatday", "showatnight"].map(|key| boolean(row, key).unwrap_or(true)),
-        show_in_fog: boolean(row, "show_in_fog").unwrap_or(true),
         control_point,
     }))
 }

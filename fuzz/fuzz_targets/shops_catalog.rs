@@ -2,7 +2,7 @@
 #![no_main]
 
 use heatel::fuzzing::files;
-use heatel::shops::{self, ShopTab};
+use heatel_dota::shops::{self, ShopTab};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

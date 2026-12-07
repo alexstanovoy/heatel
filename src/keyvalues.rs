@@ -5,9 +5,12 @@
 //! ```
 //! use heatel::keyvalues::{Kv, parse_kv};
 //!
-//! let tree = parse_kv(r#""DOTAAbilities" { "item_boots" { "ItemCost" "500" } }"#)?;
-//! let cost = tree.get("DOTAAbilities").and_then(|b| b.get("item_boots")).and_then(|b| b.get("ItemCost"));
-//! assert!(matches!(cost, Some(Kv::Text(t)) if t == "500"));
+//! let tree = parse_kv(r#""GameInfo" { "FileSystem" { "SteamAppId" "570" } }"#)?;
+//! let app = tree
+//!     .get("GameInfo")
+//!     .and_then(|b| b.get("FileSystem"))
+//!     .and_then(|b| b.get("SteamAppId"));
+//! assert!(matches!(app, Some(Kv::Text(t)) if t == "570"));
 //! # Ok::<(), heatel::Error>(())
 //! ```
 

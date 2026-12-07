@@ -3,6 +3,7 @@
 
 use heatel::fuzzing::files;
 use heatel::world::{WorldDescriptors, WorldEnvironment};
+use heatel_dota::world::DotaWorldDescriptors;
 use libfuzzer_sys::fuzz_target;
 
 const WORLD: &str = "maps/w/world.vwrld_c";
@@ -16,4 +17,5 @@ fuzz_target!(|data: &[u8]| {
     };
     let _ = WorldDescriptors::read(&source, &[&package], WORLD);
     let _ = WorldEnvironment::read(&source, &[&package], WORLD);
+    let _ = DotaWorldDescriptors::read(&source, &[&package], WORLD);
 });

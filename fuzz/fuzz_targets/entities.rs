@@ -3,14 +3,15 @@
 #![no_main]
 
 use heatel::Resource;
-use heatel::world::{EntityLump, lighting, placements};
+use heatel::world::placements;
+use heatel_dota::world::{DotaEnvironment, dota_particles, lighting, read_entity_lump};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(resource) = Resource::parse(data) else {
         return;
     };
-    let Ok(lump) = EntityLump::read(&resource) else {
+    let Ok(lump) = read_entity_lump(&resource) else {
         return;
     };
     let _ = lump.models();
@@ -19,4 +20,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(numbers.iter().all(|n| n.is_finite()), "{p:?}");
     }
     let _ = lighting(&lump.entities);
+    let lumps = [lump];
+    let _ = DotaEnvironment::from_lumps(&lumps);
+    let _ = dota_particles(&lumps);
 });

@@ -3,7 +3,7 @@
 #![no_main]
 
 use heatel::fuzzing::files;
-use heatel::portraits::framings;
+use heatel_dota::portraits::{MAX_TINT, framings};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -47,7 +47,7 @@ fuzz_target!(|data: &[u8]| {
                 b.tints
                     .as_flattened()
                     .iter()
-                    .all(|n| (0.0..=heatel::portraits::MAX_TINT).contains(n)),
+                    .all(|n| (0.0..=MAX_TINT).contains(n)),
                 "{:?}",
                 b.tints
             );

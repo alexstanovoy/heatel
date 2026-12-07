@@ -70,10 +70,6 @@ pub struct SoundSpatial<'a> {
     pub position_offset: Option<[f32; 3]>,
     /// Whether the event uses the source entity position.
     pub use_entity_position: Option<bool>,
-    /// Whether fog of war controls the volume.
-    pub use_fog_of_war: Option<bool>,
-    /// Search radius for fog-of-war visibility.
-    pub fog_of_war_radius: Option<f32>,
     /// Volume multiplier for the local player entity.
     pub volume_on_player_mult: Option<f32>,
 }
@@ -222,8 +218,6 @@ impl<'a> ResolvedSoundEvent<'a> {
             position: self.get("position").and_then(vector),
             position_offset: self.get("position_offset").and_then(vector),
             use_entity_position: self.flag("use_entity_position"),
-            use_fog_of_war: self.flag("volume_use_FOW"),
-            fog_of_war_radius: self.number("volume_FOW_radius"),
             volume_on_player_mult: self.number("volume_on_player_mult"),
         }
     }

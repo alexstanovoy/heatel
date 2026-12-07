@@ -2,7 +2,7 @@
 //! keeps stay within the bounds of the reader.
 #![no_main]
 
-use heatel::items_game::read_hero_items;
+use heatel_dota::items_game::read_hero_items;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

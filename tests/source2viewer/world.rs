@@ -6,7 +6,7 @@ use heatel::{
     Budget, DirSource, Vpk,
     kv3::Value,
     physics::{CornerStore, Physics},
-    world::{EntityLump, GridNav, WorldDescriptors},
+    world::{EntityLump, WorldDescriptors},
 };
 
 fn entities(fixture: &str) -> EntityLump {
@@ -310,18 +310,6 @@ fn s2v_wave3_world_surface_properties_surface_hash_matches_physics_default() {
             .and_then(Value::as_object)
             .is_some()
     );
-}
-
-#[test]
-#[ignore = "requires Source2Viewer fixture cache (run tools/fetch_s2v_fixtures.sh)"]
-fn s2v_wave3_world_gridnav_retains_edge_center_and_walkability() {
-    let grid = GridNav::read(&vrf("test_basic.gnv")).expect("Dota navigation grid");
-    assert_eq!(grid.edge, 64.0);
-    assert_eq!(grid.center, [32.0, 32.0]);
-    assert_eq!((grid.width, grid.height), (64, 64));
-    assert_eq!(grid.min, [-32, -32]);
-    assert!(grid.walkable(-32, -32));
-    assert_eq!(grid.flags(-33, -32), None);
 }
 
 fn polygon_nav_header(bytes: &[u8], fixture: &str, version: u32, subversion: u32) {

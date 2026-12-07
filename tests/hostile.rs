@@ -13,9 +13,8 @@ use heatel::gltf::{GltfOptions, write_glb};
 use heatel::material::Material;
 use heatel::model::{Bone, Mesh, Primitive};
 use heatel::particle::{Field, Operator, System};
-use heatel::tooltips::{Wanted, tooltips};
 use heatel::vertices::Vertices;
-use heatel::world::{Band, WorldOptions, export_world};
+use heatel::world::{DiagonalBand, WorldOptions, export_world};
 use heatel::{Model, Resource, SliceSource, Source, Vpk, kv3};
 
 #[path = "common/kv3.rs"]
@@ -608,7 +607,7 @@ fn export<'a>(
     };
     let vpk = Vpk::open(&src, "maps/w.vpk").unwrap();
     src.reads.borrow_mut().clear();
-    let band = Band {
+    let band = DiagonalBand {
         half_width: 1e9,
         v_min: -1e9,
         v_max: 1e9,
@@ -690,64 +689,6 @@ fn names_placed_again_and_again_are_charged_for_every_copy() {
     let long = "m".repeat(64 << 10);
     assert!(export(&world(1, 8000, &long)).0.is_err());
     assert!(export(&world(1, 8000, "m")).0.is_ok());
-}
-
-/// Each key of a script block was looked up among all before it, and each unclosed `/*` was
-/// searched to the end of the text: quadratic in the file's size.
-#[test]
-fn tooltip_scripts_read_in_linear_time() {
-    let wanted = Wanted {
-        names: vec!["item_boots".to_owned()],
-        heroes: Vec::new(),
-    };
-    let localization = b"\"DOTA_Tooltip_ability_item_boots\" \"Boots\"\n";
-    let mut script = String::from("\"DOTAAbilities\" {\n");
-    for i in 0..300_000 {
-        script += &format!("\"k{i}\" \"v\"\n");
-    }
-    script += &"/* ".repeat(300_000);
-    script += "\"item_boots\" { \"ItemCost\" \"500\" } }";
-    let found = tooltips(&wanted, localization, &[script.as_bytes()]).unwrap();
-    assert_eq!(found["item_boots"].name, "Boots");
-    assert_eq!(found["item_boots"].cost.as_deref(), Some("500"));
-    let huge = vec![b' '; 17 << 20];
-    assert!(tooltips(&wanted, localization, &[&huge]).is_err());
-}
-
-/// A quote that never closes, followed by escaped quotes only, had each of those quotes searched
-/// to the end of the text again: quadratic in the file's size.
-#[test]
-fn scripts_with_an_unclosed_quote_read_in_linear_time() {
-    let mut script =
-        String::from("\"DOTAAbilities\" { \"item_blink\" { \"ItemCost\" \"2250\" } }\n\"");
-    script += &"\\\"".repeat(1 << 20);
-    let found = heatel::scripts::entries(script.as_bytes()).unwrap();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name, "item_blink");
-}
-
-/// Each quote of `portraits.txt` was searched to the end of its line for the line's end: a
-/// Portraits block on one line of many keys and values took quadratic time (23 s at 2 MiB).
-/// A file of the largest size read, on one line, reads in well under a second; 10 s leaves room
-/// for a loaded machine, and a quadratic scan takes some half an hour.
-#[test]
-fn a_portraits_file_on_one_line_reads_in_linear_time() {
-    use heatel::portraits::framings;
-    let pairs = "\"k\" \"v\" ".repeat((16 << 20) / 8 - 64);
-    let file = format!(
-        "\"Portraits\" {{ \"models/a.vmdl\" {{ {pairs} }} \"models/b.vmdl\" {{ \"k\" \"v\" }} }}"
-    );
-    assert!(file.len() <= 16 << 20, "{}", file.len());
-    let started = std::time::Instant::now();
-    let read = framings(file.as_bytes(), &[("b", "models/b.vmdl")]).expect("a file of Portraits");
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
-    assert_eq!(
-        read.refused.len(),
-        1,
-        "b's entry lacks its numbers: {:?}",
-        read.refused
-    );
 }
 
 #[test]
@@ -1223,64 +1164,6 @@ fn a_dangling_keyvalues_key_is_charged_as_it_is_copied() {
     let mut budget = heatel::Budget::new(1 << 10);
     let error = heatel::keyvalues::parse_kv_in(&text, &mut budget).unwrap_err();
     assert!(error.to_string().contains("more than it may"), "{error}");
-}
-
-/// A portrait entry that reading the code found taken or the whole file refused for: a tint of 2 (Dota's
-/// own, which the fuzz target once held to 1), a far plane at the near floor, an entry that is no
-/// KeyValues among good ones, an error repeating megabytes of the file, more entries than any
-/// file has. Each framing read holds every number within its bounds; refusals are short.
-#[test]
-fn hostile_portrait_entries_are_refused_alone_and_bounded() {
-    use heatel::portraits::{MAX_TINT, MIN_FAR, framings};
-    let good = r#""PortraitLightPosition" "1 2 3" "PortraitLightAngles" "1 2 0" "PortraitLightFOV" "90"
-        "PortraitLightColor" "255 255 255" "PortraitAmbientColor" "9 9 9"
-        "PortraitAmbientDirection" "-1 -1 -1"
-        "PortraitBackgroundTexture" "materials/a.vmat" "PortraitBackgroundColor4" "2 2 .5"
-        "cameras" { "default" { "PortraitPosition" "100 0 100" "PortraitAngles" "0 180 0" "PortraitFOV" "25" } }"#;
-    let huge = "9".repeat(4 << 20);
-    let entry = |name: &str, extra: &str| format!("\"models/{name}.vmdl\" {{ {good} {extra} }}\n");
-    let near = good.replacen(
-        "\"PortraitFOV\" \"25\"",
-        "\"PortraitFOV\" \"25\" \"PortraitFar\" \"8\"",
-        1,
-    );
-    let ok = entry("ok", "");
-    let long = entry("long", &format!("\"PortraitAmbientScale\" \"{huge}\""));
-    let broken = "\"models/broken.vmdl\" { \"PortraitLightColor\" }";
-    let file =
-        format!("\"Portraits\" {{\n{ok}\"models/near.vmdl\" {{ {near} }}\n{broken}\n{long}}}");
-    let wanted = [
-        ("ok", "models/ok.vmdl"),
-        ("near", "models/near.vmdl"),
-        ("broken", "models/broken.vmdl"),
-        ("long", "models/long.vmdl"),
-    ];
-    let read = framings(file.as_bytes(), &wanted).expect("a file of Portraits");
-    let labels: Vec<&str> = read.framings.iter().map(|f| f.label.as_str()).collect();
-    assert_eq!(labels, ["ok"]);
-    let refused: Vec<&str> = read.refused.iter().map(|r| r.label.as_str()).collect();
-    assert_eq!(refused.len(), 3, "{:?}", read.refused);
-    assert!(
-        read.refused.iter().all(|r| r.why.len() < 200),
-        "{:?}",
-        refused
-    );
-    let f = &read.framings[0];
-    assert!(f.camera.far > MIN_FAR);
-    let tints = f.background.as_ref().expect("a background").tints;
-    assert!(
-        tints
-            .as_flattened()
-            .iter()
-            .all(|t| (0.0..=MAX_TINT).contains(t))
-    );
-    assert_eq!(tints[3], [2.0, 2.0, 0.5]);
-    let many = format!("\"Portraits\" {{ {} }}", "\"m\" { }".repeat(70_000));
-    let why = framings(many.as_bytes(), &[])
-        .map(|_| ())
-        .unwrap_err()
-        .to_string();
-    assert!(why.contains("more entries than any file has"), "{why}");
 }
 
 #[test]

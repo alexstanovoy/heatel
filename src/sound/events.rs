@@ -56,10 +56,6 @@ pub struct SoundEvent {
     pub duration: Option<f32>,
     /// The factor the volume gets on the entity of the player the game is played on.
     pub volume_on_player_mult: Option<f32>,
-    /// Whether the volume follows the fog of war: heard only where the source is in sight.
-    pub use_fog_of_war: Option<bool>,
-    /// The radius about the source within which sight counts, when it follows the fog of war.
-    pub fog_of_war_radius: Option<f32>,
     /// The events it plays along with.
     pub layers: Vec<SoundLayer>,
     /// How many of it may sound at once, and the instances that are repeats of one sound;
@@ -115,10 +111,6 @@ pub struct SoundDefaults {
     pub distance_max: Option<f32>,
     /// The factor on the entity of the player.
     pub volume_on_player_mult: Option<f32>,
-    /// Whether the volume follows the fog of war.
-    pub use_fog_of_war: Option<bool>,
-    /// The radius about the source within which sight counts.
-    pub fog_of_war_radius: Option<f32>,
 }
 
 /// An event played along with another.
@@ -269,8 +261,6 @@ fn event(name: &str, v: &Value, budget: &mut Budget) -> Result<SoundEvent> {
         fade_out: number("volume_fade_out"),
         duration: number("vsnd_duration"),
         volume_on_player_mult: number("volume_on_player_mult"),
-        use_fog_of_war: number("volume_use_FOW").map(|n| n != 0.0),
-        fog_of_war_radius: number("volume_FOW_radius"),
         limits,
         layers: [layer2, layer3]
             .into_iter()
@@ -402,8 +392,6 @@ fn stack_defaults<'a>(
         sound_level: float("soundlevel")?,
         distance_max: float("distance_max")?,
         volume_on_player_mult: float("volume_on_player_mult")?,
-        use_fog_of_war: float("volume_use_FOW")?.map(|n| n != 0.0),
-        fog_of_war_radius: float("volume_FOW_radius")?,
     })
 }
 
@@ -470,28 +458,22 @@ mod tests {
     }
 
     #[test]
-    fn a_stack_states_its_defaults_as_strings_and_an_event_its_player_and_fog_fields_as_numbers() {
+    fn a_stack_states_its_defaults_as_strings_and_an_event_its_player_fields_as_numbers() {
         let stack = obj(&[
             ("soundlevel", Value::String("70".into())),
             ("volume_on_player_mult", Value::String("1.250000".into())),
-            ("volume_use_FOW", Value::String("0.000000".into())),
         ]);
         let defaults = stack_defaults("t", |key| stack.get(key)).expect("defaults");
         assert_eq!(defaults.sound_level, Some(70.0));
         assert_eq!(defaults.volume_on_player_mult, Some(1.25));
-        assert_eq!(defaults.use_fog_of_war, Some(false));
         assert_eq!(defaults.distance_max, None);
 
         let event = event_of(
             "Test.Event",
-            &[
-                ("volume_use_FOW", Value::Float(1.0)),
-                ("volume_FOW_radius", Value::Float(300.0)),
-            ],
+            &[("volume_on_player_mult", Value::Float(0.75))],
         )
         .expect("an event");
-        assert_eq!(event.use_fog_of_war, Some(true));
-        assert_eq!(event.fog_of_war_radius, Some(300.0));
+        assert_eq!(event.volume_on_player_mult, Some(0.75));
     }
 
     #[test]

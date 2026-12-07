@@ -156,11 +156,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "heatel_dota"
+version = "0.2.3"
+dependencies = [
+ "heatel",
+]
+
+[[package]]
 name = "heatel_fuzz"
 version = "0.0.0"
 dependencies = [
  "gltf",
  "heatel",
+ "heatel_dota",
  "libfuzzer-sys",
  "serde_json",
 ]
