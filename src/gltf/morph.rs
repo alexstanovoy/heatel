@@ -3,8 +3,9 @@ use std::collections::HashMap;
 
 use super::{JSON_ITEM, bad};
 use crate::anim::{Keys, MorphTrack};
-use crate::coords::{max_ordered, min_ordered};
-use crate::face::{Flex, Op, Target};
+use crate::face::{Flex, Target};
+#[cfg(test)]
+use crate::face::{Op, evaluate};
 use crate::{Budget, Result};
 
 pub(super) struct FaceMesh<'a> {
@@ -102,13 +103,7 @@ impl FaceMesh<'_> {
                     *value = scalar(keys, cursor, t);
                 }
             }
-            descs.fill(0.0);
-            for (desc, ops) in &flex.rules {
-                let weight = evaluate(ops, &values, &descs, &mut stack)?;
-                *descs
-                    .get_mut(*desc)
-                    .ok_or_else(|| bad("flex rule destination"))? = weight;
-            }
+            flex.weights(&values, &mut descs, &mut stack)?;
             for target in self.targets {
                 weights.push(
                     *descs
@@ -136,44 +131,6 @@ fn scalar(keys: &Keys<1>, cursor: &mut usize, t: f32) -> f32 {
     let start = keys.times[*cursor];
     let f = (t - start) / (end - start);
     a * (1.0 - f) + keys.values[*cursor + 1][0] * f
-}
-
-// A caller can also construct the public Flex and Op values directly.
-fn evaluate(ops: &[Op], controllers: &[f32], descs: &[f32], stack: &mut Vec<f32>) -> Result<f32> {
-    stack.clear();
-    let pop = |stack: &mut Vec<f32>| stack.pop().ok_or_else(|| bad("flex rule stack underflow"));
-    for op in ops {
-        let value = match *op {
-            Op::Const(v) => v,
-            Op::Fetch1(i) => *controllers
-                .get(i)
-                .ok_or_else(|| bad("flex controller index"))?,
-            Op::Fetch2(i) => *descs.get(i).ok_or_else(|| bad("flex description index"))?,
-            Op::Neg => -pop(stack)?,
-            binary => {
-                let b = pop(stack)?;
-                let a = pop(stack)?;
-                match binary {
-                    Op::Add => a + b,
-                    Op::Sub => a - b,
-                    Op::Mul => a * b,
-                    Op::Div if b <= 1e-4 => 0.0,
-                    Op::Div => a / b,
-                    Op::Max => max_ordered(a, b),
-                    Op::Min => min_ordered(a, b),
-                    _ => return Err(bad("invalid binary flex operation")),
-                }
-            }
-        };
-        if !value.is_finite() {
-            return Err(bad("non-finite flex rule result"));
-        }
-        stack.push(value);
-    }
-    match stack.as_slice() {
-        [weight] => Ok(*weight),
-        _ => Err(bad("flex rule result count")),
-    }
 }
 
 #[cfg(test)]

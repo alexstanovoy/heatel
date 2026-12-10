@@ -9,7 +9,7 @@
 //! normal delta (and a wrinkle weight).
 
 use crate::budget::Budget;
-use crate::coords::{self, finite};
+use crate::coords::{self, finite, max_ordered, min_ordered};
 use crate::error::{Result, malformed};
 use crate::kv3::Value;
 
@@ -369,6 +369,27 @@ fn rects(
 }
 
 impl Flex {
+    /// Runs the mesh's rules in order over its controller values in model units.
+    ///
+    /// `weights` has one entry per description and is reset before evaluating the rules.
+    /// `stack` is reusable scratch space. An invalid rule or non-finite result is an error.
+    pub fn weights(
+        &self,
+        controllers: &[f32],
+        weights: &mut [f32],
+        stack: &mut Vec<f32>,
+    ) -> Result<()> {
+        if controllers.len() != self.controllers.len() || weights.len() != self.descs.len() {
+            return Err(flex_error("controller or description count"));
+        }
+        weights.fill(0.0);
+        for (desc, ops) in &self.rules {
+            let weight = evaluate(ops, controllers, weights, stack)?;
+            *weights.get_mut(*desc).ok_or_else(|| flex_error("destination index"))? = weight;
+        }
+        Ok(())
+    }
+
     /// `m_FlexDesc`, `m_FlexControllers` and `m_FlexRules`. Rules with an operation this reader
     /// does not know are left out whole (their flex keeps its rest weight); a malformed one is
     /// an error.
@@ -469,6 +490,48 @@ fn balanced(ops: &[Op]) -> bool {
         };
     }
     depth == 1
+}
+
+fn flex_error(detail: &str) -> crate::Error {
+    malformed("flex rule", detail)
+}
+
+// A caller can also construct the public Flex and Op values directly.
+pub(crate) fn evaluate(ops: &[Op], controllers: &[f32], descs: &[f32], stack: &mut Vec<f32>) -> Result<f32> {
+    stack.clear();
+    let pop = |stack: &mut Vec<f32>| stack.pop().ok_or_else(|| flex_error("flex rule stack underflow"));
+    for op in ops {
+        let value = match *op {
+            Op::Const(v) => v,
+            Op::Fetch1(i) => *controllers
+                .get(i)
+                .ok_or_else(|| flex_error("flex controller index"))?,
+            Op::Fetch2(i) => *descs.get(i).ok_or_else(|| flex_error("flex description index"))?,
+            Op::Neg => -pop(stack)?,
+            binary => {
+                let b = pop(stack)?;
+                let a = pop(stack)?;
+                match binary {
+                    Op::Add => a + b,
+                    Op::Sub => a - b,
+                    Op::Mul => a * b,
+                    Op::Div if b <= 1e-4 => 0.0,
+                    Op::Div => a / b,
+                    Op::Max => max_ordered(a, b),
+                    Op::Min => min_ordered(a, b),
+                    _ => return Err(flex_error("invalid binary flex operation")),
+                }
+            }
+        };
+        if !value.is_finite() {
+            return Err(flex_error("non-finite flex rule result"));
+        }
+        stack.push(value);
+    }
+    match stack.as_slice() {
+        [weight] => Ok(*weight),
+        _ => Err(flex_error("flex rule result count")),
+    }
 }
 
 #[cfg(test)]

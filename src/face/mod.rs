@@ -6,6 +6,8 @@ mod morph;
 mod phonemes;
 mod vcd;
 
+#[cfg(test)]
+pub(crate) use morph::evaluate;
 pub use morph::{Controller, Flex, MorphSet, Op, Target};
 pub use phonemes::{PhonemeSetting, PhonemeTable};
 pub use vcd::{FlexEvent, FlexTrack, RampKey, Scene};

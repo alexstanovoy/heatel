@@ -2,6 +2,9 @@
 
 use heatel::sound::ResolvedSoundEvent;
 
+/// Authored controller settings for Dota's shared speech phonemes.
+pub const PHONEME_TABLE_SOURCE: &str = "expressions/heroes/phonemes.txt";
+
 /// Fog-of-war volume gating authored on a Dota 2 sound event or its operator stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[non_exhaustive]
