@@ -385,7 +385,9 @@ impl Flex {
         weights.fill(0.0);
         for (desc, ops) in &self.rules {
             let weight = evaluate(ops, controllers, weights, stack)?;
-            *weights.get_mut(*desc).ok_or_else(|| flex_error("destination index"))? = weight;
+            *weights
+                .get_mut(*desc)
+                .ok_or_else(|| flex_error("destination index"))? = weight;
         }
         Ok(())
     }
@@ -497,16 +499,27 @@ fn flex_error(detail: &str) -> crate::Error {
 }
 
 // A caller can also construct the public Flex and Op values directly.
-pub(crate) fn evaluate(ops: &[Op], controllers: &[f32], descs: &[f32], stack: &mut Vec<f32>) -> Result<f32> {
+pub(crate) fn evaluate(
+    ops: &[Op],
+    controllers: &[f32],
+    descs: &[f32],
+    stack: &mut Vec<f32>,
+) -> Result<f32> {
     stack.clear();
-    let pop = |stack: &mut Vec<f32>| stack.pop().ok_or_else(|| flex_error("flex rule stack underflow"));
+    let pop = |stack: &mut Vec<f32>| {
+        stack
+            .pop()
+            .ok_or_else(|| flex_error("flex rule stack underflow"))
+    };
     for op in ops {
         let value = match *op {
             Op::Const(v) => v,
             Op::Fetch1(i) => *controllers
                 .get(i)
                 .ok_or_else(|| flex_error("flex controller index"))?,
-            Op::Fetch2(i) => *descs.get(i).ok_or_else(|| flex_error("flex description index"))?,
+            Op::Fetch2(i) => *descs
+                .get(i)
+                .ok_or_else(|| flex_error("flex description index"))?,
             Op::Neg => -pop(stack)?,
             binary => {
                 let b = pop(stack)?;
