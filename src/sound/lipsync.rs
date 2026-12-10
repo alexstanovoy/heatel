@@ -147,7 +147,8 @@ impl Lipsync {
     /// The older binary layout: at byte 16 of `DATA` a `u32` offset (from its own field, 0 for
     /// none) to the sentence: a voice-duck flag (`u32`), then the phonemes and the emphasis
     /// samples, each an offset (from its own field) and a count. A phoneme is its start and end
-    /// (`f32`) and its code (`u32`); an emphasis sample its time and value (`f32`).
+    /// (`f32`) and its code (`u16`) followed by two padding bytes. An emphasis sample
+    /// stores its time and value (`f32`).
     fn from_data(data: &[u8]) -> Result<Self> {
         let mut c = Cursor::new(data, WHAT);
         c.take(16)?;
@@ -165,11 +166,13 @@ impl Lipsync {
         let mut c = Cursor::at(data, sentence, WHAT)?;
         c.u32()?;
         let phonemes = table(data, &mut c, 12, MAX_PHONEMES, |r| {
-            Ok(Phoneme {
+            let phoneme = Phoneme {
                 start: r.f32()?,
                 end: r.f32()?,
-                code: r.u32()?,
-            })
+                code: u32::from(r.u16()?),
+            };
+            r.take(2)?;
+            Ok(phoneme)
         })?;
         let emphasis = table(data, &mut c, 8, MAX_KEYS, |r| Ok((r.f32()?, r.f32()?)))?;
         Self {
@@ -326,6 +329,20 @@ fn table<T>(
 #[cfg(test)]
 mod tests {
     use super::token;
+
+    #[test]
+    fn legacy_phoneme_padding_does_not_change_its_code() {
+        let mut data = [0u8; 56];
+        data[16..20].copy_from_slice(&4u32.to_le_bytes());
+        data[24..28].copy_from_slice(&20u32.to_le_bytes());
+        data[28..32].copy_from_slice(&1u32.to_le_bytes());
+        data[44..48].copy_from_slice(&0.125f32.to_le_bytes());
+        data[48..52].copy_from_slice(&0.25f32.to_le_bytes());
+        data[52..54].copy_from_slice(&0x025au16.to_le_bytes());
+        data[54..56].fill(0xff);
+        let sentence = super::Lipsync::from_data(&data).unwrap();
+        assert_eq!(sentence.phonemes[0].code, 0x025a);
+    }
 
     /// The hashes a voice line of Pudge's names its curves by are his flex controllers' names.
     #[test]
