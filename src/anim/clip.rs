@@ -750,12 +750,15 @@ pub(super) fn listing<'a>(
     let mut out = Vec::with_capacity(count);
     let mut taken = HashSet::new();
     if let Some(sequences) = sequences {
-        memory.slots::<(&str, &Value)>(descs.len().saturating_mul(2))?;
+        memory.slots::<(String, &Value)>(descs.len().saturating_mul(2))?;
         memory.slots::<&str>(seq_count.saturating_mul(2))?;
-        let by_name: HashMap<&str, &Value> = descs
-            .iter()
-            .map(|d| (d.str_field("m_name").unwrap_or_default(), d))
-            .collect();
+        // Names are matched as Source matches them, without regard to case; the first of names
+        // that differ only in case wins.
+        let mut by_name: HashMap<String, &Value> = HashMap::with_capacity(descs.len());
+        for desc in descs {
+            let name = desc.str_field("m_name").unwrap_or_default();
+            by_name.entry(name.to_ascii_lowercase()).or_insert(desc);
+        }
         let referenced = sequences.array("m_localSequenceNameArray");
         for sequence in sequences.array("m_localS1SeqDescArray") {
             let first = sequence
@@ -764,7 +767,7 @@ pub(super) fn listing<'a>(
                 .and_then(Value::as_usize)
                 .and_then(|i| referenced.get(i))
                 .and_then(Value::as_str);
-            if let Some(&desc) = first.and_then(|f| by_name.get(f)) {
+            if let Some(&desc) = first.and_then(|f| by_name.get(&f.to_ascii_lowercase())) {
                 let own = sequence.str_field("m_sName").unwrap_or_default();
                 taken.insert(own);
                 out.push((own, desc, Some(sequence)));

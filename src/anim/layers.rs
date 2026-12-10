@@ -510,26 +510,28 @@ fn references(
     sequences: &[LayeredSequence],
     budget: &mut Budget,
 ) -> Result<Vec<SequenceReference>> {
-    let clips: HashMap<_, _> = clips
-        .iter()
-        .enumerate()
-        .map(|(i, clip)| (clip.name.as_str(), i))
-        .collect();
-    let sequences: HashMap<_, _> = sequences
-        .iter()
-        .enumerate()
-        .map(|(i, seq)| (seq.name.as_str(), i))
-        .collect();
+    // Names are matched as Source matches them, without regard to case; the first of names that
+    // differ only in case wins.
+    let by_name = |names: &mut dyn Iterator<Item = &str>| {
+        let mut index = HashMap::new();
+        for (i, name) in names.enumerate() {
+            index.entry(name.to_ascii_lowercase()).or_insert(i);
+        }
+        index
+    };
+    let clips = by_name(&mut clips.iter().map(|clip| clip.name.as_str()));
+    let sequences = by_name(&mut sequences.iter().map(|seq| seq.name.as_str()));
     read_array(
         value,
         "m_localSequenceNameArray",
         budget,
         |entry, budget| {
             let name = entry.as_str().unwrap_or_default();
+            let key = name.to_ascii_lowercase();
             Ok(SequenceReference {
                 name: budget.copy(name)?,
-                clip: clips.get(name).copied(),
-                sequence: sequences.get(name).copied(),
+                clip: clips.get(&key).copied(),
+                sequence: sequences.get(&key).copied(),
             })
         },
     )
@@ -615,5 +617,56 @@ mod tests {
         let blend = blend_grid(&fetch, &mut Budget::default()).unwrap();
         assert_eq!(blend.pose_keys[0][0].to_bits(), 0x7fc0_0000);
         assert_eq!(blend.pose_keys[0][1].to_bits(), 0x8000_0000);
+    }
+
+    /// A shipped model can list its sequence names in lower case and name its clips in camel
+    /// case.
+    #[test]
+    fn a_sequence_name_finds_its_clip_whatever_the_case() {
+        let clip = AnimationInfo {
+            name: "earthSpirit_idle".into(),
+            flags: AnimationFlags::read(&Value::Null),
+            activity_entries: Vec::new(),
+            frames: 1,
+            fps: 30.0,
+            events: Vec::new(),
+        };
+        let names = Value::object([(
+            "m_localSequenceNameArray",
+            Value::from(vec![Value::from("earthspirit_idle")]),
+        )]);
+        let found = references(&names, &[clip], &[], &mut Budget::default()).unwrap();
+        assert_eq!(found[0].clip, Some(0));
+    }
+
+    #[test]
+    fn a_sequence_pairs_with_its_clip_descriptor_whatever_the_case() {
+        let descs = [Value::object([("m_name", Value::from("earthSpirit_idle"))])];
+        let sequences = Value::object([
+            (
+                "m_localSequenceNameArray",
+                Value::from(vec![Value::from("earthspirit_idle")]),
+            ),
+            (
+                "m_localS1SeqDescArray",
+                Value::from(vec![Value::object([
+                    ("m_sName", Value::from("earthSpirit_idle")),
+                    (
+                        "m_fetch",
+                        Value::object([(
+                            "m_localReferenceArray",
+                            Value::from(vec![Value::from(0_i64)]),
+                        )]),
+                    ),
+                ])]),
+            ),
+        ]);
+        let listed =
+            super::super::clip::listing(Some(&sequences), &descs, &mut Budget::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].2.is_some(),
+            "the clip is listed with its sequence"
+        );
     }
 }
