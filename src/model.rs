@@ -152,17 +152,32 @@ impl Model {
         Self::read_parts(resource, &data, &ctrl, selection, None, budget)
     }
 
-    /// The box Dota picks the model by: the union of the hitboxes of its default hitbox set, in
-    /// the model's own Source space (inches) with the skeleton at rest. `None` for a model that
-    /// has no hitboxes.
+    /// The union of the hitboxes of the model's default hitbox set (else its first set), in the
+    /// model's own Source space (inches) with the skeleton at rest. `None` for a model that has
+    /// no hitboxes.
     pub fn hitbox_bounds(resource: &Resource) -> Result<Option<[[f32; 3]; 2]>> {
+        Self::union_of_hitboxes(resource, default_hitboxes)
+    }
+
+    /// Like [`hitbox_bounds`](Self::hitbox_bounds) for the hitbox set named `set`: `None` when the
+    /// model has no such set, or none of its hitboxes stands on a bone of the model.
+    pub fn hitbox_set_bounds(resource: &Resource, set: &str) -> Result<Option<[[f32; 3]; 2]>> {
+        Self::union_of_hitboxes(resource, |data| {
+            named_hitboxes(data, set).unwrap_or_default()
+        })
+    }
+
+    fn union_of_hitboxes(
+        resource: &Resource,
+        hitboxes_of: impl Fn(&Value) -> Vec<Hitbox>,
+    ) -> Result<Option<[[f32; 3]; 2]>> {
         let mut budget = Budget::with_limit("model hitboxes", MAX_MODEL_BYTES);
         let data = resource
             .data_in(&mut budget)
             .ok_or_else(|| malformed("model", "no DATA"))??;
         let bones = source_skeleton(&data, &mut budget)?;
         for document in resource.kv3_blocks_in(b"MDAT", &mut budget) {
-            let hitboxes = default_hitboxes(&document?.root);
+            let hitboxes = hitboxes_of(&document?.root);
             if let Some(bounds) = hitbox_union(&bones, &hitboxes) {
                 return Ok(Some(bounds));
             }
@@ -327,18 +342,23 @@ struct Hitbox {
 
 /// The hitboxes of a mesh data block's set named `default`, else of its first set.
 fn default_hitboxes(data: &Value) -> Vec<Hitbox> {
-    let sets = data.array("m_hitboxsets");
-    let set = sets
-        .iter()
-        .find(|set| {
-            set.get("value")
-                .and_then(|value| value.str_field("m_name"))
-                .is_some_and(|name| name == "default")
-        })
-        .or_else(|| sets.first());
-    let Some(value) = set.map(|set| set.get("value").unwrap_or(set)) else {
-        return Vec::new();
-    };
+    named_hitboxes(data, "default")
+        .or_else(|| data.array("m_hitboxsets").first().map(hitboxes_of_set))
+        .unwrap_or_default()
+}
+
+/// The hitboxes of a mesh data block's set named `name`; `None` when it has no such set.
+fn named_hitboxes(data: &Value, name: &str) -> Option<Vec<Hitbox>> {
+    let set = data.array("m_hitboxsets").iter().find(|set| {
+        set.get("value")
+            .and_then(|value| value.str_field("m_name"))
+            .is_some_and(|set_name| set_name == name)
+    })?;
+    Some(hitboxes_of_set(set))
+}
+
+fn hitboxes_of_set(set: &Value) -> Vec<Hitbox> {
+    let value = set.get("value").unwrap_or(set);
     value
         .array("m_HitBoxes")
         .iter()
@@ -1199,6 +1219,35 @@ mod tests {
         };
         let hitboxes = [on("missing", 100.0), on("root", 1.0)];
         assert_eq!(hitbox_union(&bones, &hitboxes), Some([[0.0; 3], [1.0; 3]]));
+    }
+
+    fn hitbox_sets() -> Value {
+        let text = br#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+        {
+            m_hitboxsets =
+            [
+                { key = "default", value = { m_name = "default", m_HitBoxes = [
+                    { m_sBoneName = "root", m_vMinBounds = [ 0.0, 0.0, 0.0 ], m_vMaxBounds = [ 1.0, 1.0, 1.0 ] } ] } },
+                { key = "select_low", value = { m_name = "select_low", m_HitBoxes = [
+                    { m_sBoneName = "root", m_vMinBounds = [ -5.0, -5.0, 0.0 ], m_vMaxBounds = [ 5.0, 5.0, 9.0 ] } ] } },
+            ]
+        }"#;
+        kv3::parse_text(text).expect("a hitbox set list").root
+    }
+
+    #[test]
+    fn named_hitboxes_finds_the_set_by_its_name_and_none_for_an_absent_one() {
+        let data = hitbox_sets();
+        let low = named_hitboxes(&data, "select_low").expect("the set is there");
+        assert_eq!(low.len(), 1);
+        assert_eq!(low[0].max, [5.0, 5.0, 9.0]);
+        assert!(named_hitboxes(&data, "select_high").is_none());
+    }
+
+    #[test]
+    fn default_hitboxes_takes_the_default_set_even_when_another_comes_first() {
+        let data = hitbox_sets();
+        assert_eq!(default_hitboxes(&data)[0].max, [1.0, 1.0, 1.0]);
     }
 
     #[test]
