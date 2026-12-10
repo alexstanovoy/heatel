@@ -16,6 +16,7 @@
 [`Scene`]: face::Scene
 [`Model`]: model::Model
 [`Material`]: material::Material
+[`Shader`]: shader::Shader
 [`Clip`]: anim::Clip
 [`read_sequences`]: anim::read_sequences
 [`System`]: particle::System
@@ -71,6 +72,7 @@ pub mod particle;
 pub mod physics;
 /// Compiled Source 2 resources: the block container every `*_c` file is.
 pub mod resource;
+pub mod shader;
 pub mod sound;
 /// Where files are read from: a folder on disk, or in-memory and browser files.
 pub mod source;

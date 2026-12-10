@@ -12,6 +12,7 @@ Sibling projects: `gemdota` uses `heatel` to load and cook Dota 2 assets, and `b
 | `vtex_c` textures | [`Texture`] (all mip levels, block formats) | PNG, native KTX2 |
 | `vsnd_c` sounds, `vsndevts_c`, `vrr_c` | [`Sound`], [`Lipsync`], [`read_sound_events`], [`read_response_rules`] | WAV, MP3 |
 | `vmdl_c`, `vmat_c`, animations, sequences, `MRPH`, `vcd_c` | [`Model`], [`Material`], [`Clip`], [`read_sequences`], [`MorphSet`], [`Scene`] | `.glb` with PNG/KTX2 & morphs |
+| `vcs` version 72 compiled shaders | [`Shader`] features, combo definitions, defaults, and per-variant bindings | SPIR-V and JSON layout |
 | `vpcf_c` particles, `vwrld_c`/`vents_c` worlds, `PHYS` | [`System`], [`EntityLump`], [`placements`], [`Physics`] | JSON (`serde`), `.gltf` + `.bin` |
 | Steam / Source 2 install discovery | [`locate`], [`find_game_dir`] | install paths |
 
@@ -55,6 +56,22 @@ cargo run --release --example vpk_list -- "/path/to/dota 2 beta/game/dota" model
 cargo run --release --example model_to_gltf -- "/path/to/dota 2 beta/game/dota" models/heroes/pudge/pudge.vmdl_c out/ pudge_walkN_anim
 ```
 
+Read the material's Vulkan shader and extract a selected variant from a local build-6997
+install. The example takes the material's authored feature values and the requested render
+mode. Pass additional static or dynamic combo values as `NAME=VALUE` arguments.
+
+```sh
+cargo run --release --features serde --example shader_variant -- \
+  "/path/to/dota 2 beta/game/dota" materials/water/water_generic_000.vmat_c ps river \
+  --mode DotaForward D_FOW=1 \
+  --dictionary-source "/path/to/dota 2 beta/game/bin/linuxsteamrt64/libmaterialsystem2.so"
+```
+
+The example writes `river.spv` and `river.json`. Pass `features` as the stage to list the
+modes, feature definitions, and parameter declarations. A shader name ending in `.vfx` can
+also select the shader directly. `--dictionary FILE` accepts the original Zstandard dictionary
+as a separate input.
+
 ## Valve assets
 
 `heatel` ships no Valve content and is not affiliated with or endorsed by Valve Corporation (Dota 2 and Source 2 are trademarks of Valve Corporation). It reads files only from the user's own local game installation, and converted outputs remain subject to Valve's terms.
@@ -85,6 +102,7 @@ MIT, see the `LICENSE` file.
 [`Scene`]: https://docs.rs/heatel/latest/heatel/face/struct.Scene.html
 [`Model`]: https://docs.rs/heatel/latest/heatel/model/struct.Model.html
 [`Material`]: https://docs.rs/heatel/latest/heatel/material/struct.Material.html
+[`Shader`]: https://docs.rs/heatel/latest/heatel/shader/struct.Shader.html
 [`Clip`]: https://docs.rs/heatel/latest/heatel/anim/struct.Clip.html
 [`read_sequences`]: https://docs.rs/heatel/latest/heatel/anim/fn.read_sequences.html
 [`System`]: https://docs.rs/heatel/latest/heatel/particle/struct.System.html

@@ -52,6 +52,10 @@ name = "kv3_to_json"
 required-features = ["serde"]
 
 [[example]]
+name = "shader_variant"
+required-features = ["serde"]
+
+[[example]]
 name = "texture_convert"
 required-features = ["encode"]
 

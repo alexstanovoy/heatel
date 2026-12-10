@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "shader"
+path = "fuzz_targets/shader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "soundmixer"
 path = "fuzz_targets/soundmixer.rs"
 test = false

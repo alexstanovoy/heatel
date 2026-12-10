@@ -156,20 +156,30 @@ pub(crate) fn lz4(input: &[u8], len: usize, budget: &mut Budget) -> Result<Vec<u
 /// Zstd frames that decompress to exactly `len` bytes; a length the input cannot reach is
 /// refused before anything is allocated.
 pub(crate) fn zstd(input: &[u8], len: usize, budget: &mut Budget) -> Result<Vec<u8>> {
+    zstd_exact(input, len, budget, None, "KV3 zstd")
+}
+
+pub(crate) fn zstd_exact(
+    input: &[u8],
+    len: usize,
+    budget: &mut Budget,
+    dictionary: Option<ruzstd::decoding::Dictionary>,
+    what: &'static str,
+) -> Result<Vec<u8>> {
     if len / ZSTD_RATIO > input.len() {
         return Err(malformed(
-            "KV3 zstd",
+            what,
             format!("{} bytes cannot expand to {len}", input.len()),
         ));
     }
     let mut out = buffer(len, budget)?;
-    match zstd_into(input, &mut out, budget)? {
+    match zstd_into(input, &mut out, budget, dictionary)? {
         Ok(n) if n == out.len() => Ok(out),
         Ok(n) => Err(malformed(
-            "KV3 zstd",
+            what,
             format!("{n} bytes, expected {}", out.len()),
         )),
-        Err(e) => Err(malformed("KV3 zstd", e.to_string())),
+        Err(e) => Err(malformed(what, e.to_string())),
     }
 }
 
@@ -180,7 +190,8 @@ pub(crate) fn zstd_to_vec(input: &[u8], max: usize, budget: &mut Budget) -> Resu
         .min(MAX_BUFFER)
         .min(input.len().saturating_mul(ZSTD_RATIO));
     let mut out = buffer(len, budget)?;
-    let len = zstd_into(input, &mut out, budget)?.map_err(|e| malformed("zstd", e.to_string()))?;
+    let len =
+        zstd_into(input, &mut out, budget, None)?.map_err(|e| malformed("zstd", e.to_string()))?;
     out.truncate(len);
     Ok(out)
 }
@@ -193,11 +204,23 @@ fn zstd_into(
     input: &[u8],
     out: &mut [u8],
     budget: &mut Budget,
+    dictionary: Option<ruzstd::decoding::Dictionary>,
 ) -> Result<std::result::Result<usize, ruzstd::decoding::errors::FrameDecoderError>> {
     let window = zstd_window(input)?;
-    budget.check_peak(zstd_worst(usize::try_from(window).unwrap_or(usize::MAX)))?;
+    let dictionary_bytes = dictionary
+        .as_ref()
+        .map_or(0, |dict| dict.dict_content.len());
+    budget.check_peak(
+        zstd_worst(usize::try_from(window).unwrap_or(usize::MAX))
+            .saturating_add(dictionary_bytes.saturating_mul(2)),
+    )?;
     let mut decoder = ruzstd::decoding::FrameDecoder::new();
     decoder.set_max_window_size(window);
+    if let Some(dictionary) = dictionary
+        && let Err(error) = decoder.add_dict(dictionary)
+    {
+        return Ok(Err(error));
+    }
     Ok(decoder.decode_all(input, out))
 }
 
