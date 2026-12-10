@@ -9,6 +9,7 @@ mod mixer;
 mod mp3;
 mod operators;
 pub mod soundscapes;
+mod stack;
 mod vsnd;
 mod wav;
 
@@ -23,6 +24,7 @@ pub use operators::{
     SoundCurve, SoundEventLink, SoundFile, SoundFileTrack, SoundOperatorLimits, SoundPlayback,
     SoundSelectionMode, SoundSpatial, SoundTrack,
 };
+pub use stack::SoundOperator;
 pub use vsnd::{Sound, SoundFormat, VoiceContainer};
 
 #[cfg(test)]
