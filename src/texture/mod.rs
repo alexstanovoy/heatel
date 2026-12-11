@@ -22,6 +22,17 @@ pub use vtex::Texture;
 
 const MAX_NAME_BYTES: usize = 4096;
 
+/// One `width`×`height` image of a block or RGBA8 format as RGBA8 pixels, for readers of other
+/// files that embed small images. `level` holds exactly the image's blocks.
+pub(crate) fn decode_rgba8(
+    format: PixelFormat,
+    level: &[u8],
+    width: u32,
+    height: u32,
+) -> crate::Result<Vec<u8>> {
+    rgba::decode(format, level, width, height)
+}
+
 /// A signed, field-relative UTF-8 string in a texture table. Zero denotes the empty name.
 fn offset_string<'a>(
     data: &'a [u8],

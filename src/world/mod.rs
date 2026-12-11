@@ -7,6 +7,7 @@ mod entities;
 mod environment;
 mod export;
 mod geometry;
+mod grass;
 mod place;
 mod placements;
 mod scene;
@@ -21,6 +22,9 @@ pub use export::{ExportedWorld, SkippedModel, WorldOptions, export_world};
 pub use geometry::{
     PlacementSource, WorldDescriptors, WorldGeometry, WorldMaterialOverride, WorldNodeRef,
     WorldParticle, WorldPropPlacement,
+};
+pub use grass::{
+    GRASS_GRID, GRASS_MATERIALS, GRASS_POINTS, GRASS_TILE_SIZE, GrassFile, GrassLayer, GrassTile,
 };
 pub use placements::{Placement, placements};
 pub use scene::{

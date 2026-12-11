@@ -186,3 +186,48 @@ impl Shapes {
         shapes
     }
 }
+
+/// The main map's grass: its card materials, its three world layers and one tile whose density
+/// image the build 6997 client was seen uploading unchanged.
+#[test]
+#[ignore = "needs a local Dota 2 install"]
+fn the_maps_grass_reads_its_materials_layers_and_tiles() {
+    use heatel::world::GrassFile;
+    let (source, package) = map_package();
+    let bytes = package
+        .read_file(&source, "maps/dota/worldnodes/n0.vgrass")
+        .unwrap();
+    let grass = GrassFile::read(&bytes, &mut Budget::default()).unwrap();
+    assert_eq!(
+        grass.materials,
+        [
+            "materials/nature/card_grass_default_001.vmat",
+            "materials/nature/card_grass_default_002.vmat",
+            "materials/nature/card_grass_default_003.vmat",
+            "materials/nature/card_flowers_default_001.vmat",
+        ]
+        .map(|m| Some(m.to_owned()))
+    );
+    let layers: Vec<_> = grass
+        .layers
+        .iter()
+        .map(|l| (l.name.as_str(), l.tiles.len()))
+        .collect();
+    assert_eq!(
+        layers,
+        [
+            ("world_layer_radiant_base", 163),
+            ("world_layer_radiant_destruction", 163),
+            ("", 1198),
+        ]
+    );
+    let tile = grass
+        .layers
+        .iter()
+        .flat_map(|l| &l.tiles)
+        .find(|t| t.transform[0][3] == -2176.0 && t.transform[1][3] == 640.0)
+        .unwrap();
+    assert_eq!(tile.transform[2][3], 8.0);
+    assert_eq!(tile.height[0], 8.0);
+    assert_eq!(tile.density[..2], [[8, 0, 0, 1], [2, 0, 0, 0]]);
+}

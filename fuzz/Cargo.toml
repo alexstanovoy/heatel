@@ -135,6 +135,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "grass"
+path = "fuzz_targets/grass.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "map"
 path = "fuzz_targets/map.rs"
 test = false
