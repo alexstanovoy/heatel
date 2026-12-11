@@ -92,6 +92,7 @@ pub const DOTA_ENTITY_KEYS: &[&str] = &[
     "light_direction_night",
     "light_scale_day",
     "light_scale_night",
+    "no_reflection_fog",
     "outer_radius",
     "shadow_color_day",
     "shadow_color_night",
